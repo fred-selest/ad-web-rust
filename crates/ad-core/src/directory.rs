@@ -116,6 +116,13 @@ pub trait Directory: Send + Sync {
     fn set_gplink(&self, _ctx: &AuthContext, _dn: &str, _value: &str) -> Result<()> { Err(unsupported("liens de GPO")) }
     /// Bloque (`true`) ou rétablit l'héritage des stratégies sur une OU (gPOptions).
     fn set_gpo_block(&self, _ctx: &AuthContext, _dn: &str, _block: bool) -> Result<()> { Err(unsupported("héritage des GPO")) }
+    /// `(gPLink, héritage bloqué)` d'une OU ou de la racine du domaine ; erreur si `dn` n'est ni l'une ni l'autre.
+    fn gp_container(&self, _ctx: &AuthContext, _dn: &str) -> Result<(String, bool)> { Err(unsupported("liens de GPO")) }
+    /// Remplace `gPLink` **seulement s'il vaut encore `expected`** (suppression de l'ancienne valeur + ajout de
+    /// la nouvelle dans la même opération LDAP) : une modification concurrente (GPMC) fait échouer l'écriture.
+    fn update_gplink(&self, _ctx: &AuthContext, _dn: &str, _expected: &str, _new: &str) -> Result<()> { Err(unsupported("liens de GPO")) }
+    /// État d'une GPO (`flags` 0 à 3).
+    fn set_gpo_flags(&self, _ctx: &AuthContext, _guid: &str, _flags: i32) -> Result<()> { Err(unsupported("état des GPO")) }
 }
 
 /// Erreur homogène pour une opération non prise en charge par un backend.

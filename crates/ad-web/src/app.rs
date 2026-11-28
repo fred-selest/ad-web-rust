@@ -108,6 +108,29 @@ pub struct OuCreateForm {
 }
 
 #[derive(Debug, Deserialize, Default)]
+pub struct GpoLinkForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub guid: String,
+    #[serde(default)] pub target: String,
+    #[serde(default)] pub action: String,
+    #[serde(default)] pub confirm: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct GpoStatusForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub guid: String,
+    #[serde(default)] pub flags: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct InheritanceForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub target: String,
+    #[serde(default)] pub block: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
 pub struct DiffQuery {
     #[serde(default)] pub old: String,
     #[serde(default)] pub new: String,
@@ -676,6 +699,9 @@ pub fn router(state: AppState) -> Router {
         .route("/update/rollback", post(update_rollback))
         .route("/gpo", get(gpo_list))
         .route("/gpo/detail", get(gpo_detail))
+        .route("/gpo/link", post(gpo_link))
+        .route("/gpo/status", post(gpo_status))
+        .route("/gpo/inheritance", post(gpo_inheritance))
         .route("/alerts", get(alerts_list))
         .route("/bitlocker", get(bitlocker_list))
         .route("/account/password", post(own_password_change))
@@ -1691,7 +1717,7 @@ async fn ous_list(State(st): State<AppState>, headers: header::HeaderMap) -> Res
     let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
     let dir=st.directory.clone(); let c2=ctx.clone();
     match run_blocking(move||dir.list_ous(&c2,500)).await {
-        Ok(v)=>html(StatusCode::OK,h::ous_page(&session.csrf,&v,ctx.role.allows(Permission::ManageOu),&ctx.base_dn)),
+        Ok(v)=>html(StatusCode::OK,h::ous_page(&session.csrf,&v,ctx.role.allows(Permission::ManageOu),&ctx.base_dn,ctx.role.allows(Permission::ManageGpo))),
         Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
     }
 }
@@ -1711,11 +1737,20 @@ async fn gpo_detail(State(st): State<AppState>, headers: header::HeaderMap, Quer
     let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
     let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
     let dir=st.directory.clone(); let c2=ctx.clone(); let guid=q.guid.clone();
-    match run_blocking(move||dir.get_gpo(&c2,&guid)).await {
-        Ok(Some(d))=>html(StatusCode::OK,h::gpo_detail_page(&session.csrf,&d)),
-        Ok(None)=>page(StatusCode::NOT_FOUND,&session.csrf,"Introuvable","GPO inconnue pour ce GUID."),
-        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
-    }
+    let d = match run_blocking(move||dir.get_gpo(&c2,&guid)).await {
+        Ok(Some(d))=>d,
+        Ok(None)=>return page(StatusCode::NOT_FOUND,&session.csrf,"Introuvable","GPO inconnue pour ce GUID."),
+        Err(e)=>return page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    };
+    // Cibles de lien proposées (domaine + OU) seulement pour qui peut modifier les GPO.
+    let targets = if ctx.role.allows(Permission::ManageGpo) {
+        let (dir, c2) = (st.directory.clone(), ctx.clone());
+        let ous = run_blocking(move || dir.list_ous(&c2, LIST_LIMIT)).await.unwrap_or_default();
+        let mut t = vec![(ctx.base_dn.clone(), format!("Domaine ({})", ctx.domain))];
+        t.extend(ous.into_iter().map(|o| (o.dn.clone(), format!("{} — {}", o.name, o.dn))));
+        Some(t)
+    } else { None };
+    html(StatusCode::OK, h::gpo_detail_page(&session.csrf, &d, targets.as_deref()))
 }
 
 /// Page des alertes de comptes (F13) : lecture seule, calculée à la demande.
@@ -2753,6 +2788,61 @@ async fn update_rollback(State(st): State<AppState>, headers: header::HeaderMap,
             page(StatusCode::OK, &w.session.csrf, "Redémarrage en cours", "La version précédente est remise en place. Le service redémarre : rechargez la page dans une quinzaine de secondes.")
         }
         Err(r) => r,
+    }
+}
+
+// ---- GPO en écriture : liens, état, héritage ----
+
+fn gpo_url(guid: &str) -> String { format!("/gpo/detail?guid={}", h::urlencode(guid)) }
+
+async fn gpo_link(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GpoLinkForm>) -> Response {
+    use ad_core::gplink::{self, LinkAction};
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "gpo_link") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "gpo_link", Permission::ManageGpo) { return r; }
+    if let Err(r) = require_dn(&st, &w, "gpo_link", &f.target) { return r; }
+    let Some(action) = LinkAction::parse(&f.action) else { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Action inconnue."); };
+    let Some(guid) = ad_core::models::normalize_guid(&f.guid) else { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "GUID de GPO invalide."); };
+    if action == LinkAction::Remove { if let Err(r) = require_confirm(&w, &f.confirm) { return r; } }
+    let (dir, c2, g2) = (st.directory.clone(), w.ctx.clone(), guid.clone());
+    let name = match run_blocking(move || dir.get_gpo(&c2, &g2)).await {
+        Ok(Some(d)) => d.gpo.name,
+        Ok(None) => return page(StatusCode::NOT_FOUND, &w.session.csrf, "Introuvable", "Stratégie introuvable."),
+        Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e.to_string()),
+    };
+    let (dir, c2, target, base) = (st.directory.clone(), w.ctx.clone(), f.target.clone(), w.ctx.base_dn.clone());
+    let detail = format!("{} : {name} ({guid}) sur {}", action.label(), f.target);
+    let res = audited(&st, &w, "gpo_link", &detail, move || {
+        let (current, _) = dir.gp_container(&c2, &target)?;
+        let new = gplink::apply(&current, &guid, action, &base).map_err(AdError::Directory)?;
+        // Écriture conditionnelle : échoue si gPLink a changé depuis la lecture (pas d'écrasement silencieux).
+        dir.update_gplink(&c2, &target, &current, &new)
+    }).await;
+    match res { Ok(()) => redirect(&gpo_url(&f.guid)), Err(r) => r }
+}
+
+async fn gpo_status(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GpoStatusForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "gpo_status") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "gpo_status", Permission::ManageGpo) { return r; }
+    let flags: i32 = match f.flags.trim().parse() { Ok(v) if (0..=3).contains(&v) => v,
+        _ => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "État invalide.") };
+    let Some(guid) = ad_core::models::normalize_guid(&f.guid) else { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "GUID de GPO invalide."); };
+    let (dir, c2, g2) = (st.directory.clone(), w.ctx.clone(), guid.clone());
+    let detail = format!("{guid} -> {}", ad_core::gplink::status_label(flags));
+    match audited(&st, &w, "gpo_status", &detail, move || dir.set_gpo_flags(&c2, &g2, flags)).await {
+        Ok(()) => redirect(&gpo_url(&guid)), Err(r) => r,
+    }
+}
+
+async fn gpo_inheritance(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<InheritanceForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "gpo_inheritance") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "gpo_inheritance", Permission::ManageGpo) { return r; }
+    if let Err(r) = require_dn(&st, &w, "gpo_inheritance", &f.target) { return r; }
+    let block = match f.block.as_str() { "1" => true, "0" => false,
+        _ => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Valeur invalide.") };
+    let (dir, c2, t) = (st.directory.clone(), w.ctx.clone(), f.target.clone());
+    let detail = format!("héritage {} sur {}", if block { "bloqué" } else { "rétabli" }, f.target);
+    match audited(&st, &w, "gpo_inheritance", &detail, move || dir.set_gpo_block(&c2, &t, block)).await {
+        Ok(()) => redirect("/ous"), Err(r) => r,
     }
 }
 
@@ -4194,6 +4284,85 @@ mod tests {
         assert_ne!(post(&app, &st, "/update/apply", &admin, &[("confirm", "1")], None).await.status(), StatusCode::OK);
         assert_eq!(std::fs::read(&hooks.exe).unwrap(), b"binaire-actuel");
         assert_eq!(hooks.restarted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn gpo_links_status_and_inheritance_are_admin_only_and_audited() {
+        use ad_core::mock_dir::{MOCK_GPO1, MOCK_GPO2};
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        let ou = "OU=Utilisateurs,DC=selest,DC=local";
+        let detail = |g: &str| format!("/gpo/detail?guid={}", h::urlencode(g));
+        let (_, body) = get_body(&app, &detail(MOCK_GPO2), &operator).await;
+        assert!(!body.contains("/gpo/link"), "lecture seule pour un Operator");
+        assert_eq!(post(&app, &st, "/gpo/link", &operator, &[("guid", MOCK_GPO2), ("target", ou), ("action", "add")], None).await.status(), StatusCode::FORBIDDEN);
+        let link = |action: &'static str| [("guid", MOCK_GPO2), ("target", ou), ("action", action), ("confirm", "1")];
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &link("add"), None).await.status(), StatusCode::SEE_OTHER);
+        assert_ne!(post(&app, &st, "/gpo/link", &admin, &link("add"), None).await.status(), StatusCode::SEE_OTHER, "déjà liée");
+        for a in ["enforce", "disable"] { assert_eq!(post(&app, &st, "/gpo/link", &admin, &link(a), None).await.status(), StatusCode::SEE_OTHER); }
+        let ctx = ctx_of(&st, &admin);
+        let d = st.directory.get_gpo(&ctx, MOCK_GPO2).unwrap().unwrap();
+        let l = d.links.iter().find(|l| l.target_dn == ou).unwrap();
+        assert!(l.enforced && !l.enabled);
+        // Deux GPO sur l'OU : la priorité se déplace.
+        post(&app, &st, "/gpo/link", &admin, &[("guid", MOCK_GPO1), ("target", ou), ("action", "add")], None).await;
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &link("up"), None).await.status(), StatusCode::SEE_OTHER);
+        let (raw, _) = st.directory.gp_container(&ctx, ou).unwrap();
+        assert_eq!(ad_core::gplink::link_order(&raw, MOCK_GPO2), Some(1));
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &[("guid", MOCK_GPO2), ("target", ou), ("action", "remove")], None).await.status(), StatusCode::BAD_REQUEST, "confirmation exigée");
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &link("remove"), None).await.status(), StatusCode::SEE_OTHER);
+        assert!(st.directory.get_gpo(&ctx, MOCK_GPO2).unwrap().unwrap().links.is_empty());
+        // Cible hors domaine, GUID invalide, action inconnue.
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &[("guid", MOCK_GPO2), ("target", "OU=X,DC=autre,DC=local"), ("action", "add")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &[("guid", "zzz"), ("target", ou), ("action", "add")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &[("guid", MOCK_GPO2), ("target", ou), ("action", "rm -rf")], None).await.status(), StatusCode::BAD_REQUEST);
+        // État de la GPO.
+        assert_eq!(post(&app, &st, "/gpo/status", &admin, &[("guid", MOCK_GPO2), ("flags", "0")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(st.directory.get_gpo(&ctx, MOCK_GPO2).unwrap().unwrap().gpo.flags, 0);
+        assert_eq!(post(&app, &st, "/gpo/status", &admin, &[("guid", MOCK_GPO2), ("flags", "7")], None).await.status(), StatusCode::BAD_REQUEST);
+        // Héritage d'une OU, visible sur la page OU.
+        assert_eq!(post(&app, &st, "/gpo/inheritance", &operator, &[("target", ou), ("block", "1")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/gpo/inheritance", &admin, &[("target", ou), ("block", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        let (_, ous) = get_body(&app, "/ous", &admin).await;
+        assert!(ous.contains("bloqué") && ous.contains("Rétablir"));
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(log.contains("gpo_link_ok") && log.contains("gpo_status_ok") && log.contains("gpo_inheritance_ok") && log.contains("gpo_link_denied_role"));
+    }
+
+    #[test]
+    fn gplink_write_is_refused_when_changed_concurrently() {
+        let dir = MockDirectory::default();
+        let ctx = dir.authenticate("ldap", 389, false, false, "DC=selest,DC=local", "admin", "x").unwrap();
+        let ou = "OU=Utilisateurs,DC=selest,DC=local";
+        let (before, _) = dir.gp_container(&ctx, ou).unwrap();
+        let mine = ad_core::gplink::apply(&before, ad_core::mock_dir::MOCK_GPO1, ad_core::gplink::LinkAction::Add, &ctx.base_dn).unwrap();
+        // Un autre administrateur (GPMC) lie une GPO entre notre lecture et notre écriture.
+        let theirs = ad_core::gplink::apply(&before, ad_core::mock_dir::MOCK_GPO2, ad_core::gplink::LinkAction::Add, &ctx.base_dn).unwrap();
+        dir.update_gplink(&ctx, ou, &before, &theirs).unwrap();
+        assert!(dir.update_gplink(&ctx, ou, &before, &mine).is_err());
+        assert_eq!(dir.gp_container(&ctx, ou).unwrap().0, theirs, "leur lien n'est pas écrasé");
+        assert!(dir.gp_container(&ctx, "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local").is_err(), "un compte n'est pas un conteneur de GPO");
+    }
+
+    #[tokio::test]
+    async fn gpo_link_change_appears_in_history_and_can_be_reverted() {
+        use ad_core::mock_dir::MOCK_GPO2;
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let ou = "OU=Utilisateurs,DC=selest,DC=local";
+        let first = take_snapshot(&app, &st, &admin).await;
+        post(&app, &st, "/gpo/link", &admin, &[("guid", MOCK_GPO2), ("target", ou), ("action", "add")], None).await;
+        let second = take_snapshot(&app, &st, &admin).await;
+        let (old, new) = (st.history.load("selest.local", &first).unwrap(), st.history.load("selest.local", &second).unwrap());
+        let ev = ad_core::history::diff(&old.data, &new.data).into_iter().find(|e| e.title.starts_with("Stratégies liées modifiées sur Utilisateurs")).unwrap();
+        assert!(ev.detail.contains("liée : Ancienne stratégie"), "{}", ev.detail);
+        assert_eq!(post(&app, &st, "/history/revert", &admin, &[("old", &first), ("new", &second), ("event", &ev.id)], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(st.directory.get_gpo(&ctx_of(&st, &admin), MOCK_GPO2).unwrap().unwrap().links.is_empty());
     }
 
     #[tokio::test]

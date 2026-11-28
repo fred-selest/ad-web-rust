@@ -85,11 +85,24 @@ Différences avec le Python : pas de suivi des droits NTFS des partages (pas d'a
 L'ancien updater Python téléchargeait le zip de la branche sans vérification d'intégrité ni signature ; il n'est
 pas repris tel quel.
 
+## Phase 8 (v1.5.0) — GPO en écriture
+
+Porté de `core/gpo.py` (`change_link`, `set_status`, `set_block_inheritance`), permission `ManageGpo` (Admin) :
+
+1. Liens sur le domaine ou une OU, depuis la fiche GPO : lier (priorité 1), délier (confirmation), activer/désactiver,
+   imposer ou non, monter/descendre la priorité.
+2. Écriture conditionnelle de `gPLink` (suppression de l'ancienne valeur + ajout de la nouvelle dans la même opération
+   LDAP) : si les liens ont changé depuis la lecture (GPMC…), l'écriture échoue au lieu d'écraser.
+3. État de la GPO (`flags` 0 à 3) et blocage de l'héritage par OU (page OU).
+4. Chaque action est journalisée ; le journal des changements la détecte et sait l'annuler.
+
+Non repris : sauvegarde/restauration des GPO (contenu SYSVOL via PowerShell `Backup-GPO`) — renvoi vers GPMC.
+
 ### Reste à porter (par priorité)
 
 - P2 : M365 / boîtes partagées en écriture et envoi des identifiants ou d'alertes par mail : nécessitent Exchange
   Online (PowerShell, hors Graph) et un relais SMTP à configurer, à cadrer.
-- P3 : GPO en écriture (lien, état, héritage, sauvegarde/restauration), favoris, clés API, sauvegardes, page
+- P3 : sauvegarde/restauration des GPO (SYSVOL), favoris, clés API, sauvegardes, page
   d'administration (configuration actuelle par variables d'environnement), diagnostic et analyse des journaux.
 - P3 : partages SMB (droits NTFS, dossiers personnels) et résilience ransomware : appels PowerShell/SMB distants,
   à cadrer avant tout portage (voir hors périmètre).

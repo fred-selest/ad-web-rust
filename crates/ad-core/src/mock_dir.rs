@@ -109,10 +109,13 @@ impl MockDirectory {
         state.groups.insert(domain.to_string(), groups);
         state.computers.insert(domain.to_string(), computers);
         state.ous.insert(domain.to_string(), vec![
-            OrganizationalUnit { dn: format!("OU=Utilisateurs,{suffix}"), name: "Utilisateurs".into(), description: "Comptes utilisateurs".into() },
-            OrganizationalUnit { dn: format!("OU=Serveurs,{suffix}"), name: "Serveurs".into(), description: "Serveurs membres".into() },
-            OrganizationalUnit { dn: format!("OU=Anciens,{suffix}"), name: "Anciens".into(), description: "Collaborateurs sortis".into() },
+            OrganizationalUnit { dn: format!("OU=Utilisateurs,{suffix}"), name: "Utilisateurs".into(), description: "Comptes utilisateurs".into(), block_inheritance: false },
+            OrganizationalUnit { dn: format!("OU=Serveurs,{suffix}"), name: "Serveurs".into(), description: "Serveurs membres".into(), block_inheritance: false },
+            OrganizationalUnit { dn: format!("OU=Anciens,{suffix}"), name: "Anciens".into(), description: "Collaborateurs sortis".into(), block_inheritance: false },
         ]);
+        let link = |opts: u32| format!("[LDAP://cn={MOCK_GPO1},cn=policies,cn=system,{suffix};{opts}]");
+        state.gp_links.insert(suffix.to_ascii_lowercase(), (link(2), false));
+        state.gp_links.insert(format!("ou=serveurs,{suffix}").to_ascii_lowercase(), (link(1), false));
         state.gpos.insert(domain.to_string(), vec![
             Gpo { dn: format!("CN={MOCK_GPO1},CN=Policies,CN=System,{suffix}"), name: "Politique mot de passe".into(),
                   guid: MOCK_GPO1.into(), flags: 0, status: "Activée".into(), modified: Some("2026-11-20T10:00:00Z".into()),
@@ -243,7 +246,11 @@ impl Directory for MockDirectory {
     }
 
     fn list_ous(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<OrganizationalUnit>> {
-        Ok(self.state()?.ous.get(&ctx.domain).ok_or(AdError::Session)?.iter().take(limit).cloned().collect())
+        let st = self.state()?;
+        Ok(st.ous.get(&ctx.domain).ok_or(AdError::Session)?.iter().take(limit).cloned().map(|mut o| {
+            o.block_inheritance = st.gp_links.get(&o.dn.to_ascii_lowercase()).is_some_and(|(_, b)| *b);
+            o
+        }).collect())
     }
 
     fn list_gpos(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Gpo>> {
@@ -434,10 +441,13 @@ impl Directory for MockDirectory {
         let st = self.state()?;
         let Some(g) = st.gpos.get(&ctx.domain).ok_or(AdError::Session)?
             .iter().find(|g| g.guid.eq_ignore_ascii_case(&guid)) else { return Ok(None) };
-        let links = if g.guid == MOCK_GPO1 {
-            vec![GpoLink { target_dn: ctx.base_dn.clone(), enabled: true, enforced: true, applies_to: "domain".into() },
-                 GpoLink { target_dn: format!("OU=Serveurs,{}", ctx.base_dn), enabled: false, enforced: false, applies_to: "ou".into() }]
-        } else { Vec::new() };
+        let mut targets: Vec<(String, String)> = std::iter::once(ctx.base_dn.clone())
+            .chain(st.ous.get(&ctx.domain).into_iter().flatten().map(|o| o.dn.clone()))
+            .filter_map(|dn| st.gp_links.get(&dn.to_ascii_lowercase()).map(|(l, _)| (dn, l.clone()))).collect();
+        targets.sort_by_key(|(dn, _)| dn.len());
+        let links = targets.into_iter().filter_map(|(dn, raw)| crate::models::parse_gplink(&raw, &g.guid).map(|(enabled, enforced)| GpoLink {
+            applies_to: if dn.eq_ignore_ascii_case(&ctx.base_dn) { "domain".into() } else { "ou".into() },
+            target_dn: dn, enabled, enforced })).collect();
         Ok(Some(GpoDetail {
             file_sys_path: format!("\\\\{0}\\SysVol\\{0}\\Policies\\{1}", ctx.domain, g.guid),
             user_config_enabled: g.flags & 1 == 0, computer_config_enabled: g.flags & 2 == 0,
@@ -544,7 +554,7 @@ impl Directory for MockDirectory {
         if ous.iter().any(|o| o.dn.eq_ignore_ascii_case(&dn)) {
             return Err(AdError::Directory("cette OU existe déjà".into()));
         }
-        ous.push(OrganizationalUnit { dn: dn.clone(), name: name.to_string(), description: description.to_string() });
+        ous.push(OrganizationalUnit { dn: dn.clone(), name: name.to_string(), description: description.to_string(), block_inheritance: false });
         Ok(dn)
     }
 
@@ -614,10 +624,38 @@ impl Directory for MockDirectory {
         Ok(())
     }
 
-    fn set_gpo_block(&self, ctx: &AuthContext, dn: &str, block: bool) -> Result<()> {
-        if !dn_within(dn, &ctx.base_dn) { return Err(AdError::Directory("OU hors du domaine actif".into())); }
+    fn gp_container(&self, ctx: &AuthContext, dn: &str) -> Result<(String, bool)> {
+        if !dn_within(dn, &ctx.base_dn) { return Err(AdError::Directory("cible hors du domaine actif".into())); }
+        let st = self.state()?;
+        let known = dn.eq_ignore_ascii_case(&ctx.base_dn)
+            || st.ous.get(&ctx.domain).into_iter().flatten().any(|o| o.dn.eq_ignore_ascii_case(dn));
+        if !known { return Err(AdError::Directory("la cible doit être une unité d'organisation ou la racine du domaine".into())); }
+        Ok(st.gp_links.get(&dn.to_ascii_lowercase()).cloned().unwrap_or_default())
+    }
+
+    fn update_gplink(&self, ctx: &AuthContext, dn: &str, expected: &str, new: &str) -> Result<()> {
+        let (current, _) = self.gp_container(ctx, dn)?;
+        if current != expected {
+            return Err(AdError::Directory("les liens ont été modifiés entre-temps (GPMC ?) : rechargez la page et recommencez".into()));
+        }
+        self.state()?.gp_links.entry(dn.to_ascii_lowercase()).or_default().0 = new.to_string();
+        Ok(())
+    }
+
+    fn set_gpo_flags(&self, ctx: &AuthContext, guid: &str, flags: i32) -> Result<()> {
+        if !(0..=3).contains(&flags) { return Err(AdError::Directory("état de GPO invalide".into())); }
+        let guid = normalize_guid(guid).ok_or_else(|| AdError::Directory("GUID de GPO invalide".into()))?;
         let mut st = self.state()?;
-        st.gp_links.entry(dn.to_ascii_lowercase()).or_default().1 = block;
+        let g = st.gpos.get_mut(&ctx.domain).ok_or(AdError::Session)?.iter_mut().find(|g| g.guid.eq_ignore_ascii_case(&guid))
+            .ok_or_else(|| AdError::NotFound(format!("GPO {guid}")))?;
+        g.flags = flags;
+        g.status = crate::gplink::status_label(flags).to_string();
+        Ok(())
+    }
+
+    fn set_gpo_block(&self, ctx: &AuthContext, dn: &str, block: bool) -> Result<()> {
+        self.gp_container(ctx, dn)?;
+        self.state()?.gp_links.entry(dn.to_ascii_lowercase()).or_default().1 = block;
         Ok(())
     }
 

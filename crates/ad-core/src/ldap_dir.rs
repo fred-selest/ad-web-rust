@@ -765,11 +765,12 @@ impl Directory for LdapDirectory {
     fn list_ous(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<OrganizationalUnit>> {
         let (found, _trunc) = truncated_page(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
             "(objectClass=organizationalUnit)",
-            &["ou", "description"], limit)?, limit);
+            &["ou", "description", "gPOptions"], limit)?, limit);
         Ok(found.iter().map(|e| OrganizationalUnit {
                 dn: e.dn.clone(),
                 name: { let v = attr(e, "ou"); if v.is_empty() { attr(e, "cn") } else { v } },
                 description: attr(e, "description"),
+                block_inheritance: attr(e, "gPOptions").trim().parse::<u32>().unwrap_or(0) & 1 == 1,
             }).collect())
     }
 
@@ -1315,10 +1316,48 @@ impl Directory for LdapDirectory {
         Ok(())
     }
 
+    fn gp_container(&self, ctx: &AuthContext, dn: &str) -> Result<(String, bool)> {
+        if !dn_within(dn, &ctx.base_dn) { return Err(AdError::Directory("cible hors du domaine actif".into())); }
+        let e = self.search_entries(ctx, dn, Scope::Base, "(|(objectClass=organizationalUnit)(objectClass=domainDNS))",
+            &["gPLink", "gPOptions"], 1)?.into_iter().next()
+            .ok_or_else(|| AdError::Directory("la cible doit être une unité d'organisation ou la racine du domaine".into()))?;
+        Ok((attr(&e, "gPLink"), attr(&e, "gPOptions").trim().parse::<u32>().unwrap_or(0) & 1 == 1))
+    }
+
+    fn update_gplink(&self, ctx: &AuthContext, dn: &str, expected: &str, new: &str) -> Result<()> {
+        self.gp_container(ctx, dn)?;
+        if new.len() > 8192 || new.contains(['\0', '\r', '\n']) { return Err(AdError::Directory("gPLink invalide".into())); }
+        let mut mods: Vec<Mod<&str>> = Vec::new();
+        if !expected.is_empty() { mods.push(Mod::Delete("gPLink", HashSet::from([expected]))); }
+        if !new.is_empty() { mods.push(Mod::Add("gPLink", HashSet::from([new]))); }
+        if mods.is_empty() { return Ok(()); }
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let res = conn.with_timeout(self.op_timeout).modify(dn, mods)?;
+        // 16 noSuchAttribute / 19 constraintViolation / 20 attributeOrValueExists : valeur changée entre-temps.
+        if matches!(res.rc, 16 | 19 | 20) {
+            return Err(AdError::Directory("les liens ont été modifiés entre-temps (GPMC ?) : rechargez la page et recommencez".into()));
+        }
+        res.success()?;
+        Ok(())
+    }
+
+    fn set_gpo_flags(&self, ctx: &AuthContext, guid: &str, flags: i32) -> Result<()> {
+        if !(0..=3).contains(&flags) { return Err(AdError::Directory("état de GPO invalide".into())); }
+        let guid = normalize_guid(guid).ok_or_else(|| AdError::Directory("GUID de GPO invalide".into()))?;
+        let policies = format!("CN=Policies,CN=System,{}", ctx.base_dn);
+        let e = self.search_entries(ctx, &policies, Scope::OneLevel,
+            &format!("(&(objectClass=groupPolicyContainer)(cn={}))", escape_ldap_filter(&guid)), &["1.1"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound(format!("GPO {guid}")))?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let v = flags.to_string();
+        conn.with_timeout(self.op_timeout).modify(&e.dn, vec![Mod::Replace("flags", HashSet::from([v.as_str()]))])?.success()?;
+        Ok(())
+    }
+
     fn set_gpo_block(&self, ctx: &AuthContext, dn: &str, block: bool) -> Result<()> {
-        if !dn_within(dn, &ctx.base_dn) { return Err(AdError::Directory("OU hors du domaine actif".into())); }
-        self.search_entries(ctx, dn, Scope::Base, "(objectClass=organizationalUnit)", &["1.1"], 1)?
-            .into_iter().next().ok_or_else(|| AdError::NotFound(dn.into()))?;
+        self.gp_container(ctx, dn)?;
         let shared = self.conn(&ctx.id)?;
         let mut conn = Self::lock_conn(&shared)?;
         conn.with_timeout(self.op_timeout).modify(dn, vec![Mod::Replace("gPOptions", HashSet::from([if block { "1" } else { "0" }]))])?.success()?;

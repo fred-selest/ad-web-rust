@@ -156,3 +156,8 @@ button.danger{background:#a3261b;color:#fff}
 }
 code.secret{display:inline-block;font-size:1.25rem;padding:.4rem .6rem;user-select:all;word-break:break-all}
 pre.notes{white-space:pre-wrap;max-height:24rem;overflow:auto}
+/* Cases à cocher (confirmations) : jamais rendues comme un champ de saisie pleine largeur. */
+label input[type=checkbox]{display:inline-block;width:auto;min-height:0;margin:0 6px 0 0;padding:0;vertical-align:middle}
+label:has(> input[type=checkbox]){display:flex;align-items:center;gap:6px;font-weight:400}
+.inline label:has(> input[type=checkbox]){display:inline-flex;margin:0 6px 0 0;font-size:13px}
+.inline{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px;margin:2px 4px 2px 0}

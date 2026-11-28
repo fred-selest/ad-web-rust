@@ -67,6 +67,9 @@ pub struct OrganizationalUnit {
     pub dn: String,
     pub name: String,
     pub description: String,
+    /// gPOptions bit 0 : héritage des stratégies bloqué.
+    #[serde(default)]
+    pub block_inheritance: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -299,6 +302,8 @@ pub enum Permission {
     RevertChanges,
     /// Mise à jour du binaire (téléchargement vérifié, installation, retour arrière) : Admin.
     ManageUpdates,
+    /// Liens, état et héritage des GPO : Admin.
+    ManageGpo,
 }
 
 impl Permission {
@@ -309,7 +314,7 @@ impl Permission {
             Permission::ViewAudit | Permission::ViewSecurity | Permission::ViewM365
             | Permission::ViewReports | Permission::ApiDeleted | Permission::ApiShares
             | Permission::ViewLaps | Permission::ViewBitlocker | Permission::DirectoryDelete | Permission::ManageOu
-            | Permission::ViewHistory | Permission::RevertChanges | Permission::ManageUpdates => Role::Admin,
+            | Permission::ViewHistory | Permission::RevertChanges | Permission::ManageUpdates | Permission::ManageGpo => Role::Admin,
         }
     }
 }

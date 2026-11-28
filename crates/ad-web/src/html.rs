@@ -426,13 +426,16 @@ pub fn message_page(csrf:&str, title:&str, message:&str)->String {
     layout(title, csrf, &format!("<div class=\"card\"><p>{}</p><a href=\"/dashboard\">Retour</a></div>", e(message)))
 }
 
-pub fn ous_page(csrf:&str, ous:&[ad_core::models::OrganizationalUnit], can_manage:bool, base_dn:&str) -> String {
+pub fn ous_page(csrf:&str, ous:&[ad_core::models::OrganizationalUnit], can_manage:bool, base_dn:&str, can_gpo:bool) -> String {
     let rows: String = ous.iter().map(|o| {
         let del = if can_manage { format!(r#"<td data-label="Action"><form method="post" action="/ous/edit" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}"><input name="description" value="{d}" aria-label="Description" maxlength="256"><button>Enregistrer</button></form>
 <form method="post" action="/ous/delete" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}"><label><input type="checkbox" name="confirm" value="1" required> confirmer</label><button class="danger">Supprimer</button></form></td>"#,
             c=e(csrf), dn=e(&o.dn), d=e(&o.description)) } else { String::new() };
-        format!("<tr><td data-label=\"OU\"><a href=\"/users?ou={}\">{}</a></td><td data-label=\"Description\">{}</td><td data-label=\"DN\"><code>{}</code></td>{}</tr>",
-            urlencode(&o.dn), e(&o.name), e(&o.description), e(&o.dn), del)
+        let inherit = if can_gpo { format!(r#"<td data-label="Héritage GPO"><form method="post" action="/gpo/inheritance" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="target" value="{dn}"><input type="hidden" name="block" value="{v}">{state} <button>{l}</button></form></td>"#,
+            c=e(csrf), dn=e(&o.dn), v=if o.block_inheritance {"0"} else {"1"}, l=if o.block_inheritance {"Rétablir"} else {"Bloquer"},
+            state=if o.block_inheritance {"<span class=\"badge warn\">bloqué</span>"} else {"<span class=\"badge ok\">hérité</span>"}) } else { String::new() };
+        format!("<tr><td data-label=\"OU\"><a href=\"/users?ou={}\">{}</a></td><td data-label=\"Description\">{}</td><td data-label=\"DN\"><code>{}</code></td>{}{}</tr>",
+            urlencode(&o.dn), e(&o.name), e(&o.description), e(&o.dn), inherit, del)
     }).collect();
     let empty = if ous.is_empty() { r#"<div class="empty-state"><p>Aucune unité d'organisation.</p></div>"# } else { "" };
     let create = if can_manage { format!(r#"<details class="card"><summary>Créer une OU</summary><form method="post" action="/ous/create">
@@ -441,7 +444,7 @@ pub fn ous_page(csrf:&str, ous:&[ad_core::models::OrganizationalUnit], can_manag
 <label>Description<input name="description" maxlength="256"></label>
 <label>Parent (DN)<input name="parent" value="{b}" required></label>
 <button>Créer</button></form></details>"#, c=e(csrf), b=e(base_dn)) } else { String::new() };
-    let ha = if can_manage { "<th scope=\"col\">Action</th>" } else { "" };
+    let ha = format!("{}{}", if can_gpo { "<th scope=\"col\">Héritage GPO</th>" } else { "" }, if can_manage { "<th scope=\"col\">Action</th>" } else { "" });
     layout_at("/ous", "Unités d'organisation", csrf, &format!(r#"{create}<div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">OU</th><th scope="col">Description</th><th scope="col">DN</th>{ha}</tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>
 <p class="muted">Seule une OU vide peut être supprimée ; une OU protégée contre la suppression accidentelle doit d'abord être déprotégée dans ADUC.</p>"#, rows=rows, empty=empty, create=create, ha=ha))
 }
@@ -476,16 +479,48 @@ pub fn gpos_page(csrf:&str, gpos:&[ad_core::models::Gpo]) -> String {
     layout_at("/gpo", "GPO", csrf, &format!(r#"<div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">Stratégie</th><th scope="col">État</th><th scope="col">GUID</th><th scope="col">Modifiée</th><th scope="col">DN</th><th scope="col"></th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>"#, rows=rows, empty=empty))
 }
 
-pub fn gpo_detail_page(csrf:&str, d:&ad_core::models::GpoDetail) -> String {
+/// `targets` : conteneurs proposés pour un nouveau lien (domaine + OU) ; `None` = lecture seule.
+pub fn gpo_detail_page(csrf:&str, d:&ad_core::models::GpoDetail, targets:Option<&[(String, String)]>) -> String {
+    let guid = &d.gpo.guid;
+    let act = |target: &str, action: &str, label: &str, danger: bool, confirm: bool| format!(
+        r#"<form method="post" action="/gpo/link" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="guid" value="{g}"><input type="hidden" name="target" value="{t}"><input type="hidden" name="action" value="{a}">{cf}<button{cls}>{l}</button></form>"#,
+        c=e(csrf), g=e(guid), t=e(target), a=e(action), l=e(label), cls=if danger { " class=\"danger\"" } else { "" },
+        cf=if confirm { "<label><input type=\"checkbox\" name=\"confirm\" value=\"1\" required> confirmer</label>" } else { "" });
     let links: String = if d.links.is_empty() {
         "<p class=\"muted\">Aucun lien gPLink trouvé dans le domaine actif.</p>".to_string()
     } else {
-        let rows: String = d.links.iter().map(|l| format!(
-            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            e(&l.target_dn), e(&l.applies_to),
-            if l.enabled {"activé"} else {"désactivé"},
-            if l.enforced {"oui"} else {"non"})).collect();
-        format!(r#"<table><thead><tr><th>Cible</th><th>Portée</th><th>Lien</th><th>Imposé</th></tr></thead><tbody>{rows}</tbody></table>"#)
+        let head_act = if targets.is_some() { "<th scope=\"col\">Actions</th>" } else { "" };
+        let rows: String = d.links.iter().map(|l| {
+            let actions = if targets.is_some() {
+                format!("<td data-label=\"Actions\">{}{}{}{}{}</td>",
+                    if l.enabled { act(&l.target_dn, "disable", "Désactiver", false, false) } else { act(&l.target_dn, "enable", "Activer", false, false) },
+                    if l.enforced { act(&l.target_dn, "unenforce", "Ne plus imposer", false, false) } else { act(&l.target_dn, "enforce", "Imposer", false, false) },
+                    act(&l.target_dn, "up", "↑ Priorité", false, false), act(&l.target_dn, "down", "↓ Priorité", false, false),
+                    act(&l.target_dn, "remove", "Supprimer le lien", true, true))
+            } else { String::new() };
+            format!("<tr><td data-label=\"Cible\"><code>{}</code></td><td data-label=\"Portée\">{}</td><td data-label=\"Lien\"><span class=\"badge {}\">{}</span></td><td data-label=\"Imposé\">{}</td>{}</tr>",
+                e(&l.target_dn), e(&l.applies_to), if l.enabled {"ok"} else {"off"}, if l.enabled {"activé"} else {"désactivé"},
+                if l.enforced {"oui"} else {"non"}, actions)
+        }).collect();
+        format!(r#"<div class="table-wrap"><table><thead><tr><th scope="col">Cible</th><th scope="col">Portée</th><th scope="col">Lien</th><th scope="col">Imposé</th>{head_act}</tr></thead><tbody>{rows}</tbody></table></div>"#)
+    };
+    let manage = match targets {
+        None => String::new(),
+        Some(t) => {
+            let linked: Vec<String> = d.links.iter().map(|l| l.target_dn.to_ascii_lowercase()).collect();
+            let opts: String = t.iter().filter(|(dn, _)| !linked.contains(&dn.to_ascii_lowercase()))
+                .map(|(dn, label)| format!("<option value=\"{}\">{}</option>", e(dn), e(label))).collect();
+            let link_form = if opts.is_empty() { "<p class=\"muted\">Liée à tous les conteneurs proposés.</p>".to_string() } else {
+                format!(r#"<form method="post" action="/gpo/link"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="guid" value="{g}"><input type="hidden" name="action" value="add">
+<label>Cible<select name="target">{opts}</select></label><button>Lier (priorité 1)</button></form>"#, c=e(csrf), g=e(guid)) };
+            let status_opts: String = (0..=3).map(|f| format!("<option value=\"{f}\"{s}>{l}</option>", s=if f == d.gpo.flags { " selected" } else { "" },
+                l=e(ad_core::gplink::status_label(f)))).collect();
+            format!(r#"<div class="card"><h2>Lier à un conteneur</h2>{link_form}</div>
+<div class="card"><h2>État de la stratégie</h2><form method="post" action="/gpo/status"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="guid" value="{g}">
+<label>État<select name="flags">{status_opts}</select></label><button>Appliquer</button></form>
+<p class="muted">Chaque modification est journalisée et apparaît dans le journal des changements. Les paramètres de la stratégie (SYSVOL) et leur sauvegarde/restauration se gèrent dans GPMC.</p></div>"#,
+                link_form=link_form, c=e(csrf), g=e(guid), status_opts=status_opts)
+        }
     };
     layout_at("/gpo", "Stratégie de groupe", csrf, &format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{}</h2></div>
 <dl class="props">
@@ -497,11 +532,11 @@ pub fn gpo_detail_page(csrf:&str, d:&ad_core::models::GpoDetail) -> String {
 <dt>Configuration utilisateur</dt><dd>{}</dd>
 <dt>Configuration ordinateur</dt><dd>{}</dd>
 </dl></div>
-<div class="card"><div class="card-header"><h2 class="card-title">Liens (gPLink)</h2></div>{links}</div>"#,
+<div class="card"><div class="card-header"><h2 class="card-title">Liens (gPLink)</h2></div>{links}</div>{manage}"#,
         e(&d.gpo.name), e(&d.gpo.guid), e(&d.gpo.status), d.gpo.flags,
         e(d.gpo.modified.as_deref().unwrap_or("—")), e(&d.file_sys_path),
         if d.user_config_enabled {"activée"} else {"désactivée"},
-        if d.computer_config_enabled {"activée"} else {"désactivée"}, links=links))
+        if d.computer_config_enabled {"activée"} else {"désactivée"}, links=links, manage=manage))
 }
 
 pub fn templates_page(csrf:&str, templates:&[ad_core::templates::UserTemplate], base_dn:&str, editing:Option<&ad_core::templates::UserTemplate>) -> String {
