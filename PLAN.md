@@ -24,9 +24,93 @@ départ avec rapport et annulation, membres de groupes, M365, alertes et BitLock
 4. Industrialisation : `install/install.ps1` automatise CSR, AC, LAPS, service, pare-feu et contrôle de santé.
 5. Interface : assistant HTTPS 3 clics, refonte visuelle complète, LAPS norme, API forêt/M365/audit CSV.
 
+## Phase 4 (v1.1.0) — rattrapage de parité avec l'interface Python
+
+Portées depuis `fred-selest/microsoft-active-directory` :
+
+1. Groupes : fiche `/groups/detail` (membres, ajout par identifiant ou DN, retrait), création, suppression (Admin).
+2. Utilisateurs : déplacement vers une OU, suppression (Admin, confirmation, garde-fous de cible).
+3. Ordinateurs : activation/désactivation, déplacement, suppression (Admin) ; contrôleurs de domaine toujours refusés.
+4. OU : création et suppression d'une OU vide (Admin) ; `OU=Domain Controllers` et objets critiques refusés.
+5. Comptes verrouillés : « Tout déverrouiller ».
+6. Stratégie de mot de passe `/password-policy` : stratégie du domaine, PSO lisibles, constats.
+7. Correctif sécurité : `/groups/add` et `/groups/remove` contrôlent désormais le groupe cible
+   (`check_group_target`). Avant, un Operator pouvait ajouter un compte à un groupe privilégié.
+
+## Phase 5 (v1.2.0) — lot 2 de parité
+
+1. Audit des mots de passe `/password-audit` (Admin) : 16 contrôles LDAP en lecture seule (mot de passe non requis,
+   chiffrement réversible, Kerberoasting, AS-REP roasting, délégation sans contrainte, DES, ancienneté, krbtgt,
+   Protected Users, Schema/Enterprise Admins), note, historique par domaine, comparaison avec l'audit précédent
+   (comptes apparus/corrigés), export CSV/JSON.
+2. Modèles de création `/templates` : OU, service, fonction, description, groupes ; utilisables à la création
+   de compte. Les groupes sont contrôlés avant création (un groupe privilégié bloque tout pour un Operator).
+3. Réinitialisation de mot de passe : saisie ou génération (affichée une seule fois, jamais journalisée),
+   option « changer à la prochaine connexion ».
+4. Groupes : description modifiable, « membre de » et groupes imbriqués sur la fiche. OU : description modifiable.
+5. Export CSV des alertes de comptes (désactivés, verrouillés, expirations proches).
+6. Correctifs : validation du changement de son propre mot de passe (arguments inversés) ; constat
+   « mot de passe non expirable » de la page Sécurité (bit 65536 au lieu de 524288) ; création de compte
+   passée par `validate_new_user`.
+
+## Phase 6 (v1.3.0) — journal des changements
+
+Porté de `core/domain_history.py` + `routes/history/` :
+
+1. Photos du domaine (`/history`, Admin) : comptes (état, UPN, mail, adminCount, « n'expire jamais »), groupes et membres,
+   ordinateurs, OU (gPLink, blocage d'héritage), GPO (versions, état). Objets suivis par `objectGUID` : un compte
+   déplacé n'apparaît pas comme supprimé puis recréé. 90 photos conservées par domaine, JSON 0600 dans `data/snapshots/`.
+2. Photo automatique à la première visite du jour d'un Admin (`AD_HISTORY_AUTO`, défaut true) et photo manuelle.
+   Pas de photo nocturne : le portage ne conserve aucun mot de passe de compte de service.
+3. Comparaison de deux photos (`/history/diff`) : événements classés par gravité (ajout à un groupe privilégié =
+   critique), photos incomplètes signalées.
+4. Annulation (`/history/revert`, Admin) : retrait/remise d'un membre, réactivation/désactivation d'un compte,
+   liens de GPO et héritage d'une OU. L'opération est recalculée côté serveur depuis les photos (le navigateur
+   n'envoie que l'identifiant), les DN sont revalidés contre le domaine, le garde-fou de groupe s'applique,
+   une annulation ne peut être faite qu'une fois et chaque étape est journalisée.
+
+Différences avec le Python : pas de suivi des droits NTFS des partages (pas d'accès SMB), pas d'alerte mail
+(pas de SMTP), restauration de GPO et état des GPO non annulables (renvoi vers GPMC).
+
+## Phase 7 (v1.4.0) — mise à jour signée et CI
+
+1. Page `/update` (Admin) : dernière release GitHub, téléchargement, vérification (signature Ed25519 du manifeste
+   avec `AD_UPDATE_PUBKEY`, SHA-256, taille, cible, version strictement supérieure), auto-test du nouveau binaire
+   (`ad-web self-test`), remplacement avec conservation de `.old`, redémarrage via WinSW, retour arrière.
+   Sans clé publique : consultation seule. Procédure complète : `docs/mise-a-jour.md`.
+2. Workflows GitHub : `ci.yml` (tests Linux + build Windows sur chaque PR) et `release.yml` (tag `vX.Y.Z` →
+   binaire Windows, manifeste signé, release).
+3. `install.ps1 -UpdatePublicKey` : écrit `AD_UPDATE_PUBKEY` et ajoute `onfailure restart` à un XML existant.
+
+L'ancien updater Python téléchargeait le zip de la branche sans vérification d'intégrité ni signature ; il n'est
+pas repris tel quel.
+
+## Phase 8 (v1.5.0) — GPO en écriture
+
+Porté de `core/gpo.py` (`change_link`, `set_status`, `set_block_inheritance`), permission `ManageGpo` (Admin) :
+
+1. Liens sur le domaine ou une OU, depuis la fiche GPO : lier (priorité 1), délier (confirmation), activer/désactiver,
+   imposer ou non, monter/descendre la priorité.
+2. Écriture conditionnelle de `gPLink` (suppression de l'ancienne valeur + ajout de la nouvelle dans la même opération
+   LDAP) : si les liens ont changé depuis la lecture (GPMC…), l'écriture échoue au lieu d'écraser.
+3. État de la GPO (`flags` 0 à 3) et blocage de l'héritage par OU (page OU).
+4. Chaque action est journalisée ; le journal des changements la détecte et sait l'annuler.
+
+Non repris : sauvegarde/restauration des GPO (contenu SYSVOL via PowerShell `Backup-GPO`) — renvoi vers GPMC.
+
+### Reste à porter (par priorité)
+
+- P2 : M365 / boîtes partagées en écriture et envoi des identifiants ou d'alertes par mail : nécessitent Exchange
+  Online (PowerShell, hors Graph) et un relais SMTP à configurer, à cadrer.
+- P3 : sauvegarde/restauration des GPO (SYSVOL), favoris, clés API, sauvegardes, page
+  d'administration (configuration actuelle par variables d'environnement), diagnostic et analyse des journaux.
+- P3 : partages SMB (droits NTFS, dossiers personnels) et résilience ransomware : appels PowerShell/SMB distants,
+  à cadrer avant tout portage (voir hors périmètre).
+
 ## Hors périmètre assumé
 
-- Exécution de scripts PowerShell distants et auto-update (refusés pour raison de sécurité).
+- Exécution de scripts PowerShell distants (refusée pour raison de sécurité). L'auto-update non signé du Python
+  est remplacé par la mise à jour signée de la phase 7.
 - Génération PDF ([NON_VÉRIFIÉ]), non portée ; exports CSV disponibles.
 
 ## Décisions techniques

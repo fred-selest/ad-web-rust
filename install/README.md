@@ -22,7 +22,7 @@ certificat AD CS, HTTPS natif, service WinSW et pare-feu. Aucun secret n'est cod
   -LdapCaFile 'C:\AD-WebInterface\ca-interne.cer'
 ```
 
-Paramètres utiles : `-HttpPort 5000`, `-HttpsPort 5443`, `-LdapPort 636`, `-BaseDn`, `-Fqdn`,
+Paramètres utiles : `-UpdatePublicKey` (active la mise à jour signée, voir `docs/mise-a-jour.md`), `-HttpPort 5000`, `-HttpsPort 5443`, `-LdapPort 636`, `-BaseDn`, `-Fqdn`,
 `-CaConfig "ca.domaine.local\NOM-CA"`, `-Template WebServer`, `-DataDir`, `-ServiceName`.
 
 ## Ce que fait le script

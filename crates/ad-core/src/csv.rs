@@ -1,6 +1,6 @@
 //! Export CSV (RFC 4180) avec neutralisation de l'injection de formules tableur.
 
-use crate::models::{Computer, Group, User};
+use crate::models::{AccountAlerts, Computer, Group, User};
 
 /// Neutralise une cellule interprétable comme formule (`=`, `+`, `-`, `@`, tabulation, retour chariot
 /// en tête) en la préfixant d'une apostrophe, puis applique les guillemets CSV si nécessaire.
@@ -25,7 +25,7 @@ fn row(fields: &[String]) -> String {
 /// BOM UTF-8 en tête : Excel détecte ainsi l'encodage (accents des noms français).
 const BOM: &str = "\u{feff}";
 
-fn build(header: &[&str], rows: impl Iterator<Item = Vec<String>>) -> String {
+pub(crate) fn build(header: &[&str], rows: impl Iterator<Item = Vec<String>>) -> String {
     let mut out = String::from(BOM);
     out.push_str(&row(&header.iter().map(|h| h.to_string()).collect::<Vec<_>>()));
     for r in rows { out.push_str(&row(&r)); }
@@ -41,6 +41,14 @@ pub fn users_csv(users: &[User]) -> String {
             yn(u.enabled), yn(u.locked), yn(u.password_never_expires),
             u.last_logon.clone().unwrap_or_default(), u.groups.join(";"),
         ]))
+}
+
+pub fn alerts_csv(a: &AccountAlerts, soon_days: u32) -> String {
+    let expiring = format!("expire_sous_{soon_days}_jours");
+    let rows = a.disabled.iter().map(|s| vec!["desactive".to_string(), s.clone()])
+        .chain(a.locked.iter().map(|s| vec!["verrouille".to_string(), s.clone()]))
+        .chain(a.expiring.iter().map(|s| vec![expiring.clone(), s.clone()]));
+    build(&["categorie", "compte"], rows)
 }
 
 pub fn groups_csv(groups: &[Group]) -> String {

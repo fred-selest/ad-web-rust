@@ -67,6 +67,9 @@ pub struct OrganizationalUnit {
     pub dn: String,
     pub name: String,
     pub description: String,
+    /// gPOptions bit 0 : héritage des stratégies bloqué.
+    #[serde(default)]
+    pub block_inheritance: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -289,6 +292,18 @@ pub enum Permission {
     ViewBitlocker,
     /// F9 : partages déclarés dans l'annuaire (page et API `/api/v1/shares/domain`).
     DomainShares,
+    /// Suppressions (comptes, groupes, ordinateurs, OU) : réservées Admin, récupérables via la corbeille AD.
+    DirectoryDelete,
+    /// Création/suppression d'unités d'organisation (structure de l'annuaire) : Admin.
+    ManageOu,
+    /// Journal des changements (photos du domaine, comparaison) : Admin.
+    ViewHistory,
+    /// Annulation d'un changement depuis le journal : Admin.
+    RevertChanges,
+    /// Mise à jour du binaire (téléchargement vérifié, installation, retour arrière) : Admin.
+    ManageUpdates,
+    /// Liens, état et héritage des GPO : Admin.
+    ManageGpo,
 }
 
 impl Permission {
@@ -298,7 +313,8 @@ impl Permission {
             Permission::DirectoryWrite | Permission::ApiRead | Permission::DomainShares => Role::Operator,
             Permission::ViewAudit | Permission::ViewSecurity | Permission::ViewM365
             | Permission::ViewReports | Permission::ApiDeleted | Permission::ApiShares
-            | Permission::ViewLaps | Permission::ViewBitlocker => Role::Admin,
+            | Permission::ViewLaps | Permission::ViewBitlocker | Permission::DirectoryDelete | Permission::ManageOu
+            | Permission::ViewHistory | Permission::RevertChanges | Permission::ManageUpdates | Permission::ManageGpo => Role::Admin,
         }
     }
 }
@@ -373,6 +389,12 @@ pub struct GroupDetail {
     pub members: Vec<String>,
     pub privileged: bool,
     pub truncated: bool,
+    /// Groupes dont ce groupe est membre (`memberOf`).
+    #[serde(default)]
+    pub member_of: Vec<String>,
+    /// Membres directs qui sont eux-mêmes des groupes (imbrication).
+    #[serde(default)]
+    pub nested_groups: Vec<String>,
 }
 
 /// Champs d'un nouveau compte (validés par `validate_new_user`).
@@ -383,6 +405,10 @@ pub struct NewUser {
     pub surname: String,
     pub display_name: String,
     pub email: String,
+    /// Attributs issus d'un modèle de création (vides = non posés).
+    pub department: String,
+    pub title: String,
+    pub description: String,
 }
 
 /// Édition des attributs principaux ; une valeur vide = attribut inchangé (jamais d'effacement).
@@ -430,7 +456,103 @@ pub fn validate_new_user(mut u: NewUser) -> Result<NewUser, String> {
     }
     if u.display_name.is_empty() { return Err("nom affiché, prénom ou nom requis".into()); }
     u.email = clean_email(&u.email)?;
+    u.department = clean_text("service", &u.department, 64)?;
+    u.title = clean_text("fonction", &u.title, 64)?;
+    u.description = clean_text("description", &u.description, 256)?;
     Ok(u)
+}
+
+/// Étendue d'un nouveau groupe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupScope { #[default] Global, DomainLocal, Universal }
+
+impl GroupScope {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "global" => Some(Self::Global),
+            "domainlocal" | "local" => Some(Self::DomainLocal),
+            "universal" => Some(Self::Universal),
+            _ => None,
+        }
+    }
+}
+
+/// Nouveau groupe (validé par `validate_new_group`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewGroup {
+    pub name: String,
+    pub description: String,
+    pub scope: GroupScope,
+    /// `true` = groupe de sécurité, `false` = liste de distribution.
+    pub security: bool,
+}
+
+impl NewGroup {
+    /// Valeur AD `groupType` (entier signé 32 bits, bit 0x80000000 = sécurité).
+    pub fn group_type(&self) -> i32 {
+        let scope: u32 = match self.scope { GroupScope::Global => 2, GroupScope::DomainLocal => 4, GroupScope::Universal => 8 };
+        (if self.security { scope | 0x8000_0000 } else { scope }) as i32
+    }
+}
+
+/// Nom d'objet saisi (groupe, OU) : 1 à 64 caractères, sans contrôle ni caractères interdits par AD
+/// pour `sAMAccountName` (`"[]:;|=+*?<>/\,`), sans point final.
+pub fn validate_object_name(label: &str, raw: &str) -> Result<String, String> {
+    let v = clean_text(label, raw, 64)?;
+    if v.is_empty() { return Err(format!("{label} requis")); }
+    if v.contains(['"', '[', ']', ':', ';', '|', '=', '+', '*', '?', '<', '>', '/', '\\', ',', '@', '#'])
+        || v.ends_with('.') || v.starts_with(' ') {
+        return Err(format!("{label} : caractères interdits"));
+    }
+    Ok(v)
+}
+
+pub fn validate_new_group(mut g: NewGroup) -> Result<NewGroup, String> {
+    g.name = validate_object_name("nom du groupe", &g.name)?;
+    if g.name.chars().count() > 63 { return Err("nom du groupe trop long (max 63)".into()); }
+    g.description = clean_text("description", &g.description, 256)?;
+    Ok(g)
+}
+
+/// Stratégie de mot de passe et de verrouillage du domaine (objet racine), en lecture seule.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasswordPolicy {
+    pub min_length: u32,
+    pub history: u32,
+    /// `None` = n'expire jamais.
+    pub max_age_days: Option<u64>,
+    pub min_age_days: u64,
+    pub complexity: bool,
+    pub reversible: bool,
+    /// 0 = jamais de verrouillage.
+    pub lockout_threshold: u32,
+    /// `None` = jusqu'au déverrouillage par un administrateur.
+    pub lockout_duration_min: Option<u64>,
+    pub lockout_window_min: u64,
+    /// Stratégies affinées (PSO) lisibles : (nom, précédence, longueur minimale).
+    pub fine_grained: Vec<(String, u32, u32)>,
+}
+
+impl PasswordPolicy {
+    /// Intervalle AD (négatif, en centaines de nanosecondes) → minutes ; `None` si « jamais »
+    /// (0 ou `i64::MIN`) ou illisible.
+    pub fn interval_minutes(raw: &str) -> Option<u64> {
+        let v: i64 = raw.trim().parse().ok()?;
+        if v == i64::MIN || v == 0 { return None; }
+        Some(v.unsigned_abs() / 600_000_000)
+    }
+
+    /// Constats lisibles par un technicien (écarts aux recommandations ANSSI/CIS courantes).
+    pub fn findings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.min_length < 12 { out.push(format!("Longueur minimale {} < 12 caractères recommandés.", self.min_length)); }
+        if !self.complexity { out.push("Complexité désactivée.".into()); }
+        if self.reversible { out.push("Chiffrement réversible activé : mots de passe récupérables en clair.".into()); }
+        if self.history < 10 { out.push(format!("Historique {} < 10 mots de passe.", self.history)); }
+        if self.lockout_threshold == 0 { out.push("Aucun seuil de verrouillage : attaques par force brute non freinées.".into()); }
+        else if self.lockout_threshold > 10 { out.push(format!("Seuil de verrouillage élevé ({}).", self.lockout_threshold)); }
+        out
+    }
 }
 
 pub fn validate_user_edit(mut e: UserEdit) -> Result<UserEdit, String> {

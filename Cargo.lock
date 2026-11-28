@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ad-core"
-version = "1.0.1"
+version = "1.5.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -13,6 +13,7 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
@@ -29,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "ad-web"
-version = "1.0.1"
+version = "1.5.0"
 dependencies = [
  "ad-core",
  "anyhow",
@@ -39,6 +40,7 @@ dependencies = [
  "chrono",
  "rcgen",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -722,6 +724,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -1426,6 +1429,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",

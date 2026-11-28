@@ -6,7 +6,7 @@ use ad_core::{
     audit::AuditLog,
     config::Config,
     directory::Directory,
-    models::{AuthContext, NewUser, ObjectKind, Permission, Role, SearchHit, UserEdit, UserSearch, UserState, PER_PAGE},
+    models::{AuthContext, GroupScope, NewGroup, NewUser, ObjectKind, Permission, Role, SearchHit, UserEdit, UserSearch, UserState, PER_PAGE},
     csv,
     rate_limit::RateLimiter,
     m365::M365Client,
@@ -39,6 +39,16 @@ pub struct AppState {
     pub offboard: Arc<OffboardStore>,
     pub rate: Arc<RateLimiter>,
     pub mfa: Arc<MfaStore>,
+    pub templates: Arc<ad_core::templates::TemplateStore>,
+    pub pw_audit: Arc<ad_core::password_audit::AuditStore>,
+    pub history: Arc<ad_core::history::HistoryStore>,
+    /// Domaines dont une photo est en cours (une seule à la fois par domaine).
+    pub snapshot_busy: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    pub updates: Arc<ad_core::update::UpdateStore>,
+    pub fetcher: Arc<dyn crate::updater::Fetcher>,
+    pub hooks: Arc<dyn crate::updater::SystemHooks>,
+    /// Dernière lecture de la release GitHub (10 min) : la page ne sollicite pas GitHub à chaque affichage.
+    pub release_cache: Arc<std::sync::Mutex<Option<(std::time::Instant, std::result::Result<ad_core::update::ReleaseInfo, String>)>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,8 +72,120 @@ pub struct ActionForm {
     #[serde(default)] pub target_ou: String,
 }
 
+/// Formulaire générique d'action sur un DN avec confirmation (suppressions).
+#[derive(Debug, Deserialize, Default)]
+pub struct ConfirmForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub confirm: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ComputerToggleForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+    /// `1` = activer, `0` = désactiver.
+    #[serde(default)] pub enable: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct GroupCreateForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub name: String,
+    #[serde(default)] pub description: String,
+    #[serde(default)] pub scope: String,
+    /// `security` (défaut) ou `distribution`.
+    #[serde(default)] pub kind: String,
+    #[serde(default)] pub ou: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct OuCreateForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub name: String,
+    #[serde(default)] pub description: String,
+    #[serde(default)] pub parent: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct GpoLinkForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub guid: String,
+    #[serde(default)] pub target: String,
+    #[serde(default)] pub action: String,
+    #[serde(default)] pub confirm: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct GpoStatusForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub guid: String,
+    #[serde(default)] pub flags: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct InheritanceForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub target: String,
+    #[serde(default)] pub block: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct DiffQuery {
+    #[serde(default)] pub old: String,
+    #[serde(default)] pub new: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RevertForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub old: String,
+    #[serde(default)] pub new: String,
+    #[serde(default)] pub event: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct DescriptionForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub description: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct TemplateForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub id: String,
+    #[serde(default)] pub name: String,
+    #[serde(default)] pub description: String,
+    #[serde(default)] pub ou: String,
+    #[serde(default)] pub groups: String,
+    #[serde(default)] pub department: String,
+    #[serde(default)] pub title: String,
+    #[serde(default)] pub user_description: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct IdForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub id: String,
+    #[serde(default)] pub confirm: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AuditRunForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub days: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ExportQuery {
+    #[serde(default)] pub id: String,
+    #[serde(default)] pub format: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UserCreateForm {
+    #[serde(default)] pub template: String,
     #[serde(default)] pub csrf_token: String,
     #[serde(default)] pub sam: String,
     #[serde(default)] pub given_name: String,
@@ -101,6 +223,10 @@ pub struct MfaEnrollForm {
 pub struct UserResetForm {
     #[serde(default)] pub csrf_token: String,
     #[serde(default)] pub dn: String,
+    /// Vide = mot de passe généré et affiché une fois.
+    #[serde(default)] pub password: String,
+    #[serde(default)] pub confirm: String,
+    #[serde(default)] pub must_change: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -416,6 +542,43 @@ where F: FnOnce() -> Result<T> + Send + 'static, T: Send + 'static {
     }
 }
 
+/// Écriture journalisée : intention fail-closed, exécution bloquante, résultat `_ok`/`_fail`.
+async fn audited<T, F>(st: &AppState, w: &WriteCall, event: &str, detail: &str, f: F) -> std::result::Result<T, Response>
+where F: FnOnce() -> Result<T> + Send + 'static, T: Send + 'static {
+    let (user, domain) = (&w.session.username, &w.ctx.domain);
+    audit_required(st, &w.session.csrf, &format!("{event}_attempt"), user, domain, detail)?;
+    match run_blocking(f).await {
+        Ok(v) => { audit_result(st, &format!("{event}_ok"), user, domain, detail); Ok(v) }
+        Err(e) => {
+            audit_result(st, &format!("{event}_fail"), user, domain, &format!("{detail} : {e}"));
+            let status = match e { AdError::NotFound(_) => StatusCode::NOT_FOUND, _ => StatusCode::INTERNAL_SERVER_ERROR };
+            Err(page(status, &w.session.csrf, "Erreur", &e.to_string()))
+        }
+    }
+}
+
+/// Permission supplémentaire après `write_prelude` (suppressions, structure) ; refus journalisé.
+fn require_write_perm(st: &AppState, w: &WriteCall, event: &str, perm: Permission) -> std::result::Result<(), Response> {
+    if w.ctx.role.allows(perm) { return Ok(()); }
+    audit_result(st, &format!("{event}_denied_role"), &w.session.username, &w.ctx.domain, &format!("{perm:?}"));
+    Err(page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", "Action réservée au rôle Admin."))
+}
+
+/// DN cible dans le domaine actif, sinon 403 journalisé.
+fn require_dn(st: &AppState, w: &WriteCall, event: &str, dn: &str) -> std::result::Result<(), Response> {
+    if dn.len() < 512 && dn_within(dn, &w.ctx.base_dn) { return Ok(()); }
+    audit_result(st, &format!("{event}_denied_dn"), &w.session.username, &w.ctx.domain, dn);
+    Err(page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", "DN hors du domaine actif."))
+}
+
+fn require_confirm(w: &WriteCall, confirm: &str) -> std::result::Result<(), Response> {
+    if confirm == "1" { Ok(()) }
+    else { Err(page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Cochez la case de confirmation pour supprimer.")) }
+}
+
+/// Chemin de retour vers le détail d'un groupe.
+fn group_url(dn: &str) -> String { format!("/groups/detail?dn={}", h::urlencode(dn)) }
+
 fn valid_ou(ou: &str, base_dn: &str) -> bool {
     let ou = ou.trim();
     !ou.is_empty() && ou.len() < 256
@@ -483,7 +646,6 @@ pub fn router(state: AppState) -> Router {
         .route("/groups/", get(|| async { redirect("/groups") }))
         .route("/computers/", get(|| async { redirect("/computers") }))
         .route("/ous/", get(|| async { redirect("/ous") }))
-        .route("/update", get(|| async { redirect("/dashboard") }))
         .route("/health", get(health))
         .route("/login", get(login_get).post(login_post))
         .route("/mfa", get(mfa_get).post(mfa_post))
@@ -502,10 +664,44 @@ pub fn router(state: AppState) -> Router {
         .route("/users/offboard/reports", get(offboard_reports))
         .route("/users/offboard/report", get(offboard_report))
         .route("/groups", get(groups_list))
+        .route("/groups/detail", get(group_detail))
+        .route("/groups/create", post(group_create))
+        .route("/groups/delete", post(group_delete))
+        .route("/users/move", post(user_move))
+        .route("/users/delete", post(user_delete))
         .route("/computers", get(computers_list))
+        .route("/computers/toggle", post(computer_toggle))
+        .route("/computers/move", post(computer_move))
+        .route("/computers/delete", post(computer_delete))
         .route("/ous", get(ous_list))
+        .route("/ous/create", post(ou_create))
+        .route("/ous/delete", post(ou_delete))
+        .route("/verrouilles/unlock-all", post(locked_unlock_all))
+        .route("/password-policy", get(password_policy_page))
+        .route("/groups/edit", post(group_edit))
+        .route("/ous/edit", post(ou_edit))
+        .route("/alerts/export", get(alerts_export))
+        .route("/templates", get(templates_list))
+        .route("/templates/save", post(template_save))
+        .route("/templates/delete", post(template_delete))
+        .route("/password-audit", get(password_audit_list))
+        .route("/password-audit/run", post(password_audit_run))
+        .route("/password-audit/report", get(password_audit_report))
+        .route("/password-audit/export", get(password_audit_export))
+        .route("/password-audit/delete", post(password_audit_delete))
+        .route("/history", get(history_list))
+        .route("/history/snapshot", post(history_snapshot))
+        .route("/history/diff", get(history_diff))
+        .route("/history/revert", post(history_revert))
+        .route("/update", get(update_page))
+        .route("/update/download", post(update_download))
+        .route("/update/apply", post(update_apply))
+        .route("/update/rollback", post(update_rollback))
         .route("/gpo", get(gpo_list))
         .route("/gpo/detail", get(gpo_detail))
+        .route("/gpo/link", post(gpo_link))
+        .route("/gpo/status", post(gpo_status))
+        .route("/gpo/inheritance", post(gpo_inheritance))
         .route("/alerts", get(alerts_list))
         .route("/bitlocker", get(bitlocker_list))
         .route("/account/password", post(own_password_change))
@@ -773,6 +969,10 @@ async fn dashboard(State(st): State<AppState>, headers: header::HeaderMap) -> Re
     let c2 = ctx.clone();
     let score = run_blocking(move || dir.security_snapshot(&c2)).await.map(|s| s.score).unwrap_or(0);
     let audit = st.audit.tail(6).unwrap_or_default();
+    if st.config.history_auto_daily && ctx.role.allows(Permission::ViewHistory)
+        && !st.history.taken_today(&ctx.domain).unwrap_or(true) {
+        spawn_snapshot(&st, &ctx, &format!("{} (photo quotidienne)", session.username));
+    }
     html(StatusCode::OK, h::dashboard_page(&session.csrf, &ctx.domain, &format!("{:?}", ctx.role), &users, &groups, &computers, score, &audit))
 }
 
@@ -806,7 +1006,10 @@ async fn users_list(State(st): State<AppState>, headers: header::HeaderMap, Quer
         Ok(u) => u,
         Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
     };
-    html(StatusCode::OK, h::users_page(&session.csrf, &users, &ctx.domain, &search))
+    let can_write = ctx.role.can_write();
+    // Modèles affichés au mieux : un fichier illisible ne doit pas bloquer la liste des comptes.
+    let templates = if can_write { st.templates.list().unwrap_or_else(|e| { tracing::error!(error = %e, "modèles illisibles"); Vec::new() }) } else { Vec::new() };
+    html(StatusCode::OK, h::users_page(&session.csrf, &users, &ctx.domain, &search, &ctx.base_dn, can_write, &templates))
 }
 
 async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<ActionForm>) -> Response {
@@ -827,7 +1030,7 @@ async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Que
     let plan: Vec<String> = offboarding::build_offboard_plan(&user, "OU=Anciens,DC=selest,DC=local")
         .into_iter().map(|s| s.detail).collect();
     let can_write = ctx.role.can_write();
-    html(StatusCode::OK, h::user_detail_page(&session.csrf, &user, &plan, can_write))
+    html(StatusCode::OK, h::user_detail_page(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete)))
 }
 
 async fn user_disable(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
@@ -1076,7 +1279,7 @@ async fn groups_list(State(st): State<AppState>, headers: header::HeaderMap) -> 
         Ok(mut groups)=>{
             let truncated = groups.len() > LIST_LIMIT;
             groups.truncate(LIST_LIMIT);
-            html(StatusCode::OK,h::groups_page(&session.csrf,&groups,truncated))
+            html(StatusCode::OK,h::groups_page(&session.csrf,&groups,truncated,ctx.role.can_write(),&format!("CN=Users,{}", ctx.base_dn)))
         }
         Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
     }
@@ -1090,7 +1293,7 @@ async fn computers_list(State(st): State<AppState>, headers: header::HeaderMap) 
         Ok(mut c)=>{
             let truncated = c.len() > LIST_LIMIT;
             c.truncate(LIST_LIMIT);
-            html(StatusCode::OK,h::computers_page(&session.csrf,&c,truncated))
+            html(StatusCode::OK,h::computers_page(&session.csrf,&c,truncated,ctx.role.can_write(),ctx.role.allows(Permission::DirectoryDelete)))
         }
         Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
     }
@@ -1514,7 +1717,7 @@ async fn ous_list(State(st): State<AppState>, headers: header::HeaderMap) -> Res
     let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
     let dir=st.directory.clone(); let c2=ctx.clone();
     match run_blocking(move||dir.list_ous(&c2,500)).await {
-        Ok(v)=>html(StatusCode::OK,h::ous_page(&session.csrf,&v)),
+        Ok(v)=>html(StatusCode::OK,h::ous_page(&session.csrf,&v,ctx.role.allows(Permission::ManageOu),&ctx.base_dn,ctx.role.allows(Permission::ManageGpo))),
         Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
     }
 }
@@ -1534,11 +1737,20 @@ async fn gpo_detail(State(st): State<AppState>, headers: header::HeaderMap, Quer
     let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
     let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
     let dir=st.directory.clone(); let c2=ctx.clone(); let guid=q.guid.clone();
-    match run_blocking(move||dir.get_gpo(&c2,&guid)).await {
-        Ok(Some(d))=>html(StatusCode::OK,h::gpo_detail_page(&session.csrf,&d)),
-        Ok(None)=>page(StatusCode::NOT_FOUND,&session.csrf,"Introuvable","GPO inconnue pour ce GUID."),
-        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
-    }
+    let d = match run_blocking(move||dir.get_gpo(&c2,&guid)).await {
+        Ok(Some(d))=>d,
+        Ok(None)=>return page(StatusCode::NOT_FOUND,&session.csrf,"Introuvable","GPO inconnue pour ce GUID."),
+        Err(e)=>return page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    };
+    // Cibles de lien proposées (domaine + OU) seulement pour qui peut modifier les GPO.
+    let targets = if ctx.role.allows(Permission::ManageGpo) {
+        let (dir, c2) = (st.directory.clone(), ctx.clone());
+        let ous = run_blocking(move || dir.list_ous(&c2, LIST_LIMIT)).await.unwrap_or_default();
+        let mut t = vec![(ctx.base_dn.clone(), format!("Domaine ({})", ctx.domain))];
+        t.extend(ous.into_iter().map(|o| (o.dn.clone(), format!("{} — {}", o.name, o.dn))));
+        Some(t)
+    } else { None };
+    html(StatusCode::OK, h::gpo_detail_page(&session.csrf, &d, targets.as_deref()))
 }
 
 /// Page des alertes de comptes (F13) : lecture seule, calculée à la demande.
@@ -1719,24 +1931,71 @@ async fn api_shares(State(st): State<AppState>, headers: header::HeaderMap) -> R
 /// F2 : création d'utilisateur (LDAPS, secret non journalisé en clair).
 /// F2 : création d utilisateur depuis le formulaire dédié.
 async fn user_create_form(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<UserCreateForm>) -> Response {
-    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "user_create_form") { Ok(w)=>w, Err(r)=>return r };
-    if !dn_within(&f.target_ou, &ctx.base_dn) {
-        audit_result(&st,"user_create_form_denied_ou",&session.username,&ctx.domain,&f.target_ou);
-        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","OU hors du domaine actif.");
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "user_create_form") { Ok(w)=>w, Err(r)=>return r };
+    let (session, ctx) = (&w.session, &w.ctx);
+    let template = if f.template.trim().is_empty() { None } else {
+        match st.templates.get(f.template.trim()) {
+            Ok(t) => Some(t),
+            Err(e) => return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", &format!("Modèle : {e}")),
+        }
+    };
+    let ou = match (f.target_ou.trim(), &template) {
+        ("", Some(t)) if !t.ou.is_empty() => t.ou.clone(),
+        ("", _) => format!("OU=Utilisateurs,{}", ctx.base_dn),
+        (v, _) => v.to_string(),
+    };
+    if !valid_ou(&ou, &ctx.base_dn) {
+        audit_result(&st,"user_create_form_denied_ou",&session.username,&ctx.domain,&ou);
+        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","OU invalide ou hors du domaine actif.");
     }
-    if f.sam.trim().is_empty() || f.password.chars().count() < 12 {
-        return page(StatusCode::BAD_REQUEST,&session.csrf,"Erreur","Compte requis et mot de passe d au moins 12 caractères.");
+    if f.password.chars().count() < 12 || f.password.chars().count() > 128 || f.password.chars().any(char::is_control) {
+        return page(StatusCode::BAD_REQUEST,&session.csrf,"Erreur","Mot de passe initial : 12 à 128 caractères.");
     }
-    if let Err(r)=audit_required(&st,&session.csrf,"user_create_form_attempt",&session.username,&ctx.domain,&f.sam){return r;}
-    let nw = NewUser { sam:f.sam.clone(), given_name:f.given_name.clone(), surname:f.surname.clone(),
-        display_name:f.display_name.clone(), email:f.email.clone() };
-    let ou=f.target_ou.clone(); let pw=f.password.clone();
-    let dir=st.directory.clone(); let c2=ctx.clone();
-    match run_blocking(move||dir.create_user(&c2,&nw,&ou,&pw)).await {
-        Ok(dn)=>{ audit_result(&st,"user_create_form_ok",&session.username,&ctx.domain,&dn); redirect("/users") }
-        Err(e)=>{ audit_result(&st,"user_create_form_fail",&session.username,&ctx.domain,&format!("{} : {e}",f.sam));
-            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()) }
+    let t = template.clone().unwrap_or_default();
+    let nw = match ad_core::models::validate_new_user(NewUser { sam:f.sam.clone(), given_name:f.given_name.clone(), surname:f.surname.clone(),
+        display_name:f.display_name.clone(), email:f.email.clone(), department: t.department.clone(), title: t.title.clone(),
+        description: t.user_description.clone() }) {
+        Ok(u) => u, Err(m) => return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", &m),
+    };
+    // Groupes du modèle résolus et contrôlés AVANT la création : un groupe interdit ou inconnu annule tout.
+    let group_dns = match resolve_template_groups(&st, ctx, &t.groups).await {
+        Ok(g) => g,
+        Err(m) => {
+            audit_result(&st, "user_create_form_denied_group", &session.username, &ctx.domain, &m);
+            return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", &m);
+        }
+    };
+    let detail = format!("{} -> {ou}{}", nw.sam, template.as_ref().map(|t| format!(" (modèle {})", t.name)).unwrap_or_default());
+    let (dir, c2, pw, ou2) = (st.directory.clone(), ctx.clone(), f.password.clone(), ou.clone());
+    let dn = match audited(&st, &w, "user_create_form", &detail, move || dir.create_user(&c2, &nw, &ou2, &pw)).await {
+        Ok(dn) => dn, Err(r) => return r,
+    };
+    if group_dns.is_empty() { return redirect(&format!("/users/detail?dn={}", h::urlencode(&dn))); }
+    let (dir, c2, d2, g2) = (st.directory.clone(), ctx.clone(), dn.clone(), group_dns.clone());
+    match audited(&st, &w, "user_create_groups", &format!("{dn} -> {}", group_dns.join(";")), move || dir.add_to_groups(&c2, &d2, &g2)).await {
+        Ok(()) => redirect(&format!("/users/detail?dn={}", h::urlencode(&dn))),
+        Err(_) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Création partielle",
+            "Le compte a été créé, mais l'ajout aux groupes du modèle a échoué : vérifiez ses groupes depuis sa fiche."),
     }
+}
+
+/// Résout les groupes d'un modèle (nom ou DN) en DN et applique `check_group_target` à chacun.
+async fn resolve_template_groups(st: &AppState, ctx: &AuthContext, groups: &[String]) -> std::result::Result<Vec<String>, String> {
+    if groups.is_empty() { return Ok(Vec::new()); }
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    let all = run_blocking(move || dir.list_groups(&c2, 5000)).await.map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for g in groups {
+        let dn = if g.contains('=') {
+            all.iter().find(|x| x.dn.eq_ignore_ascii_case(g)).map(|x| x.dn.clone())
+        } else {
+            all.iter().find(|x| x.name.eq_ignore_ascii_case(g)).map(|x| x.dn.clone())
+        }.ok_or_else(|| format!("groupe du modèle introuvable : {g}"))?;
+        let (dir, c2, d2) = (st.directory.clone(), ctx.clone(), dn.clone());
+        run_blocking(move || dir.check_group_target(&c2, &d2)).await.map_err(|e| format!("{g} : {e}"))?;
+        out.push(dn);
+    }
+    Ok(out)
 }
 
 /// F2 : édition des attributs principaux d un compte.
@@ -1764,24 +2023,39 @@ async fn user_edit_form(State(st): State<AppState>, headers: header::HeaderMap, 
 
 /// F2 : réinitialisation de mot de passe. Le secret généré n est ni journalisé ni conservé.
 async fn user_reset_form(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<UserResetForm>) -> Response {
-    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "user_reset_password") { Ok(w)=>w, Err(r)=>return r };
-    if !dn_within(&f.dn, &ctx.base_dn) {
-        audit_result(&st,"user_reset_denied_dn",&session.username,&ctx.domain,&f.dn);
-        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","DN hors du domaine actif.");
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "user_reset_password") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_dn(&st, &w, "user_reset", &f.dn) { return r; }
+    let (dir, c2, dn_chk) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    if let Err(e) = run_blocking(move || dir.check_write_target(&c2, &dn_chk, true)).await {
+        audit_result(&st,"user_reset_denied_target",&w.session.username,&w.ctx.domain,&format!("{} : {e}",f.dn));
+        return page(StatusCode::FORBIDDEN,&w.session.csrf,"Refusé",&e.to_string());
     }
-    let dir=st.directory.clone(); let c2=ctx.clone(); let dn_chk=f.dn.clone();
-    if let Err(e)=run_blocking(move||dir.check_write_target(&c2,&dn_chk,true)).await {
-        audit_result(&st,"user_reset_denied_target",&session.username,&ctx.domain,&format!("{} : {e}",f.dn));
-        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé",&e.to_string());
-    }
-    if let Err(r)=audit_required(&st,&session.csrf,"user_reset_attempt",&session.username,&ctx.domain,&f.dn){return r;}
-    let secret=security::generate_password(24);
-    let dir=st.directory.clone(); let c2=ctx.clone(); let dn=f.dn.clone(); let dn_run=dn.clone();
-    match run_blocking(move||dir.reset_password(&c2,&dn_run,&secret)).await {
-        Ok(())=>{ audit_result(&st,"user_reset_ok",&session.username,&ctx.domain,&dn);
-            page(StatusCode::OK,&session.csrf,"Mot de passe réinitialisé","Un nouveau mot de passe a été appliqué. Il n a pas été journalisé.") }
-        Err(e)=>{ audit_result(&st,"user_reset_fail",&session.username,&ctx.domain,&format!("{} : {e}",dn));
-            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()) }
+    let (secret, generated) = if f.password.is_empty() {
+        let p = security::generate_password(16);
+        (p.clone(), Some(p))
+    } else {
+        if f.password != f.confirm { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "La confirmation ne correspond pas."); }
+        let n = f.password.chars().count();
+        if !(12..=128).contains(&n) || f.password.chars().any(char::is_control) {
+            return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Mot de passe : 12 à 128 caractères.");
+        }
+        (f.password.clone(), None)
+    };
+    let must_change = f.must_change == "1";
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    let sam = run_blocking(move || dir.get_user(&c2, &dn)).await.ok().flatten()
+        .map(|u| u.sam_account_name).unwrap_or_else(|| f.dn.clone());
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    // Le secret n'apparaît jamais dans le détail journalisé.
+    let detail = format!("{}{}", f.dn, if must_change { " (changement obligatoire)" } else { "" });
+    let res = audited(&st, &w, "user_reset", &detail, move || {
+        dir.reset_password(&c2, &dn, &secret)?;
+        if must_change { dir.force_password_change(&c2, &dn)?; }
+        Ok(())
+    }).await;
+    match res {
+        Ok(()) => html(StatusCode::OK, h::password_reset_done_page(&w.session.csrf, &sam, generated.as_deref(), must_change)),
+        Err(r) => r,
     }
 }
 
@@ -1796,7 +2070,7 @@ async fn user_create(State(st): State<AppState>, headers: header::HeaderMap, For
     let ou=f.target_ou.clone();
     let name=f.dn.clone();
     let pw: String = f.domain.clone();
-    let nw = NewUser { sam: name, given_name: String::new(), surname: String::new(), display_name: String::new(), email: String::new() };
+    let nw = NewUser { sam: name, ..Default::default() };
     match run_blocking(move||dir.create_user(&c2,&nw,&ou,&pw)).await {
         Ok(dn)=>{ audit_result(&st,"user_create_ok",&session.username,&ctx.domain,&dn); redirect("/users") }
         Err(e)=>{
@@ -1812,7 +2086,7 @@ async fn own_password_change(State(st): State<AppState>, headers: header::Header
     if let Err(r) = check_csrf(&st, &session.id, &f.csrf_token) { return r; }
     let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
     if let Err(r) = require_write(&session) { return r; }
-    if let Err(e) = ad_core::security::validate_new_password(&f.new_password, &f.old_password, &f.confirm_password) {
+    if let Err(e) = ad_core::security::validate_new_password(&f.old_password, &f.new_password, &f.confirm_password) {
         return html(StatusCode::OK, h::own_password_page(&session.csrf, Some(&e)));
     }
     let dir=st.directory.clone(); let c2=ctx.clone();
@@ -1831,59 +2105,744 @@ async fn own_password_change(State(st): State<AppState>, headers: header::Header
 
 /// F6 : ajout de membres à un groupe (Operator, hors groupes privilégiés).
 async fn group_add_members(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GroupForm>) -> Response {
-    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "group_add_members") { Ok(w)=>w, Err(r)=>return r };
-    if !dn_within(&f.dn, &ctx.base_dn) {
-        audit_result(&st,"group_add_members_denied_dn",&session.username,&ctx.domain,&f.dn);
-        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","DN hors du domaine actif.");
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "group_add_members") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_dn(&st, &w, "group_add_members", &f.dn) { return r; }
+    // Garde-fou du GROUPE : un Operator ne modifie jamais un groupe privilégié (sinon auto-promotion possible).
+    let (dir, c2, g) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    if let Err(e) = run_blocking(move || dir.check_group_target(&c2, &g)).await {
+        audit_result(&st, "group_add_members_denied_group", &w.session.username, &w.ctx.domain, &format!("{} : {e}", f.dn));
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string());
     }
-    let dir=st.directory.clone(); let c2=ctx.clone();
-    let (dn,m)= (f.dn.clone(), f.member.clone());
-    let member_chk = m.clone();
-    let mc = member_chk.clone();
-    if let Err(e)=run_blocking(move||dir.check_write_target(&c2,&mc,true)).await {
-        audit_result(&st,"group_add_members_denied_target",&session.username,&ctx.domain,&format!("{dn} : {member_chk} : {e}"));
-        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé",&e.to_string());
+    let m = match resolve_member(&st, &w.ctx, &f.member).await {
+        Ok(m) => m, Err(msg) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &msg),
+    };
+    let dn = f.dn.clone();
+    let (dir, c2, mc) = (st.directory.clone(), w.ctx.clone(), m.clone());
+    if let Err(e) = run_blocking(move || dir.check_write_target(&c2, &mc, true)).await {
+        audit_result(&st, "group_add_members_denied_target", &w.session.username, &w.ctx.domain, &format!("{dn} : {m} : {e}"));
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string());
     }
-    if let Err(r)=audit_required(&st,&session.csrf,"group_add_members_attempt",&session.username,&ctx.domain,&format!("{m} -> {dn}")){return r;}
-    let dir=st.directory.clone(); let c2=ctx.clone(); let dn2=dn.clone(); let m2=m.clone();
-    match run_blocking(move||dir.add_to_groups(&c2,&m2,&[dn2])).await {
-        Ok(())=>{
-            audit_result(&st,"group_add_members_ok",&session.username,&ctx.domain,&dn);
-            redirect("/groups")
-        }
-        Err(e)=>{
-            audit_result(&st,"group_add_members_fail",&session.username,&ctx.domain,&format!("{dn} : {e}"));
-            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string())
-        }
+    let (dir, c2, dn2, m2) = (st.directory.clone(), w.ctx.clone(), dn.clone(), m.clone());
+    match audited(&st, &w, "group_add_members", &format!("{m} -> {dn}"), move || dir.add_to_groups(&c2, &m2, &[dn2])).await {
+        Ok(()) => redirect(&group_url(&dn)),
+        Err(r) => r,
     }
 }
 
 /// F6 : retrait de membres d'un groupe.
 async fn group_remove_members(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GroupForm>) -> Response {
-    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "group_remove_members") { Ok(w)=>w, Err(r)=>return r };
-    if !dn_within(&f.dn, &ctx.base_dn) {
-        audit_result(&st,"group_remove_members_denied_dn",&session.username,&ctx.domain,&f.dn);
-        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","DN hors du domaine actif.");
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "group_remove_members") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_dn(&st, &w, "group_remove_members", &f.dn) { return r; }
+    // Garde-fou du GROUPE : un Operator ne modifie jamais un groupe privilégié (sinon auto-promotion possible).
+    let (dir, c2, g) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    if let Err(e) = run_blocking(move || dir.check_group_target(&c2, &g)).await {
+        audit_result(&st, "group_remove_members_denied_group", &w.session.username, &w.ctx.domain, &format!("{} : {e}", f.dn));
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string());
     }
-    let dir=st.directory.clone(); let c2=ctx.clone();
-    let (dn,m)= (f.dn.clone(), f.member.clone());
-    let member_chk = m.clone();
-    let mc = member_chk.clone();
-    if let Err(e)=run_blocking(move||dir.check_write_target(&c2,&mc,true)).await {
-        audit_result(&st,"group_remove_members_denied_target",&session.username,&ctx.domain,&format!("{dn} : {member_chk} : {e}"));
-        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé",&e.to_string());
+    let m = match resolve_member(&st, &w.ctx, &f.member).await {
+        Ok(m) => m, Err(msg) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &msg),
+    };
+    let dn = f.dn.clone();
+    let (dir, c2, mc) = (st.directory.clone(), w.ctx.clone(), m.clone());
+    if let Err(e) = run_blocking(move || dir.check_write_target(&c2, &mc, true)).await {
+        audit_result(&st, "group_remove_members_denied_target", &w.session.username, &w.ctx.domain, &format!("{dn} : {m} : {e}"));
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string());
     }
-    if let Err(r)=audit_required(&st,&session.csrf,"group_remove_members_attempt",&session.username,&ctx.domain,&format!("{dn} : {m}")){return r;}
-    let dir=st.directory.clone(); let c2=ctx.clone(); let dn2=dn.clone(); let m2=m.clone();
-    match run_blocking(move||dir.remove_from_groups(&c2,&m2,&[dn2])).await {
-        Ok(())=>{
-            audit_result(&st,"group_remove_members_ok",&session.username,&ctx.domain,&dn);
-            redirect("/groups")
+    let (dir, c2, dn2, m2) = (st.directory.clone(), w.ctx.clone(), dn.clone(), m.clone());
+    match audited(&st, &w, "group_remove_members", &format!("{dn} : {m}"), move || dir.remove_from_groups(&c2, &m2, &[dn2])).await {
+        Ok(()) => redirect(&group_url(&dn)),
+        Err(r) => r,
+    }
+}
+
+// ---- Lot de parité : groupes, comptes, ordinateurs, OU, stratégie ----
+
+async fn group_detail(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<ActionForm>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::DirectoryRead) { Ok(c) => c, Err(r) => return r };
+    if !dn_within(&q.dn, &ctx.base_dn) {
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "DN hors du domaine actif.");
+    }
+    let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), q.dn.clone());
+    match run_blocking(move || dir.get_group(&c2, &dn, LIST_LIMIT)).await {
+        Ok(Some(g)) => html(StatusCode::OK, h::group_detail_page(&session.csrf, &g, ctx.role.can_write(),
+            ctx.role.allows(Permission::DirectoryDelete))),
+        Ok(None) => page(StatusCode::NOT_FOUND, &session.csrf, "Introuvable", "Groupe introuvable."),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+async fn group_create(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GroupCreateForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "group_create") { Ok(w) => w, Err(r) => return r };
+    if !valid_ou(&f.ou, &w.ctx.base_dn) {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "OU de destination invalide ou hors domaine.");
+    }
+    let Some(scope) = GroupScope::parse(&f.scope) else {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Étendue de groupe inconnue.");
+    };
+    let security = match f.kind.trim() { "" | "security" => true, "distribution" => false,
+        _ => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Type de groupe inconnu.") };
+    let group = match ad_core::models::validate_new_group(NewGroup { name: f.name, description: f.description, scope, security }) {
+        Ok(g) => g, Err(m) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &m),
+    };
+    // Un nom de groupe privilégié créerait un groupe donnant un rôle applicatif : refusé à un non-Admin.
+    if w.ctx.role != Role::Admin && ad_core::models::group_is_privileged(&group.name, false) {
+        audit_result(&st, "group_create_denied_target", &w.session.username, &w.ctx.domain, &group.name);
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", "Nom de groupe réservé au rôle Admin.");
+    }
+    let (dir, c2, ou) = (st.directory.clone(), w.ctx.clone(), f.ou.trim().to_string());
+    let detail = format!("{} -> {ou}", group.name);
+    match audited(&st, &w, "group_create", &detail, move || dir.create_group(&c2, &group, &ou)).await {
+        Ok(dn) => redirect(&group_url(&dn)),
+        Err(r) => r,
+    }
+}
+
+async fn group_delete(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ConfirmForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "group_delete") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "group_delete", Permission::DirectoryDelete) { return r; }
+    if let Err(r) = require_dn(&st, &w, "group_delete", &f.dn) { return r; }
+    if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "group_delete", &f.dn, move || dir.delete_group(&c2, &dn)).await {
+        Ok(()) => redirect("/groups"),
+        Err(r) => r,
+    }
+}
+
+/// Membre saisi par identifiant (sAMAccountName exact) ou par DN.
+async fn resolve_member(st: &AppState, ctx: &AuthContext, raw: &str) -> std::result::Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 256 || raw.contains(['\0', '\r', '\n']) { return Err("membre invalide".into()); }
+    if raw.contains('=') {
+        return if dn_within(raw, &ctx.base_dn) { Ok(raw.to_string()) } else { Err("membre hors du domaine actif".into()) };
+    }
+    let (dir, c2, needle) = (st.directory.clone(), ctx.clone(), raw.to_string());
+    let users = run_blocking(move || dir.list_users(&c2, Some(&needle), 50)).await.map_err(|e| e.to_string())?;
+    users.into_iter().find(|u| u.sam_account_name.eq_ignore_ascii_case(raw)).map(|u| u.dn)
+        .ok_or_else(|| format!("aucun compte « {raw} »"))
+}
+
+async fn user_move(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "user_move") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_dn(&st, &w, "user_move", &f.dn) { return r; }
+    if !valid_ou(&f.target_ou, &w.ctx.base_dn) {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "OU de destination invalide ou hors domaine.");
+    }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    if let Err(e) = run_blocking(move || dir.check_write_target(&c2, &dn, true)).await {
+        audit_result(&st, "user_move_denied_target", &w.session.username, &w.ctx.domain, &format!("{} : {e}", f.dn));
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string());
+    }
+    let target = f.target_ou.trim().to_string();
+    let new_dn = format!("{},{target}", offboarding::rdn_of(&f.dn));
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "user_move", &format!("{} -> {target}", f.dn), move || dir.move_user(&c2, &dn, &target)).await {
+        Ok(()) => redirect(&format!("/users/detail?dn={}", h::urlencode(&new_dn))),
+        Err(r) => r,
+    }
+}
+
+async fn user_delete(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ConfirmForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "user_delete") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "user_delete", Permission::DirectoryDelete) { return r; }
+    if let Err(r) = require_dn(&st, &w, "user_delete", &f.dn) { return r; }
+    if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    if let Err(e) = run_blocking(move || dir.check_write_target(&c2, &dn, true)).await {
+        audit_result(&st, "user_delete_denied_target", &w.session.username, &w.ctx.domain, &format!("{} : {e}", f.dn));
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string());
+    }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "user_delete", &f.dn, move || dir.delete_user(&c2, &dn)).await {
+        Ok(()) => redirect("/users"),
+        Err(r) => r,
+    }
+}
+
+async fn computer_toggle(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ComputerToggleForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "computer_toggle") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_dn(&st, &w, "computer_toggle", &f.dn) { return r; }
+    let enable = match f.enable.as_str() { "1" => true, "0" => false,
+        _ => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Action inconnue.") };
+    let event = if enable { "computer_enable" } else { "computer_disable" };
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, event, &f.dn, move || dir.set_computer_enabled(&c2, &dn, enable)).await {
+        Ok(()) => redirect("/computers"),
+        Err(r) => r,
+    }
+}
+
+async fn computer_move(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "computer_move") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_dn(&st, &w, "computer_move", &f.dn) { return r; }
+    if !valid_ou(&f.target_ou, &w.ctx.base_dn) {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "OU de destination invalide ou hors domaine.");
+    }
+    let target = f.target_ou.trim().to_string();
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "computer_move", &format!("{} -> {target}", f.dn), move || dir.move_computer(&c2, &dn, &target)).await {
+        Ok(()) => redirect("/computers"),
+        Err(r) => r,
+    }
+}
+
+async fn computer_delete(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ConfirmForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "computer_delete") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "computer_delete", Permission::DirectoryDelete) { return r; }
+    if let Err(r) = require_dn(&st, &w, "computer_delete", &f.dn) { return r; }
+    if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "computer_delete", &f.dn, move || dir.delete_computer(&c2, &dn)).await {
+        Ok(()) => redirect("/computers"),
+        Err(r) => r,
+    }
+}
+
+async fn ou_create(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<OuCreateForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "ou_create") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "ou_create", Permission::ManageOu) { return r; }
+    let parent = f.parent.trim().to_string();
+    let parent_ok = parent.eq_ignore_ascii_case(w.ctx.base_dn.trim()) || valid_ou(&parent, &w.ctx.base_dn);
+    if !parent_ok {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Conteneur parent invalide ou hors domaine.");
+    }
+    let name = match ad_core::models::validate_object_name("nom de l'OU", &f.name) {
+        Ok(n) => n, Err(m) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &m),
+    };
+    let desc = f.description.trim().to_string();
+    if desc.chars().count() > 256 || desc.chars().any(char::is_control) {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Description invalide.");
+    }
+    let (dir, c2) = (st.directory.clone(), w.ctx.clone());
+    let detail = format!("{name} -> {parent}");
+    match audited(&st, &w, "ou_create", &detail, move || dir.create_ou(&c2, &name, &desc, &parent)).await {
+        Ok(_) => redirect("/ous"),
+        Err(r) => r,
+    }
+}
+
+async fn ou_delete(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ConfirmForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "ou_delete") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "ou_delete", Permission::ManageOu) { return r; }
+    if let Err(r) = require_dn(&st, &w, "ou_delete", &f.dn) { return r; }
+    if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+    if !f.dn.trim().to_ascii_uppercase().starts_with("OU=") {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Ce DN n'est pas une OU.");
+    }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "ou_delete", &f.dn, move || dir.delete_ou(&c2, &dn)).await {
+        Ok(()) => redirect("/ous"),
+        Err(r) => r,
+    }
+}
+
+/// Déverrouille tous les comptes verrouillés listés (au plus `LIST_LIMIT`), un journal par compte.
+async fn locked_unlock_all(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "unlock_all") { Ok(w) => w, Err(r) => return r };
+    let (dir, c2) = (st.directory.clone(), w.ctx.clone());
+    let locked = match run_blocking(move || dir.list_locked_users(&c2, LIST_LIMIT)).await {
+        Ok(v) => v, Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e.to_string()),
+    };
+    if let Err(r) = audit_required(&st, &w.session.csrf, "unlock_all_attempt", &w.session.username, &w.ctx.domain,
+        &format!("{} compte(s)", locked.len())) { return r; }
+    let (mut ok, mut failed) = (0usize, Vec::new());
+    for u in locked {
+        let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), u.dn.clone());
+        match run_blocking(move || dir.unlock_user(&c2, &dn)).await {
+            Ok(()) => { ok += 1; audit_result(&st, "unlock_user", &w.session.username, &w.ctx.domain, &u.dn); }
+            Err(e) => {
+                audit_result(&st, "unlock_user_fail", &w.session.username, &w.ctx.domain, &format!("{} : {e}", u.dn));
+                failed.push(format!("{} ({e})", u.sam_account_name));
+            }
         }
-        Err(e)=>{
-            audit_result(&st,"group_remove_members_fail",&session.username,&ctx.domain,&format!("{dn} : {e}"));
-            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string())
+    }
+    if failed.is_empty() { return redirect("/verrouilles"); }
+    page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Déverrouillage partiel",
+        &format!("{ok} compte(s) déverrouillé(s) ; échecs : {}", failed.join(", ")))
+}
+
+/// Stratégie de mot de passe et de verrouillage (lecture, Admin comme la page Sécurité).
+async fn password_policy_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c) => c, Err(r) => return r };
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    match run_blocking(move || dir.password_policy(&c2)).await {
+        Ok(p) => html(StatusCode::OK, h::password_policy_page(&session.csrf, &p)),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+// ---- Lot 2 : description groupe/OU, modèles, audit des mots de passe, export des alertes ----
+
+async fn group_edit(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<DescriptionForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "group_edit") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_dn(&st, &w, "group_edit", &f.dn) { return r; }
+    let desc = match clean_description(&f.description) { Ok(d) => d, Err(r) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", r) };
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "group_edit", &format!("{} : description", f.dn), move || dir.update_group_description(&c2, &dn, &desc)).await {
+        Ok(()) => redirect(&group_url(&f.dn)),
+        Err(r) => r,
+    }
+}
+
+async fn ou_edit(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<DescriptionForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "ou_edit") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "ou_edit", Permission::ManageOu) { return r; }
+    if let Err(r) = require_dn(&st, &w, "ou_edit", &f.dn) { return r; }
+    let desc = match clean_description(&f.description) { Ok(d) => d, Err(r) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", r) };
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "ou_edit", &format!("{} : description", f.dn), move || dir.update_ou_description(&c2, &dn, &desc)).await {
+        Ok(()) => redirect("/ous"),
+        Err(r) => r,
+    }
+}
+
+fn clean_description(raw: &str) -> std::result::Result<String, &'static str> {
+    let d = raw.trim();
+    if d.chars().count() > 256 || d.chars().any(char::is_control) { return Err("Description invalide (256 caractères, sans contrôle)."); }
+    Ok(d.to_string())
+}
+
+/// Export CSV des alertes de comptes (désactivés, verrouillés, expirations proches).
+async fn alerts_export(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<FormatQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::DirectoryRead) { Ok(c) => c, Err(r) => return r };
+    if !matches!(q.format.trim(), "" | "csv") { return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "Format inconnu (csv)."); }
+    let (dir, c2, soon) = (st.directory.clone(), ctx.clone(), st.config.alert_expiry_days);
+    match run_blocking(move || dir.account_alerts(&c2, soon, 5000)).await {
+        Ok(a) => csv_response("alertes-comptes.csv", csv::alerts_csv(&a, soon)),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+async fn templates_list(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<ReportQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::DirectoryWrite) { Ok(c) => c, Err(r) => return r };
+    let all = match st.templates.list() { Ok(v) => v, Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()) };
+    let editing = all.iter().find(|t| !q.id.is_empty() && t.id == q.id);
+    html(StatusCode::OK, h::templates_page(&session.csrf, &all, &ctx.base_dn, editing))
+}
+
+async fn template_save(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<TemplateForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "template_save") { Ok(w) => w, Err(r) => return r };
+    let t = ad_core::templates::UserTemplate { id: f.id.trim().to_string(), name: f.name, description: f.description, ou: f.ou,
+        groups: Vec::new(), department: f.department, title: f.title, user_description: f.user_description, created: String::new() };
+    let t = match ad_core::templates::validate_template(t, &f.groups, &w.ctx.base_dn) {
+        Ok(t) => t, Err(m) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &m),
+    };
+    if !t.id.is_empty() && !ad_core::jsonstore::valid_id(&t.id) {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Identifiant de modèle invalide.");
+    }
+    let detail = format!("{} groupes=[{}]", t.name, t.groups.join(";"));
+    if let Err(r) = audit_required(&st, &w.session.csrf, "template_save_attempt", &w.session.username, &w.ctx.domain, &detail) { return r; }
+    match st.templates.save(t) {
+        Ok(id) => { audit_result(&st, "template_save_ok", &w.session.username, &w.ctx.domain, &format!("{id} {detail}")); redirect("/templates") }
+        Err(e) => page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &e.to_string()),
+    }
+}
+
+async fn template_delete(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<IdForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "template_delete") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+    if let Err(r) = audit_required(&st, &w.session.csrf, "template_delete_attempt", &w.session.username, &w.ctx.domain, &f.id) { return r; }
+    match st.templates.delete(&f.id) {
+        Ok(()) => { audit_result(&st, "template_delete_ok", &w.session.username, &w.ctx.domain, &f.id); redirect("/templates") }
+        Err(e) => page(StatusCode::NOT_FOUND, &w.session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+async fn password_audit_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c) => c, Err(r) => return r };
+    match st.pw_audit.list(&ctx.domain, 50) {
+        Ok(h) => html(StatusCode::OK, h::password_audit_page(&session.csrf, &h, true)),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+async fn password_audit_run(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<AuditRunForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "password_audit") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "password_audit", Permission::ViewSecurity) { return r; }
+    let days: u32 = match f.days.trim() { "" => 90, v => match v.parse() { Ok(d) if (30..=3650).contains(&d) => d,
+        _ => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Ancienneté : 30 à 3650 jours.") } };
+    let (dir, c2) = (st.directory.clone(), w.ctx.clone());
+    let findings = match audited(&st, &w, "password_audit", &format!("seuil {days} j"), move || dir.password_audit(&c2, days)).await {
+        Ok(v) => v, Err(r) => return r,
+    };
+    let report = ad_core::password_audit::AuditReport::new(&w.ctx.domain, &w.session.username, days, findings);
+    if let Err(e) = st.pw_audit.save(&report) {
+        tracing::error!(error = %e, "audit des mots de passe non enregistré");
+        return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", "Audit exécuté mais non enregistrable.");
+    }
+    redirect(&format!("/password-audit/report?id={}", report.id))
+}
+
+async fn password_audit_report(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<ReportQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c) => c, Err(r) => return r };
+    let r = match st.pw_audit.load(&ctx.domain, &q.id) {
+        Ok(r) => r, Err(AdError::NotFound(_)) => return page(StatusCode::NOT_FOUND, &session.csrf, "Introuvable", "Audit introuvable."),
+        Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    };
+    let prev = st.pw_audit.previous(&ctx.domain, &r.id).ok().flatten();
+    let deltas = prev.as_ref().map(|p| ad_core::password_audit::compare(p, &r)).unwrap_or_default();
+    let cmp = prev.as_ref().map(|p| (p, deltas.as_slice()));
+    html(StatusCode::OK, h::audit_report_page(&session.csrf, &r, cmp, ctx.role.allows(Permission::DirectoryDelete)))
+}
+
+async fn password_audit_export(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<ExportQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c) => c, Err(r) => return r };
+    let fmt = match parse_format(&q.format) { Ok(f) => f, Err(r) => return r };
+    let r = match st.pw_audit.load(&ctx.domain, &q.id) {
+        Ok(r) => r, Err(_) => return page(StatusCode::NOT_FOUND, &session.csrf, "Introuvable", "Audit introuvable."),
+    };
+    audit_result(&st, "password_audit_export", &session.username, &ctx.domain, &r.id);
+    match fmt {
+        ApiFormat::Csv => csv_response(&format!("audit-mdp-{}.csv", &r.id[..8]), ad_core::password_audit::report_csv(&r)),
+        ApiFormat::Json => (StatusCode::OK, [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"audit-mdp-{}.json\"", &r.id[..8])),
+        ], serde_json::to_string_pretty(&r).unwrap_or_default()).into_response(),
+    }
+}
+
+async fn password_audit_delete(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<IdForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "password_audit_delete") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "password_audit_delete", Permission::DirectoryDelete) { return r; }
+    if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+    if let Err(r) = audit_required(&st, &w.session.csrf, "password_audit_delete_attempt", &w.session.username, &w.ctx.domain, &f.id) { return r; }
+    match st.pw_audit.delete(&w.ctx.domain, &f.id) {
+        Ok(()) => { audit_result(&st, "password_audit_delete_ok", &w.session.username, &w.ctx.domain, &f.id); redirect("/password-audit") }
+        Err(e) => page(StatusCode::NOT_FOUND, &w.session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+// ---- Journal des changements (photos du domaine, comparaison, annulation) ----
+
+/// Lance une photo en arrière-plan ; `false` si une photo de ce domaine est déjà en cours.
+fn spawn_snapshot(st: &AppState, ctx: &AuthContext, by: &str) -> bool {
+    let key = ctx.domain.to_ascii_lowercase();
+    match st.snapshot_busy.lock() {
+        Ok(mut busy) => { if !busy.insert(key.clone()) { return false; } }
+        Err(_) => return false,
+    }
+    let (st2, c2, by) = (st.clone(), ctx.clone(), by.to_string());
+    tokio::spawn(async move {
+        let (dir, c3) = (st2.directory.clone(), c2.clone());
+        match run_blocking(move || dir.snapshot(&c3)).await {
+            Ok(data) => match st2.history.save(&c2.domain, &by, data) {
+                Ok(s) => audit_result(&st2, "history_snapshot_ok", &by, &c2.domain, &s.name),
+                Err(e) => { tracing::error!(error = %e, "photo du domaine non enregistrée");
+                    audit_result(&st2, "history_snapshot_fail", &by, &c2.domain, &e.to_string()) }
+            },
+            Err(e) => audit_result(&st2, "history_snapshot_fail", &by, &c2.domain, &e.to_string()),
         }
+        if let Ok(mut busy) = st2.snapshot_busy.lock() { busy.remove(&key); }
+    });
+    true
+}
+
+fn snapshot_running(st: &AppState, domain: &str) -> bool {
+    st.snapshot_busy.lock().map(|b| b.contains(&domain.to_ascii_lowercase())).unwrap_or(false)
+}
+
+async fn history_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewHistory) { Ok(c) => c, Err(r) => return r };
+    match st.history.list(&ctx.domain, ad_core::history::MAX_SNAPSHOTS) {
+        Ok(v) => html(StatusCode::OK, h::history_page(&session.csrf, &v, snapshot_running(&st, &ctx.domain), st.config.history_auto_daily)),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+async fn history_snapshot(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "history_snapshot") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "history_snapshot", Permission::ViewHistory) { return r; }
+    if let Err(r) = audit_required(&st, &w.session.csrf, "history_snapshot_attempt", &w.session.username, &w.ctx.domain, "photo manuelle") { return r; }
+    spawn_snapshot(&st, &w.ctx, &w.session.username);
+    redirect("/history")
+}
+
+/// Charge deux photos (par défaut : `new` = la plus récente, `old` = celle qui la précède).
+fn load_pair(st: &AppState, domain: &str, old: &str, new: &str)
+    -> std::result::Result<(ad_core::history::Snapshot, ad_core::history::Snapshot, Vec<String>), String> {
+    let names = st.history.names(domain).map_err(|e| e.to_string())?;
+    let new = if new.is_empty() { names.first().cloned().ok_or("aucune photo")? } else { new.to_string() };
+    let old = if old.is_empty() { st.history.previous(domain, &new).map_err(|e| e.to_string())?.ok_or("aucune photo antérieure à comparer")? } else { old.to_string() };
+    let (a, b) = (st.history.load(domain, &old).map_err(|e| e.to_string())?, st.history.load(domain, &new).map_err(|e| e.to_string())?);
+    // Toujours de la plus ancienne vers la plus récente : le sens des annulations en dépend.
+    if a.name > b.name { return Err("la photo de départ doit précéder la photo d'arrivée".into()); }
+    Ok((a, b, names))
+}
+
+async fn history_diff(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<DiffQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewHistory) { Ok(c) => c, Err(r) => return r };
+    let (old, new, names) = match load_pair(&st, &ctx.domain, q.old.trim(), q.new.trim()) {
+        Ok(p) => p, Err(m) => return page(StatusCode::NOT_FOUND, &session.csrf, "Comparaison impossible", &m),
+    };
+    let events = ad_core::history::diff(&old.data, &new.data);
+    let reverts = st.history.reverts(&ctx.domain).unwrap_or_default();
+    html(StatusCode::OK, h::history_diff_page(&session.csrf, &h::DiffView { old: &old, new: &new, names: &names, events: &events,
+        reverts: &reverts, can_revert: ctx.role.allows(Permission::RevertChanges) }))
+}
+
+async fn history_revert(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<RevertForm>) -> Response {
+    use ad_core::history::Revert;
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "history_revert") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "history_revert", Permission::RevertChanges) { return r; }
+    let (old, new, _) = match load_pair(&st, &w.ctx.domain, f.old.trim(), f.new.trim()) {
+        Ok(p) => p, Err(m) => return page(StatusCode::NOT_FOUND, &w.session.csrf, "Introuvable", &m),
+    };
+    // L'opération est recalculée depuis les photos : le formulaire ne transmet que l'identifiant.
+    let events = ad_core::history::diff(&old.data, &new.data);
+    let Some(ev) = events.into_iter().find(|e| e.id == f.event) else {
+        return page(StatusCode::NOT_FOUND, &w.session.csrf, "Introuvable", "Changement introuvable entre ces photos.");
+    };
+    let Some(rv) = ev.revert.clone() else {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Ce changement ne peut pas être annulé automatiquement.");
+    };
+    if !rv.within(&w.ctx.base_dn) {
+        audit_result(&st, "history_revert_denied_dn", &w.session.username, &w.ctx.domain, &ev.title);
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", "Objet hors du domaine actif.");
+    }
+    let back = format!("/history/diff?old={}&new={}", old.name, new.name);
+    let key = ad_core::history::revert_key(&old.name, &new.name, &ev.id);
+    if let Err(e) = st.history.mark_reverted(&w.ctx.domain, &key, &w.session.username) {
+        return page(StatusCode::CONFLICT, &w.session.csrf, "Refusé", &e.to_string());
+    }
+    let (dir, c2, op) = (st.directory.clone(), w.ctx.clone(), rv.clone());
+    let detail = format!("{} [{}]", ev.title, rv.label());
+    let res = audited(&st, &w, "history_revert", &detail, move || match &op {
+        Revert::RemoveMember { group, member } => { dir.check_group_target(&c2, group)?; dir.remove_from_groups(&c2, member, std::slice::from_ref(group)) }
+        Revert::AddMember { group, member } => { dir.check_group_target(&c2, group)?; dir.add_to_groups(&c2, member, std::slice::from_ref(group)) }
+        Revert::SetEnabled { dn, enabled: true } => dir.enable_user(&c2, dn),
+        Revert::SetEnabled { dn, enabled: false } => dir.disable_user(&c2, dn),
+        Revert::SetGplink { dn, value } => dir.set_gplink(&c2, dn, value),
+        Revert::SetBlock { dn, block } => dir.set_gpo_block(&c2, dn, *block),
+    }).await;
+    match res {
+        Ok(()) => redirect(&back),
+        Err(r) => {
+            if let Err(e) = st.history.unmark_reverted(&w.ctx.domain, &key) { tracing::error!(error = %e, "réservation d'annulation non libérée"); }
+            r
+        }
+    }
+}
+
+// ---- Mise à jour signée du binaire ----
+
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn current_version() -> ad_core::update::Version {
+    ad_core::update::Version::parse(CURRENT_VERSION).unwrap_or(ad_core::update::Version(0, 0, 0))
+}
+
+fn api_base(st: &AppState) -> String { format!("https://api.github.com/repos/{}", st.config.update_repo) }
+
+/// Lit la dernière release (réseau, à appeler hors runtime async).
+fn fetch_release(st: &AppState) -> std::result::Result<ad_core::update::ReleaseInfo, String> {
+    if !ad_core::update::valid_repo(&st.config.update_repo) { return Err("AD_UPDATE_REPO invalide (attendu : propriétaire/dépôt)".into()); }
+    let base = api_base(st);
+    let body = st.fetcher.get(&format!("{base}/releases/latest"), "application/vnd.github+json", 1024 * 1024)?;
+    ad_core::update::parse_release(&body, &base)
+}
+
+/// Finalise une installation au démarrage : la version qui tourne est-elle celle attendue ?
+pub fn finish_pending_update(st: &AppState) {
+    let Ok(mut state) = st.updates.state() else { return };
+    let Some(p) = state.pending.take() else { return };
+    let (event, msg) = if p.kind == "rollback" {
+        ("update_rollback_done", format!("Retour à la version précédente effectué : {CURRENT_VERSION} en service (depuis {}).", p.from))
+    } else if p.to == CURRENT_VERSION {
+        ("update_applied", format!("Mise à jour {} → {} installée et démarrée.", p.from, p.to))
+    } else {
+        ("update_unexpected_version", format!("Version {} attendue après installation, {CURRENT_VERSION} en service : vérifier le binaire.", p.to))
+    };
+    state.last_result = msg.clone();
+    if let Err(e) = st.updates.save_state(&state) { tracing::error!(error = %e, "état de mise à jour non enregistré"); }
+    audit_result(st, event, &p.by, "", &msg);
+    tracing::info!("{msg}");
+}
+
+async fn update_page(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = require_perm(&st, &session, Permission::ManageUpdates) { return r; }
+    let fresh = q.get("refresh").is_some_and(|v| v == "1");
+    let cached = st.release_cache.lock().ok().and_then(|c| c.clone())
+        .filter(|(at, _)| !fresh && at.elapsed() < std::time::Duration::from_secs(600)).map(|(_, r)| r);
+    let release = match cached {
+        Some(r) => r,
+        None => {
+            let st2 = st.clone();
+            let r = tokio::task::spawn_blocking(move || fetch_release(&st2)).await.unwrap_or_else(|e| Err(e.to_string()));
+            if let Ok(mut c) = st.release_cache.lock() { *c = Some((std::time::Instant::now(), r.clone())); }
+            r
+        }
+    };
+    let state = st.updates.state().unwrap_or_default();
+    let exe = st.hooks.exe_path().ok();
+    let has_previous = exe.as_deref().is_some_and(|e| ad_core::update::previous_binary(e).exists());
+    html(StatusCode::OK, h::update_page(&session.csrf, &h::UpdateView {
+        current: CURRENT_VERSION, target: &ad_core::update::current_target(), repo: &st.config.update_repo,
+        signing_ready: ad_core::update::parse_public_key(&st.config.update_pubkey).is_ok(),
+        pubkey_set: !st.config.update_pubkey.trim().is_empty(),
+        release: &release, newer: release.as_ref().ok().and_then(|r| r.version).is_some_and(|v| v > current_version()),
+        state: &state, has_previous, exe: exe.as_deref(),
+    }))
+}
+
+async fn update_download(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "update_download") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "update_download", Permission::ManageUpdates) { return r; }
+    let key = match ad_core::update::parse_public_key(&st.config.update_pubkey) {
+        Ok(k) => k,
+        Err(m) => return page(StatusCode::CONFLICT, &w.session.csrf, "Mise à jour impossible",
+            &format!("AD_UPDATE_PUBKEY non configurée ou invalide ({m}) : aucune installation sans vérification de signature.")),
+    };
+    let st2 = st.clone();
+    let by = w.session.username.clone();
+    let res = audited(&st, &w, "update_download", &format!("depuis {CURRENT_VERSION}"), move || {
+        let fail = |m: String| AdError::Directory(m);
+        let rel = fetch_release(&st2).map_err(fail)?;
+        let (Some(mu), Some(su), Some(bu)) = (rel.manifest_url.clone(), rel.signature_url.clone(), rel.binary_url.clone()) else {
+            return Err(fail(format!("release {} incomplète : {}, {} et {} attendus", rel.tag, rel.binary_name,
+                ad_core::update::MANIFEST_ASSET, ad_core::update::SIGNATURE_ASSET)));
+        };
+        let raw = "application/octet-stream";
+        let manifest = st2.fetcher.get(&mu, raw, ad_core::update::MAX_MANIFEST_SIZE).map_err(fail)?;
+        let sig = st2.fetcher.get(&su, raw, 1024).map_err(fail)?;
+        let (m, v) = ad_core::update::verify_manifest(&manifest, &sig, &key, current_version()).map_err(fail)?;
+        if rel.version != Some(v) { return Err(fail(format!("le manifeste annonce {v}, la release est {}", rel.tag))); }
+        let binary = st2.fetcher.get(&bu, raw, m.size).map_err(fail)?;
+        st2.updates.stage(&binary, &m, &by)?;
+        Ok(m.version)
+    }).await;
+    match res {
+        Ok(_) => redirect("/update"),
+        Err(r) => {
+            if let Ok(mut s) = st.updates.state() { s.last_result = "Dernier téléchargement refusé : voir le journal d'audit.".into(); let _ = st.updates.save_state(&s); }
+            r
+        }
+    }
+}
+
+async fn update_apply(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ConfirmForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "update_apply") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "update_apply", Permission::ManageUpdates) { return r; }
+    if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+    if st.updates.state().ok().and_then(|s| s.pending).is_some() {
+        return page(StatusCode::CONFLICT, &w.session.csrf, "Refusé", "Une installation est déjà en cours : attendez le redémarrage.");
+    }
+    let st2 = st.clone();
+    let by = w.session.username.clone();
+    let res = audited(&st, &w, "update_apply", &format!("depuis {CURRENT_VERSION}"), move || {
+        let fail = |m: String| AdError::Directory(m);
+        // Revérification complète juste avant l'installation (le fichier préparé a pu être altéré).
+        let (staged, m) = st2.updates.verified_staged()?;
+        let v = ad_core::update::Version::parse(&m.version).ok_or_else(|| fail("version invalide".into()))?;
+        if v <= current_version() { return Err(fail(format!("{v} n'est pas postérieure à {CURRENT_VERSION}"))); }
+        st2.hooks.self_test(&staged, &m.version).map_err(fail)?;
+        let exe = st2.hooks.exe_path().map_err(fail)?;
+        ad_core::update::swap_binary(&exe, &staged).map_err(fail)?;
+        let mut s = st2.updates.state()?;
+        s.pending = Some(ad_core::update::PendingInstall { from: CURRENT_VERSION.into(), to: m.version.clone(), by: by.clone(),
+            at: chrono::Utc::now().to_rfc3339(), kind: "install".into() });
+        s.last_result = format!("Installation de {} lancée, redémarrage du service…", m.version);
+        st2.updates.save_state(&s)?;
+        st2.updates.clear_staged()?;
+        Ok(m.version)
+    }).await;
+    match res {
+        Ok(v) => {
+            st.hooks.restart();
+            page(StatusCode::OK, &w.session.csrf, "Redémarrage en cours",
+                &format!("La version {v} est installée. Le service redémarre : rechargez la page Mise à jour dans une quinzaine de secondes. L'ancienne version est conservée pour un retour arrière."))
+        }
+        Err(r) => r,
+    }
+}
+
+async fn update_rollback(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ConfirmForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "update_rollback") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "update_rollback", Permission::ManageUpdates) { return r; }
+    if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+    let st2 = st.clone();
+    let by = w.session.username.clone();
+    let res = audited(&st, &w, "update_rollback", &format!("depuis {CURRENT_VERSION}"), move || {
+        let fail = |m: String| AdError::Directory(m);
+        let exe = st2.hooks.exe_path().map_err(fail)?;
+        ad_core::update::rollback_binary(&exe).map_err(fail)?;
+        let mut s = st2.updates.state()?;
+        s.pending = Some(ad_core::update::PendingInstall { from: CURRENT_VERSION.into(), to: String::new(), by,
+            at: chrono::Utc::now().to_rfc3339(), kind: "rollback".into() });
+        s.last_result = "Retour à la version précédente lancé, redémarrage du service…".into();
+        st2.updates.save_state(&s)?;
+        Ok(())
+    }).await;
+    match res {
+        Ok(()) => {
+            st.hooks.restart();
+            page(StatusCode::OK, &w.session.csrf, "Redémarrage en cours", "La version précédente est remise en place. Le service redémarre : rechargez la page dans une quinzaine de secondes.")
+        }
+        Err(r) => r,
+    }
+}
+
+// ---- GPO en écriture : liens, état, héritage ----
+
+fn gpo_url(guid: &str) -> String { format!("/gpo/detail?guid={}", h::urlencode(guid)) }
+
+async fn gpo_link(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GpoLinkForm>) -> Response {
+    use ad_core::gplink::{self, LinkAction};
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "gpo_link") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "gpo_link", Permission::ManageGpo) { return r; }
+    if let Err(r) = require_dn(&st, &w, "gpo_link", &f.target) { return r; }
+    let Some(action) = LinkAction::parse(&f.action) else { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Action inconnue."); };
+    let Some(guid) = ad_core::models::normalize_guid(&f.guid) else { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "GUID de GPO invalide."); };
+    if action == LinkAction::Remove { if let Err(r) = require_confirm(&w, &f.confirm) { return r; } }
+    let (dir, c2, g2) = (st.directory.clone(), w.ctx.clone(), guid.clone());
+    let name = match run_blocking(move || dir.get_gpo(&c2, &g2)).await {
+        Ok(Some(d)) => d.gpo.name,
+        Ok(None) => return page(StatusCode::NOT_FOUND, &w.session.csrf, "Introuvable", "Stratégie introuvable."),
+        Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e.to_string()),
+    };
+    let (dir, c2, target, base) = (st.directory.clone(), w.ctx.clone(), f.target.clone(), w.ctx.base_dn.clone());
+    let detail = format!("{} : {name} ({guid}) sur {}", action.label(), f.target);
+    let res = audited(&st, &w, "gpo_link", &detail, move || {
+        let (current, _) = dir.gp_container(&c2, &target)?;
+        let new = gplink::apply(&current, &guid, action, &base).map_err(AdError::Directory)?;
+        // Écriture conditionnelle : échoue si gPLink a changé depuis la lecture (pas d'écrasement silencieux).
+        dir.update_gplink(&c2, &target, &current, &new)
+    }).await;
+    match res { Ok(()) => redirect(&gpo_url(&f.guid)), Err(r) => r }
+}
+
+async fn gpo_status(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GpoStatusForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "gpo_status") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "gpo_status", Permission::ManageGpo) { return r; }
+    let flags: i32 = match f.flags.trim().parse() { Ok(v) if (0..=3).contains(&v) => v,
+        _ => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "État invalide.") };
+    let Some(guid) = ad_core::models::normalize_guid(&f.guid) else { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "GUID de GPO invalide."); };
+    let (dir, c2, g2) = (st.directory.clone(), w.ctx.clone(), guid.clone());
+    let detail = format!("{guid} -> {}", ad_core::gplink::status_label(flags));
+    match audited(&st, &w, "gpo_status", &detail, move || dir.set_gpo_flags(&c2, &g2, flags)).await {
+        Ok(()) => redirect(&gpo_url(&guid)), Err(r) => r,
+    }
+}
+
+async fn gpo_inheritance(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<InheritanceForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "gpo_inheritance") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "gpo_inheritance", Permission::ManageGpo) { return r; }
+    if let Err(r) = require_dn(&st, &w, "gpo_inheritance", &f.target) { return r; }
+    let block = match f.block.as_str() { "1" => true, "0" => false,
+        _ => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Valeur invalide.") };
+    let (dir, c2, t) = (st.directory.clone(), w.ctx.clone(), f.target.clone());
+    let detail = format!("héritage {} sur {}", if block { "bloqué" } else { "rétabli" }, f.target);
+    match audited(&st, &w, "gpo_inheritance", &detail, move || dir.set_gpo_block(&c2, &t, block)).await {
+        Ok(()) => redirect("/ous"), Err(r) => r,
     }
 }
 
@@ -2078,7 +3037,8 @@ mod tests {
             login_cooldown: Duration::from_secs(900), rate_window: Duration::from_secs(60),
             rate_api_max: rate_api, rate_write_max: rate_write,
             alert_interval: Duration::from_secs(3600), alert_expiry_days: 14,
-            mfa_required: false, mfa_enrollment: true, mfa_recovery_codes: vec![],
+            mfa_required: false, mfa_enrollment: true, mfa_recovery_codes: vec![], history_auto_daily: false,
+            update_repo: "o/r".into(), update_pubkey: String::new(), update_token: String::new(),
         };
         let mock = Arc::new(MockDirectory::default());
         let state = AppState {
@@ -2091,6 +3051,14 @@ mod tests {
             m365: Arc::new(M365Client::new(String::new(), String::new(), String::new())),
             login_guard: Arc::new(LoginGuard::new(5, Duration::from_secs(300), Duration::from_secs(900))),
             offboard: Arc::new(OffboardStore::new(&dir.join("offboard")).unwrap()),
+            templates: Arc::new(ad_core::templates::TemplateStore::new(dir).unwrap()),
+            pw_audit: Arc::new(ad_core::password_audit::AuditStore::new(dir).unwrap()),
+            history: Arc::new(ad_core::history::HistoryStore::new(dir).unwrap()),
+            snapshot_busy: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            updates: Arc::new(ad_core::update::UpdateStore::new(dir).unwrap()),
+            fetcher: Arc::new(FakeGitHub::default()),
+            hooks: Arc::new(FakeHooks::new(dir)),
+            release_cache: Arc::new(std::sync::Mutex::new(None)),
         };
         (state, mock)
     }
@@ -2863,6 +3831,538 @@ mod tests {
         eprintln!("DBG add={s1} remove={s2} hors={s3} body1={body1} body2={body2}");
         assert_eq!(s1, StatusCode::SEE_OTHER);
         assert_eq!(s2, StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn operator_cannot_add_members_to_privileged_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admins = "CN=Domain Admins,CN=Users,DC=selest,DC=local";
+        let r = post(&app, &st, "/groups/add", &operator, &[("dn", admins), ("member", "mmartin")], None).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(!user_of(&st, &operator, MARIE).groups.iter().any(|g| g == "Domain Admins"));
+        // Ajout par identifiant sur un groupe ordinaire : retour sur la fiche du groupe, membre visible.
+        let direction = "CN=Direction,CN=Users,DC=selest,DC=local";
+        let r = post(&app, &st, "/groups/add", &operator, &[("dn", direction), ("member", "mmartin")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert!(r.headers()[header::LOCATION].to_str().unwrap().starts_with("/groups/detail?dn="));
+        let (code, body) = get_body(&app, &format!("/groups/detail?dn={}", h::urlencode(direction)), &operator).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Marie Martin") && body.contains("/groups/remove"));
+        let r = post(&app, &st, "/groups/add", &operator, &[("dn", direction), ("member", "inconnu")], None).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn group_create_and_admin_only_delete_with_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        let ou = "CN=Users,DC=selest,DC=local";
+        let r = post(&app, &st, "/groups/create", &operator, &[("name", "Compta"), ("ou", ou), ("scope", "global"), ("kind", "security")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let dn = "CN=Compta,CN=Users,DC=selest,DC=local";
+        assert!(st.directory.list_groups(&ctx_of(&st, &operator), 50).unwrap().iter().any(|g| g.dn == dn));
+        for bad in [&[("name", "Domain Admins"), ("ou", ou)][..], &[("name", "a,b"), ("ou", ou)][..],
+                    &[("name", "X"), ("ou", "OU=Ailleurs,DC=autre,DC=local")][..], &[("name", "Y"), ("ou", ou), ("scope", "bizarre")][..]] {
+            let s = post(&app, &st, "/groups/create", &operator, bad, None).await.status();
+            assert!(s == StatusCode::FORBIDDEN || s == StatusCode::BAD_REQUEST, "{bad:?} -> {s}");
+        }
+        assert_eq!(post(&app, &st, "/groups/delete", &operator, &[("dn", dn), ("confirm", "1")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/groups/delete", &admin, &[("dn", dn)], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/groups/delete", &admin, &[("dn", dn), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        let admins = "CN=Domain Admins,CN=Users,DC=selest,DC=local";
+        assert_ne!(post(&app, &st, "/groups/delete", &admin, &[("dn", admins), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+        assert!(log.contains("group_create_ok") && log.contains("group_delete_ok") && log.contains("group_delete_denied_role"));
+    }
+
+    #[tokio::test]
+    async fn computer_toggle_move_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        let pc = "CN=POSTE-PC01,OU=Postes,DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/computers/toggle", &reader, &[("dn", pc), ("enable", "0")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/computers/toggle", &operator, &[("dn", pc), ("enable", "0")], None).await.status(), StatusCode::SEE_OTHER);
+        let ctx = ctx_of(&st, &operator);
+        assert!(!st.directory.list_computers(&ctx, 10).unwrap().iter().find(|c| c.dn == pc).unwrap().enabled);
+        let (_, body) = get_body(&app, "/computers", &operator).await;
+        assert!(body.contains("/computers/toggle") && !body.contains("/computers/delete"));
+        let target = "OU=Anciens,DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/computers/move", &operator, &[("dn", pc), ("target_ou", "OU=X,DC=autre,DC=local")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/computers/move", &operator, &[("dn", pc), ("target_ou", target)], None).await.status(), StatusCode::SEE_OTHER);
+        let moved = "CN=POSTE-PC01,OU=Anciens,DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/computers/delete", &operator, &[("dn", moved), ("confirm", "1")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/computers/delete", &admin, &[("dn", moved), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(st.directory.list_computers(&ctx, 10).unwrap().iter().all(|c| c.name != "POSTE-PC01"));
+    }
+
+    #[tokio::test]
+    async fn ou_management_is_admin_only_and_refuses_non_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        let base = "DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/ous/create", &operator, &[("name", "Projets"), ("parent", base)], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/ous/create", &admin, &[("name", "Projets"), ("parent", base)], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/ous/create", &admin, &[("name", "Pro=jets"), ("parent", base)], None).await.status(), StatusCode::BAD_REQUEST);
+        let ou = "OU=Projets,DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/ous/delete", &admin, &[("dn", ou), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        // OU contenant des comptes : refus, rien n'est supprimé.
+        let users_ou = "OU=Utilisateurs,DC=selest,DC=local";
+        assert_ne!(post(&app, &st, "/ous/delete", &admin, &[("dn", users_ou), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(st.directory.list_ous(&ctx_of(&st, &admin), 50).unwrap().iter().any(|o| o.dn == users_ou));
+    }
+
+    #[tokio::test]
+    async fn user_move_delete_unlock_all_and_password_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        let r = post(&app, &st, "/users/move", &operator, &[("dn", JEAN), ("target_ou", "OU=Anciens,DC=selest,DC=local")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let moved = "CN=Jean Dupont,OU=Anciens,DC=selest,DC=local";
+        assert!(st.directory.get_user(&ctx_of(&st, &operator), moved).unwrap().is_some());
+        assert_eq!(post(&app, &st, "/users/delete", &operator, &[("dn", moved), ("confirm", "1")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/users/delete", &admin, &[("dn", moved), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(st.directory.get_user(&ctx_of(&st, &admin), moved).unwrap().is_none());
+        // Marie est verrouillée dans le mock.
+        assert!(user_of(&st, &operator, MARIE).locked);
+        assert_eq!(post(&app, &st, "/verrouilles/unlock-all", &operator, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(!user_of(&st, &operator, MARIE).locked);
+        assert_eq!(status(&app, "/password-policy", &operator).await, StatusCode::FORBIDDEN);
+        let (code, body) = get_body(&app, "/password-policy", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Longueur minimale") && body.contains("PSO-Administrateurs"));
+    }
+
+    #[tokio::test]
+    async fn own_password_change_accepts_matching_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let resp = post(&app, &st, "/account/password", &operator,
+            &[("old_password","ancien-secret-1"),("new_password","Nouveau-Secret-42"),("confirm_password","Nouveau-Secret-42")], None).await;
+        assert!(body_of(resp).await.contains("Mot de passe changé"));
+    }
+
+    #[tokio::test]
+    async fn reset_shows_generated_password_once_and_never_logs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let r = post(&app, &st, "/users/reset", &operator, &[("dn", MARIE), ("must_change", "1")], None).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = body_of(r).await;
+        let secret = body.split("<code class=\"secret\">").nth(1).unwrap().split("</code>").next().unwrap().to_string();
+        assert!(secret.len() >= 16 && body.contains("prochaine connexion"));
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(log.contains("user_reset_ok") && !log.contains(&secret));
+        let r = post(&app, &st, "/users/reset", &operator, &[("dn", MARIE), ("password", "Choisi-par-admin-1"), ("confirm", "autre")], None).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let r = post(&app, &st, "/users/reset", &operator, &[("dn", MARIE), ("password", "Choisi-par-admin-1"), ("confirm", "Choisi-par-admin-1")], None).await;
+        let body = body_of(r).await;
+        assert!(body.contains("saisi a été appliqué") && !body.contains("Choisi-par-admin-1"));
+    }
+
+    #[tokio::test]
+    async fn templates_drive_user_creation_and_privileged_groups_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let operator = session_cookie(&st, Role::Operator);
+        assert_eq!(status(&app, "/templates", &reader).await, StatusCode::FORBIDDEN);
+        let ou = "OU=Utilisateurs,DC=selest,DC=local";
+        let r = post(&app, &st, "/templates/save", &operator, &[("name", "Compta"), ("ou", ou), ("groups", "Direction"), ("title", "Comptable")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let id = st.templates.list().unwrap()[0].id.clone();
+        let (_, users_page) = get_body(&app, "/users", &operator).await;
+        assert!(users_page.contains(&format!("value=\"{id}\"")));
+        let r = post(&app, &st, "/users/create", &operator, &[("template", &id), ("sam", "pcompta"), ("given_name", "Paul"),
+            ("surname", "Compta"), ("password", "Initial-Secret-123")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER, "{}", body_of(r).await);
+        let dn = "CN=Paul Compta,OU=Utilisateurs,DC=selest,DC=local";
+        assert!(user_of(&st, &operator, dn).groups.iter().any(|g| g.contains("Direction")));
+        // Modèle contenant un groupe privilégié : un Operator ne crée rien.
+        post(&app, &st, "/templates/save", &operator, &[("name", "Piège"), ("groups", "Domain Admins")], None).await;
+        let bad = st.templates.list().unwrap().into_iter().find(|t| t.name == "Piège").unwrap().id;
+        let r = post(&app, &st, "/users/create", &operator, &[("template", &bad), ("sam", "pirate"), ("display_name", "Pirate"),
+            ("password", "Initial-Secret-123")], None).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(st.directory.list_users(&ctx_of(&st, &operator), Some("pirate"), 5).unwrap().is_empty());
+        assert_eq!(post(&app, &st, "/templates/delete", &operator, &[("id", &bad), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn password_audit_history_comparison_and_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(post(&app, &st, "/password-audit/run", &operator, &[], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(status(&app, "/password-audit", &operator).await, StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/password-audit/run", &admin, &[("days", "5")], None).await.status(), StatusCode::BAD_REQUEST);
+        let r1 = post(&app, &st, "/password-audit/run", &admin, &[("days", "90")], None).await;
+        assert_eq!(r1.status(), StatusCode::SEE_OTHER);
+        let loc = r1.headers()[header::LOCATION].to_str().unwrap().to_string();
+        let (code, body) = get_body(&app, &loc, &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("svc_backup") && body.contains("Premier audit"));
+        // Correction entre deux audits : svc_backup désactivé disparaît des constats.
+        st.directory.disable_user(&ctx_of(&st, &admin), "CN=Service Sauvegarde,OU=Comptes de service,DC=selest,DC=local").unwrap();
+        let r2 = post(&app, &st, "/password-audit/run", &admin, &[], None).await;
+        let loc2 = r2.headers()[header::LOCATION].to_str().unwrap().to_string();
+        let (_, body2) = get_body(&app, &loc2, &admin).await;
+        assert!(body2.contains("Corrigés") && body2.contains("svc_backup"));
+        let id = loc2.rsplit('=').next().unwrap();
+        let (code, csv) = get_body(&app, &format!("/password-audit/export?id={id}&format=csv"), &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(csv.trim_start_matches('\u{feff}').starts_with("controle,gravite"));
+        assert_eq!(status(&app, "/password-audit/export?id=../../x&format=csv", &admin).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn group_and_ou_descriptions_nesting_and_alerts_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        let direction = "CN=Direction,CN=Users,DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/groups/edit", &operator, &[("dn", direction), ("description", "Comité")], None).await.status(), StatusCode::SEE_OTHER);
+        let (_, body) = get_body(&app, &format!("/groups/detail?dn={}", h::urlencode(direction)), &operator).await;
+        assert!(body.contains("Comité") && body.contains("Utilisateurs du Domaine"), "membre de");
+        let admins = "CN=Domain Admins,CN=Users,DC=selest,DC=local";
+        assert_ne!(post(&app, &st, "/groups/edit", &operator, &[("dn", admins), ("description", "x")], None).await.status(), StatusCode::SEE_OTHER);
+        let ou = "OU=Serveurs,DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/ous/edit", &operator, &[("dn", ou), ("description", "x")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/ous/edit", &admin, &[("dn", ou), ("description", "Serveurs de prod")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(st.directory.list_ous(&ctx_of(&st, &admin), 10).unwrap().iter().any(|o| o.description == "Serveurs de prod"));
+        let (code, csv) = get_body(&app, "/alerts/export?format=csv", &operator).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(csv.trim_start_matches('\u{feff}').starts_with("categorie,compte") && csv.contains("verrouille,mmartin"));
+    }
+
+    /// Prend une photo via la route et attend son enregistrement (tâche de fond).
+    async fn take_snapshot(app: &Router, st: &AppState, cookie: &str) -> String {
+        let before = st.history.names("selest.local").unwrap().len();
+        assert_eq!(post(app, st, "/history/snapshot", cookie, &[], None).await.status(), StatusCode::SEE_OTHER);
+        for _ in 0..200 {
+            let names = st.history.names("selest.local").unwrap();
+            if names.len() > before && !snapshot_running(st, "selest.local") { return names[0].clone(); }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("photo non enregistrée");
+    }
+
+    #[tokio::test]
+    async fn history_detects_out_of_band_changes_and_reverts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(status(&app, "/history", &operator).await, StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/history/snapshot", &operator, &[], None).await.status(), StatusCode::FORBIDDEN);
+        let first = take_snapshot(&app, &st, &admin).await;
+        // Changements faits hors de l'interface (ADUC, PowerShell…) : seul le journal les révèle.
+        let ctx = ctx_of(&st, &admin);
+        let admins = "CN=Domain Admins,CN=Users,DC=selest,DC=local";
+        st.directory.add_to_groups(&ctx, MARIE, &[admins.to_string()]).unwrap();
+        st.directory.set_gpo_block(&ctx, "OU=Serveurs,DC=selest,DC=local", true).unwrap();
+        let second = take_snapshot(&app, &st, &admin).await;
+        assert!(second > first);
+        let (code, body) = get_body(&app, "/history/diff", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("mmartin ajouté à Domain Admins") && body.contains("critique"), "{body}");
+        assert!(body.contains("Héritage des stratégies bloqué sur Serveurs"));
+        let id = |title: &str| {
+            let old = st.history.load("selest.local", &first).unwrap();
+            let new = st.history.load("selest.local", &second).unwrap();
+            ad_core::history::diff(&old.data, &new.data).into_iter().find(|e| e.title.starts_with(title)).unwrap().id
+        };
+        let ev = id("mmartin ajouté");
+        let fields = [("old", first.as_str()), ("new", second.as_str()), ("event", ev.as_str())];
+        assert_eq!(post(&app, &st, "/history/revert", &operator, &fields, None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/history/revert", &admin, &fields, None).await.status(), StatusCode::SEE_OTHER);
+        assert!(!user_of(&st, &admin, MARIE).groups.iter().any(|g| g.contains("Domain Admins")));
+        assert_eq!(post(&app, &st, "/history/revert", &admin, &fields, None).await.status(), StatusCode::CONFLICT, "pas de double annulation");
+        let (_, body) = get_body(&app, &format!("/history/diff?old={first}&new={second}"), &admin).await;
+        assert!(body.contains("annulé par"));
+        let blk = id("Héritage");
+        assert_eq!(post(&app, &st, "/history/revert", &admin, &[("old", &first), ("new", &second), ("event", &blk)], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(!st.directory.snapshot(&ctx).unwrap().ous.values().find(|o| o.name == "Serveurs").unwrap().block);
+        // Identifiant forgé, sens inversé : refus.
+        assert_eq!(post(&app, &st, "/history/revert", &admin, &[("old", &first), ("new", &second), ("event", "0000")], None).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(status(&app, &format!("/history/diff?old={second}&new={first}"), &admin).await, StatusCode::NOT_FOUND);
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(log.contains("history_revert_ok") && log.contains("history_snapshot_ok"));
+    }
+
+    #[tokio::test]
+    async fn history_revert_revalidates_tampered_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let first = take_snapshot(&app, &st, &admin).await;
+        let second = take_snapshot(&app, &st, &admin).await;
+        // Photo modifiée sur disque : un membre ajouté hors du domaine ne doit jamais être touché.
+        let path = dir.path().join("snapshots/selest.local").join(format!("{second}.json"));
+        let mut snap: ad_core::history::Snapshot = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        snap.data.groups.values_mut().next().unwrap().members.push("CN=Victime,DC=autre,DC=local".into());
+        std::fs::write(&path, serde_json::to_string(&snap).unwrap()).unwrap();
+        let old = st.history.load("selest.local", &first).unwrap();
+        let ev = ad_core::history::diff(&old.data, &snap.data).into_iter().find(|e| e.title.contains("Victime")).unwrap();
+        let r = post(&app, &st, "/history/revert", &admin, &[("old", &first), ("new", &second), ("event", &ev.id)], None).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(st.history.reverts("selest.local").unwrap().is_empty());
+    }
+
+    // ---- Mise à jour : faux GitHub et faux système ----
+
+    #[derive(Default)]
+    struct FakeGitHub { files: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>> }
+
+    impl crate::updater::Fetcher for FakeGitHub {
+        fn get(&self, url: &str, _accept: &str, max: usize) -> std::result::Result<Vec<u8>, String> {
+            let f = self.files.lock().unwrap().get(url).cloned().ok_or_else(|| format!("404 {url}"))?;
+            if f.len() > max { return Err("trop volumineux".into()); }
+            Ok(f)
+        }
+    }
+
+    struct FakeHooks { exe: std::path::PathBuf, restarted: std::sync::atomic::AtomicUsize, self_test_ok: std::sync::atomic::AtomicBool }
+
+    impl FakeHooks {
+        fn new(dir: &std::path::Path) -> Self {
+            let exe = dir.join("bin").join("ad-web.exe");
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(&exe, b"binaire-actuel").unwrap();
+            Self { exe, restarted: 0.into(), self_test_ok: true.into() }
+        }
+    }
+
+    impl crate::updater::SystemHooks for FakeHooks {
+        fn exe_path(&self) -> std::result::Result<std::path::PathBuf, String> { Ok(self.exe.clone()) }
+        fn self_test(&self, _b: &std::path::Path, _v: &str) -> std::result::Result<(), String> {
+            if self.self_test_ok.load(std::sync::atomic::Ordering::SeqCst) { Ok(()) } else { Err("auto-test échoué".into()) }
+        }
+        fn restart(&self) { self.restarted.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+    }
+
+    const API: &str = "https://api.github.com/repos/o/r";
+
+    /// Publie sur le faux GitHub une release `version` signée par `key` ; renvoie la clé publique base64.
+    fn publish(gh: &FakeGitHub, key: &ring::signature::Ed25519KeyPair, version: &str, binary: &[u8], tamper: bool) -> String {
+        use base64::Engine;
+        use ring::signature::KeyPair;
+        let bin_name = if cfg!(windows) { "ad-web.exe" } else { "ad-web" };
+        let manifest = serde_json::to_vec(&ad_core::update::UpdateManifest { version: version.into(), target: ad_core::update::current_target(),
+            file: bin_name.into(), sha256: ad_core::update::sha256_bytes(binary), size: binary.len(), created: String::new() }).unwrap();
+        let sig = base64::engine::general_purpose::STANDARD.encode(key.sign(&manifest).as_ref());
+        let manifest = if tamper { String::from_utf8(manifest).unwrap().replace("\"size\"", "\"size\" ").into_bytes() } else { manifest };
+        let release = format!(r#"{{"tag_name":"v{version}","name":"v{version}","body":"Notes <b>gras</b>","published_at":"2026-11-28T00:00:00Z",
+            "html_url":"https://github.com/o/r/releases/tag/v{version}","assets":[
+            {{"name":"{bin_name}","url":"{API}/releases/assets/1"}},{{"name":"ad-web-update.json","url":"{API}/releases/assets/2"}},
+            {{"name":"ad-web-update.json.sig","url":"{API}/releases/assets/3"}}]}}"#);
+        let mut f = gh.files.lock().unwrap();
+        f.insert(format!("{API}/releases/latest"), release.into_bytes());
+        f.insert(format!("{API}/releases/assets/1"), binary.to_vec());
+        f.insert(format!("{API}/releases/assets/2"), manifest);
+        f.insert(format!("{API}/releases/assets/3"), sig.into_bytes());
+        base64::engine::general_purpose::STANDARD.encode(key.public_key().as_ref())
+    }
+
+    fn keypair() -> ring::signature::Ed25519KeyPair {
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+    }
+
+    /// État de test avec un faux GitHub partagé et la clé publique donnée.
+    fn update_state(dir: &std::path::Path, pubkey: &str) -> (AppState, Arc<FakeGitHub>, Arc<FakeHooks>) {
+        let mut st = test_state(dir, "");
+        let mut cfg = (*st.config).clone();
+        cfg.update_pubkey = pubkey.into();
+        st.config = Arc::new(cfg);
+        let gh = Arc::new(FakeGitHub::default());
+        let hooks = Arc::new(FakeHooks::new(dir));
+        st.fetcher = gh.clone();
+        st.hooks = hooks.clone();
+        (st, gh, hooks)
+    }
+
+    #[tokio::test]
+    async fn update_full_cycle_install_restart_and_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = keypair();
+        let pubkey = publish(&FakeGitHub::default(), &key, "99.0.0", b"x", false);
+        let (st, gh, hooks) = update_state(dir.path(), &pubkey);
+        publish(&gh, &key, "99.0.0", b"nouveau-binaire", false);
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(status(&app, "/update", &operator).await, StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/update/download", &operator, &[], None).await.status(), StatusCode::FORBIDDEN);
+        let (code, body) = get_body(&app, "/update", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("nouvelle version disponible") && body.contains("configurée") && body.contains("Notes &lt;b&gt;gras"), "{body}");
+        assert_eq!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(st.updates.state().unwrap().staged.unwrap().version, "99.0.0");
+        assert_eq!(post(&app, &st, "/update/apply", &admin, &[], None).await.status(), StatusCode::BAD_REQUEST, "confirmation exigée");
+        assert_eq!(post(&app, &st, "/update/apply", &admin, &[("confirm", "1")], None).await.status(), StatusCode::OK);
+        assert_eq!(std::fs::read(&hooks.exe).unwrap(), b"nouveau-binaire");
+        assert_eq!(std::fs::read(ad_core::update::previous_binary(&hooks.exe)).unwrap(), b"binaire-actuel");
+        assert_eq!(hooks.restarted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(post(&app, &st, "/update/apply", &admin, &[("confirm", "1")], None).await.status(), StatusCode::CONFLICT, "déjà en attente");
+        // Au redémarrage, la version en service n'est pas 99.0.0 (binaire factice) : signalé, pas masqué.
+        finish_pending_update(&st);
+        let state = st.updates.state().unwrap();
+        assert!(state.pending.is_none() && state.last_result.contains("attendue"));
+        assert_eq!(post(&app, &st, "/update/rollback", &admin, &[("confirm", "1")], None).await.status(), StatusCode::OK);
+        assert_eq!(std::fs::read(&hooks.exe).unwrap(), b"binaire-actuel");
+        finish_pending_update(&st);
+        assert!(st.updates.state().unwrap().last_result.contains("Retour"));
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(log.contains("update_download_ok") && log.contains("update_apply_ok") && log.contains("update_rollback_ok"));
+    }
+
+    #[tokio::test]
+    async fn update_refuses_unsigned_tampered_downgrade_and_failed_self_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = keypair();
+        // Sans clé publique : consultation seule.
+        let (st, gh, _) = update_state(dir.path(), "");
+        publish(&gh, &key, "99.0.0", b"bin", false);
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::CONFLICT);
+        let (_, body) = get_body(&app, "/update", &admin).await;
+        assert!(body.contains("absente") && !body.contains("/update/download\""));
+
+        let dir = tempfile::tempdir().unwrap();
+        let pubkey = publish(&FakeGitHub::default(), &key, "99.0.0", b"x", false);
+        let (st, gh, hooks) = update_state(dir.path(), &pubkey);
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        // Manifeste modifié après signature.
+        publish(&gh, &key, "99.0.0", b"bin", true);
+        assert_ne!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(st.updates.state().unwrap().staged.is_none());
+        // Signé par une autre clé.
+        publish(&gh, &keypair(), "99.0.0", b"bin", false);
+        assert_ne!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        // Version plus ancienne, correctement signée : refusée.
+        publish(&gh, &key, "0.1.0", b"bin", false);
+        assert_ne!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        // Binaire remplacé sur GitHub sans nouveau manifeste.
+        publish(&gh, &key, "99.0.0", b"bin", false);
+        gh.files.lock().unwrap().insert(format!("{API}/releases/assets/1"), b"pirate".to_vec());
+        assert_ne!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(st.updates.state().unwrap().staged.is_none());
+        // Auto-test en échec : rien n'est remplacé.
+        publish(&gh, &key, "99.0.0", b"bin", false);
+        assert_eq!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        hooks.self_test_ok.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(post(&app, &st, "/update/apply", &admin, &[("confirm", "1")], None).await.status(), StatusCode::OK);
+        assert_eq!(std::fs::read(&hooks.exe).unwrap(), b"binaire-actuel");
+        assert_eq!(hooks.restarted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn gpo_links_status_and_inheritance_are_admin_only_and_audited() {
+        use ad_core::mock_dir::{MOCK_GPO1, MOCK_GPO2};
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        let ou = "OU=Utilisateurs,DC=selest,DC=local";
+        let detail = |g: &str| format!("/gpo/detail?guid={}", h::urlencode(g));
+        let (_, body) = get_body(&app, &detail(MOCK_GPO2), &operator).await;
+        assert!(!body.contains("/gpo/link"), "lecture seule pour un Operator");
+        assert_eq!(post(&app, &st, "/gpo/link", &operator, &[("guid", MOCK_GPO2), ("target", ou), ("action", "add")], None).await.status(), StatusCode::FORBIDDEN);
+        let link = |action: &'static str| [("guid", MOCK_GPO2), ("target", ou), ("action", action), ("confirm", "1")];
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &link("add"), None).await.status(), StatusCode::SEE_OTHER);
+        assert_ne!(post(&app, &st, "/gpo/link", &admin, &link("add"), None).await.status(), StatusCode::SEE_OTHER, "déjà liée");
+        for a in ["enforce", "disable"] { assert_eq!(post(&app, &st, "/gpo/link", &admin, &link(a), None).await.status(), StatusCode::SEE_OTHER); }
+        let ctx = ctx_of(&st, &admin);
+        let d = st.directory.get_gpo(&ctx, MOCK_GPO2).unwrap().unwrap();
+        let l = d.links.iter().find(|l| l.target_dn == ou).unwrap();
+        assert!(l.enforced && !l.enabled);
+        // Deux GPO sur l'OU : la priorité se déplace.
+        post(&app, &st, "/gpo/link", &admin, &[("guid", MOCK_GPO1), ("target", ou), ("action", "add")], None).await;
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &link("up"), None).await.status(), StatusCode::SEE_OTHER);
+        let (raw, _) = st.directory.gp_container(&ctx, ou).unwrap();
+        assert_eq!(ad_core::gplink::link_order(&raw, MOCK_GPO2), Some(1));
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &[("guid", MOCK_GPO2), ("target", ou), ("action", "remove")], None).await.status(), StatusCode::BAD_REQUEST, "confirmation exigée");
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &link("remove"), None).await.status(), StatusCode::SEE_OTHER);
+        assert!(st.directory.get_gpo(&ctx, MOCK_GPO2).unwrap().unwrap().links.is_empty());
+        // Cible hors domaine, GUID invalide, action inconnue.
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &[("guid", MOCK_GPO2), ("target", "OU=X,DC=autre,DC=local"), ("action", "add")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &[("guid", "zzz"), ("target", ou), ("action", "add")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/gpo/link", &admin, &[("guid", MOCK_GPO2), ("target", ou), ("action", "rm -rf")], None).await.status(), StatusCode::BAD_REQUEST);
+        // État de la GPO.
+        assert_eq!(post(&app, &st, "/gpo/status", &admin, &[("guid", MOCK_GPO2), ("flags", "0")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(st.directory.get_gpo(&ctx, MOCK_GPO2).unwrap().unwrap().gpo.flags, 0);
+        assert_eq!(post(&app, &st, "/gpo/status", &admin, &[("guid", MOCK_GPO2), ("flags", "7")], None).await.status(), StatusCode::BAD_REQUEST);
+        // Héritage d'une OU, visible sur la page OU.
+        assert_eq!(post(&app, &st, "/gpo/inheritance", &operator, &[("target", ou), ("block", "1")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/gpo/inheritance", &admin, &[("target", ou), ("block", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        let (_, ous) = get_body(&app, "/ous", &admin).await;
+        assert!(ous.contains("bloqué") && ous.contains("Rétablir"));
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(log.contains("gpo_link_ok") && log.contains("gpo_status_ok") && log.contains("gpo_inheritance_ok") && log.contains("gpo_link_denied_role"));
+    }
+
+    #[test]
+    fn gplink_write_is_refused_when_changed_concurrently() {
+        let dir = MockDirectory::default();
+        let ctx = dir.authenticate("ldap", 389, false, false, "DC=selest,DC=local", "admin", "x").unwrap();
+        let ou = "OU=Utilisateurs,DC=selest,DC=local";
+        let (before, _) = dir.gp_container(&ctx, ou).unwrap();
+        let mine = ad_core::gplink::apply(&before, ad_core::mock_dir::MOCK_GPO1, ad_core::gplink::LinkAction::Add, &ctx.base_dn).unwrap();
+        // Un autre administrateur (GPMC) lie une GPO entre notre lecture et notre écriture.
+        let theirs = ad_core::gplink::apply(&before, ad_core::mock_dir::MOCK_GPO2, ad_core::gplink::LinkAction::Add, &ctx.base_dn).unwrap();
+        dir.update_gplink(&ctx, ou, &before, &theirs).unwrap();
+        assert!(dir.update_gplink(&ctx, ou, &before, &mine).is_err());
+        assert_eq!(dir.gp_container(&ctx, ou).unwrap().0, theirs, "leur lien n'est pas écrasé");
+        assert!(dir.gp_container(&ctx, "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local").is_err(), "un compte n'est pas un conteneur de GPO");
+    }
+
+    #[tokio::test]
+    async fn gpo_link_change_appears_in_history_and_can_be_reverted() {
+        use ad_core::mock_dir::MOCK_GPO2;
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let ou = "OU=Utilisateurs,DC=selest,DC=local";
+        let first = take_snapshot(&app, &st, &admin).await;
+        post(&app, &st, "/gpo/link", &admin, &[("guid", MOCK_GPO2), ("target", ou), ("action", "add")], None).await;
+        let second = take_snapshot(&app, &st, &admin).await;
+        let (old, new) = (st.history.load("selest.local", &first).unwrap(), st.history.load("selest.local", &second).unwrap());
+        let ev = ad_core::history::diff(&old.data, &new.data).into_iter().find(|e| e.title.starts_with("Stratégies liées modifiées sur Utilisateurs")).unwrap();
+        assert!(ev.detail.contains("liée : Ancienne stratégie"), "{}", ev.detail);
+        assert_eq!(post(&app, &st, "/history/revert", &admin, &[("old", &first), ("new", &second), ("event", &ev.id)], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(st.directory.get_gpo(&ctx_of(&st, &admin), MOCK_GPO2).unwrap().unwrap().links.is_empty());
     }
 
     #[tokio::test]

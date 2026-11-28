@@ -55,6 +55,15 @@ pub struct Config {
     pub mfa_required: bool,
     /// Inscription TOTP proposée après la saisie du code (AD_MFA_ENROLLMENT, défaut true).
     pub mfa_enrollment: bool,
+    /// Photo quotidienne du domaine à la première visite d'un Admin (`AD_HISTORY_AUTO`, défaut true).
+    pub history_auto_daily: bool,
+    /// Dépôt GitHub des releases (`AD_UPDATE_REPO`, défaut `fred-selest/ad-web-rust`).
+    pub update_repo: String,
+    /// Clé publique Ed25519 (base64, 32 octets) des manifestes de release (`AD_UPDATE_PUBKEY`).
+    /// Vide = consultation seule, aucune installation possible.
+    pub update_pubkey: String,
+    /// Jeton GitHub en lecture (`AD_UPDATE_TOKEN`), requis seulement si le dépôt est privé. Jamais affiché.
+    pub update_token: String,
     /// Codes de secours (hachages SHA-256, AD_MFA_RECOVERY_CODES, séparés par des virgules).
     pub mfa_recovery_codes: Vec<String>,
 }
@@ -194,6 +203,10 @@ impl Config {
             alert_expiry_days: var("AD_ALERT_EXPIRY_DAYS", "14").parse().unwrap_or(14).clamp(1, 365),
             mfa_required: flag("AD_MFA_REQUIRED", false),
             mfa_enrollment: flag("AD_MFA_ENROLLMENT", true),
+            history_auto_daily: flag("AD_HISTORY_AUTO", true),
+            update_repo: var("AD_UPDATE_REPO", "fred-selest/ad-web-rust"),
+            update_pubkey: var("AD_UPDATE_PUBKEY", ""),
+            update_token: var("AD_UPDATE_TOKEN", ""),
             mfa_recovery_codes: env::var("AD_MFA_RECOVERY_CODES").unwrap_or_default()
                 .split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
         })
@@ -217,7 +230,8 @@ mod tests {
             login_cooldown: Duration::from_secs(900), rate_window: Duration::from_secs(60),
             rate_api_max: 120, rate_write_max: 30,
             alert_interval: Duration::ZERO, alert_expiry_days: 14,
-            mfa_required: false, mfa_enrollment: true, mfa_recovery_codes: vec![],
+            mfa_required: false, mfa_enrollment: true, mfa_recovery_codes: vec![], history_auto_daily: false,
+            update_repo: "o/r".into(), update_pubkey: String::new(), update_token: String::new(),
         }
     }
 

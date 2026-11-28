@@ -21,6 +21,12 @@ pub mod mfa;
 pub mod audit;
 pub mod login_guard;
 pub mod proxy;
+pub mod jsonstore;
+pub mod templates;
+pub mod password_audit;
+pub mod history;
+pub mod update;
+pub mod gplink;
 
 use thiserror::Error;
 

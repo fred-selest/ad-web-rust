@@ -2,7 +2,7 @@
 //! démonstration partagent exactement la même interface.
 
 use crate::{
-    models::{AccountAlerts, AuthContext, BitlockerKey, Computer, Count, DeletedObject, Gpo, GpoDetail, Group, GroupDetail, LapsEntry, NewUser, ObjectKind, OrganizationalUnit, Page, SearchHit, SecuritySnapshot, Share, UpnList, User, UserEdit, UserSearch},
+    models::{AccountAlerts, AuthContext, BitlockerKey, Computer, Count, DeletedObject, Gpo, GpoDetail, Group, GroupDetail, LapsEntry, NewGroup, NewUser, PasswordPolicy, ObjectKind, OrganizationalUnit, Page, SearchHit, SecuritySnapshot, Share, UpnList, User, UserEdit, UserSearch},
     AdError, Result,
 };
 
@@ -80,6 +80,49 @@ pub trait Directory: Send + Sync {
     fn account_alerts(&self, ctx: &AuthContext, soon_days: u32, limit: usize) -> Result<AccountAlerts>;
     /// F9 : partages déclarés dans l'annuaire (`objectClass=volume`), dédupliqués. Lecture seule.
     fn list_domain_shares(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Share>>;
+
+    // ---- Écritures portées de l'interface Python (groupes, ordinateurs, OU, suppression) ----
+
+    /// Supprime un compte utilisateur (mêmes garde-fous que `check_write_target`, soi-même interdit).
+    /// L'objet reste restaurable depuis la corbeille AD si elle est activée.
+    fn delete_user(&self, _ctx: &AuthContext, _dn: &str) -> Result<()> { Err(unsupported("suppression de compte")) }
+    /// Crée un groupe dans `ou` et renvoie son DN.
+    fn create_group(&self, _ctx: &AuthContext, _group: &NewGroup, _ou: &str) -> Result<String> { Err(unsupported("création de groupe")) }
+    /// Supprime un groupe non critique (jamais un groupe privilégié ni `isCriticalSystemObject`).
+    fn delete_group(&self, _ctx: &AuthContext, _dn: &str) -> Result<()> { Err(unsupported("suppression de groupe")) }
+    /// Active/désactive un compte ordinateur (jamais un contrôleur de domaine).
+    fn set_computer_enabled(&self, _ctx: &AuthContext, _dn: &str, _enabled: bool) -> Result<()> { Err(unsupported("activation d'ordinateur")) }
+    /// Déplace un compte ordinateur vers `target_ou` (jamais un contrôleur de domaine).
+    fn move_computer(&self, _ctx: &AuthContext, _dn: &str, _target_ou: &str) -> Result<()> { Err(unsupported("déplacement d'ordinateur")) }
+    /// Supprime un compte ordinateur (jamais un contrôleur de domaine).
+    fn delete_computer(&self, _ctx: &AuthContext, _dn: &str) -> Result<()> { Err(unsupported("suppression d'ordinateur")) }
+    /// Crée une OU (protégée contre la suppression accidentelle côté AD si possible) et renvoie son DN.
+    fn create_ou(&self, _ctx: &AuthContext, _name: &str, _description: &str, _parent: &str) -> Result<String> { Err(unsupported("création d'OU")) }
+    /// Supprime une OU **vide** (refus si elle contient un objet).
+    fn delete_ou(&self, _ctx: &AuthContext, _dn: &str) -> Result<()> { Err(unsupported("suppression d'OU")) }
+    /// Stratégie de mot de passe et de verrouillage du domaine. Lecture seule.
+    fn password_policy(&self, _ctx: &AuthContext) -> Result<PasswordPolicy> { Err(unsupported("stratégie de mot de passe")) }
+    /// Modifie la description d'un groupe (mêmes garde-fous que `check_group_target`).
+    fn update_group_description(&self, _ctx: &AuthContext, _dn: &str, _description: &str) -> Result<()> { Err(unsupported("modification de groupe")) }
+    /// Modifie la description d'une OU.
+    fn update_ou_description(&self, _ctx: &AuthContext, _dn: &str, _description: &str) -> Result<()> { Err(unsupported("modification d'OU")) }
+    /// Audit des mots de passe et comptes à risque (lecture seule). `max_age_days` : seuil d'ancienneté.
+    fn password_audit(&self, _ctx: &AuthContext, _max_age_days: u32) -> Result<Vec<crate::password_audit::AuditFinding>> {
+        Err(unsupported("audit des mots de passe"))
+    }
+    /// Photo de l'état du domaine pour le journal des changements (lecture seule).
+    fn snapshot(&self, _ctx: &AuthContext) -> Result<crate::history::SnapshotData> { Err(unsupported("photo du domaine")) }
+    /// Remplace le gPLink d'une OU ou du domaine (annulation d'un changement de liens). Vide = aucun lien.
+    fn set_gplink(&self, _ctx: &AuthContext, _dn: &str, _value: &str) -> Result<()> { Err(unsupported("liens de GPO")) }
+    /// Bloque (`true`) ou rétablit l'héritage des stratégies sur une OU (gPOptions).
+    fn set_gpo_block(&self, _ctx: &AuthContext, _dn: &str, _block: bool) -> Result<()> { Err(unsupported("héritage des GPO")) }
+    /// `(gPLink, héritage bloqué)` d'une OU ou de la racine du domaine ; erreur si `dn` n'est ni l'une ni l'autre.
+    fn gp_container(&self, _ctx: &AuthContext, _dn: &str) -> Result<(String, bool)> { Err(unsupported("liens de GPO")) }
+    /// Remplace `gPLink` **seulement s'il vaut encore `expected`** (suppression de l'ancienne valeur + ajout de
+    /// la nouvelle dans la même opération LDAP) : une modification concurrente (GPMC) fait échouer l'écriture.
+    fn update_gplink(&self, _ctx: &AuthContext, _dn: &str, _expected: &str, _new: &str) -> Result<()> { Err(unsupported("liens de GPO")) }
+    /// État d'une GPO (`flags` 0 à 3).
+    fn set_gpo_flags(&self, _ctx: &AuthContext, _guid: &str, _flags: i32) -> Result<()> { Err(unsupported("état des GPO")) }
 }
 
 /// Erreur homogène pour une opération non prise en charge par un backend.
