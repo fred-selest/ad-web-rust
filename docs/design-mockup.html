@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Maquette — AD Web (refonte)</title>
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:#f5f6f8;--card:#fff;--fg:#1b2430;--muted:#4f5b6d;--accent:#1558d6;--danger:#b42318;
+  --border:#dde2e9;--nav:#10233f;--nav-fg:#dbe7ff;--nav-active:#29456f;--row-alt:#fafbfc;--row-hover:#eef3fb;
+  --ok-bg:#dcfae6;--ok-fg:#085d3a;--off-bg:#eaecf0;--off-fg:#344054;--warn-bg:#fef0c7;--warn-fg:#93370d;--bad-bg:#fee4e2;--bad-fg:#912018;
+  --focus:#f5a623;
+}
+@media(prefers-color-scheme:dark){:root{
+  --bg:#0e1621;--card:#16202e;--fg:#e6ebf2;--muted:#9aa7ba;--accent:#6ea2ff;--danger:#f97066;
+  --border:#2a3748;--nav:#0a1220;--nav-fg:#c9d8f5;--nav-active:#22385c;--row-alt:#1a2535;--row-hover:#1f2d44;
+  --ok-bg:#073a28;--ok-fg:#75e0a7;--off-bg:#263243;--off-fg:#c0c9d6;--warn-bg:#4a2c08;--warn-fg:#fec84b;--bad-bg:#4a1410;--bad-fg:#fda29b;
+}}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg)}
+a{color:var(--accent);text-underline-offset:2px}
+:focus-visible{outline:3px solid var(--focus);outline-offset:2px;border-radius:3px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+.skip{position:absolute;left:-999px}.skip:focus{left:8px;top:8px;background:#fff;color:#000;padding:8px;z-index:9}
+
+/* Gabarit : barre latérale >= 900px, menu repliable en dessous */
+.app{display:grid;grid-template-columns:230px 1fr;min-height:100vh}
+.side{background:var(--nav);color:var(--nav-fg);padding:16px 12px}
+.brand{display:block;font-weight:700;font-size:19px;color:#fff;text-decoration:none;padding:4px 8px 14px}
+.brand span{color:#79a9ff}
+.side summary{display:none}
+.side h2{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#8ea6cf;margin:16px 8px 4px}
+.side a{display:block;color:var(--nav-fg);text-decoration:none;padding:9px 10px;border-radius:6px;min-height:40px}
+.side a:hover{background:var(--nav-active)}
+.side a[aria-current=page]{background:var(--nav-active);color:#fff;font-weight:600;box-shadow:inset 3px 0 0 #79a9ff}
+.side .logout{margin-top:18px;border-top:1px solid #ffffff22;padding-top:12px}
+main{padding:24px;max-width:1100px;width:100%}
+h1{font-size:25px;margin:0 0 4px}
+.crumb{color:var(--muted);font-size:13px;margin:0 0 18px}
+h2.t{font-size:17px;margin:0 0 12px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:18px;margin-bottom:16px}
+.muted{color:var(--muted)}
+hr.sep{border:0;border-top:2px dashed var(--border);margin:40px 0}
+.label-screen{display:inline-block;background:var(--accent);color:#fff;font-size:12px;padding:2px 10px;border-radius:20px;margin-bottom:8px}
+
+/* Boutons / champs */
+button,.btn{font:inherit;min-height:40px;padding:8px 16px;border:0;border-radius:6px;background:var(--accent);color:#fff;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center}
+button:hover{filter:brightness(1.1)}button:disabled{opacity:.5;cursor:not-allowed}
+.btn-ghost{background:transparent;color:var(--accent);border:1px solid var(--border)}
+button.danger{background:var(--danger);color:#fff}
+@media(prefers-color-scheme:dark){button,.btn{color:#08111f}button.danger{color:#2a0a07}}
+input,select{font:inherit;font-size:16px;min-height:40px;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--fg)}
+input:focus-visible{border-color:var(--accent);box-shadow:0 0 0 3px #1558d633}
+.search{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}.search input{flex:1;min-width:200px}
+
+/* Badges (texte + symbole, pas la couleur seule) */
+.badge{display:inline-block;padding:2px 9px;border-radius:20px;font-size:12px;font-weight:600;white-space:nowrap}
+.badge.ok{background:var(--ok-bg);color:var(--ok-fg)}.badge.off{background:var(--off-bg);color:var(--off-fg)}
+.badge.warn{background:var(--warn-bg);color:var(--warn-fg)}.badge.bad{background:var(--bad-bg);color:var(--bad-fg)}
+
+/* KPI */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin-bottom:16px}
+.kpi{display:block;text-decoration:none;color:inherit;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px}
+.kpi:hover{border-color:var(--accent)}
+.kpi-n{display:block;font-size:32px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
+.kpi-l{color:var(--muted);font-size:13px}
+.score{font-size:32px;font-weight:700;margin:0;line-height:1.1}.score small{font-size:16px;color:var(--muted)}
+.score.warn{color:var(--warn-fg)}
+.meter{height:8px;border-radius:4px;background:var(--off-bg);margin:10px 0 6px;overflow:hidden}
+.meter i{display:block;height:100%;background:var(--warn-fg)}
+.two{display:grid;grid-template-columns:2fr 1fr;gap:16px}
+.log{list-style:none;padding:0;margin:0}
+.log li{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;padding:8px 0;border-bottom:1px solid var(--border)}
+.log li:last-child{border:0}.log time{color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}
+.log b{font-weight:600}
+
+/* Tableaux */
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:10px;border-bottom:1px solid var(--border);vertical-align:middle}
+thead th{position:sticky;top:0;background:var(--card);color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+tbody tr:nth-child(even) td{background:var(--row-alt)}tbody tr:hover td{background:var(--row-hover)}
+td.groups{max-width:30ch;color:var(--muted);font-size:13px}
+td.act{text-align:right;white-space:nowrap}
+.btn-sm{min-height:32px;padding:4px 12px;font-size:13px}
+.count{color:var(--muted);font-size:13px;margin:0 0 8px}
+.pager{display:flex;justify-content:space-between;align-items:center;margin-top:14px;font-size:14px;color:var(--muted)}
+.pager div{display:flex;gap:8px}
+
+/* Mobile : menu repliable, tableau en cartes */
+@media(max-width:899px){
+  .app{grid-template-columns:1fr}
+  .side{padding:8px 12px}
+  .side summary{display:flex;justify-content:space-between;align-items:center;list-style:none;cursor:pointer;min-height:44px;font-weight:600;color:#fff}
+  .side details:not([open]) .menu{display:none}
+  .brand{display:none}
+  main{padding:16px}.two{grid-template-columns:1fr}
+}
+@media(max-width:640px){
+  thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+  tr{display:block;padding:10px 0;border-bottom:1px solid var(--border)}
+  td{display:flex;justify-content:space-between;gap:12px;border:0;padding:4px 10px;background:none!important}
+  td::before{content:attr(data-label);color:var(--muted);font-size:12px;text-transform:uppercase}
+  td.act{justify-content:flex-end}td.groups{max-width:none}
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Aller au contenu</a>
+<div class="app">
+  <aside class="side">
+    <a class="brand" href="#">AD Web <span>Rust</span></a>
+    <details open>
+      <summary>Menu <span aria-hidden="true">☰</span></summary>
+      <nav class="menu" aria-label="Principal">
+        <a href="#dashboard" aria-current="page">Tableau de bord</a>
+        <a href="#users">Recherche</a>
+        <h2>Annuaire</h2>
+        <a href="#users">Utilisateurs</a><a href="#">Groupes</a><a href="#">Ordinateurs</a><a href="#">OU</a><a href="#">GPO</a>
+        <h2>Sécurité</h2>
+        <a href="#">Verrouillés</a><a href="#">LAPS</a><a href="#">Corbeille</a><a href="#">Sécurité</a>
+        <h2>Administration</h2>
+        <a href="#">Domaines</a><a href="#">Partages</a><a href="#">M365</a><a href="#">Rapports</a><a href="#">Audit</a>
+        <div class="logout"><a href="#">Déconnexion</a></div>
+      </nav>
+    </details>
+  </aside>
+
+  <main id="main" tabindex="-1">
+
+    <!-- ===== ÉCRAN 1 : TABLEAU DE BORD ===== -->
+    <section id="dashboard" aria-labelledby="h-dash">
+      <span class="label-screen">Écran 1 — Tableau de bord</span>
+      <h1 id="h-dash">Tableau de bord</h1>
+      <p class="crumb">Domaine actif : <strong>selest.local</strong> · Rôle : administrateur</p>
+
+      <form class="search" role="search" action="#">
+        <label class="sr" for="q1">Rechercher</label>
+        <input id="q1" name="q" type="search" placeholder="Rechercher un compte, un groupe, une machine…">
+        <button type="submit">Rechercher</button>
+      </form>
+
+      <div class="kpis">
+        <a class="kpi" href="#users"><span class="kpi-n">128</span><span class="kpi-l">Utilisateurs</span></a>
+        <a class="kpi" href="#"><span class="kpi-n">24</span><span class="kpi-l">Groupes</span></a>
+        <a class="kpi" href="#"><span class="kpi-n">76</span><span class="kpi-l">Ordinateurs</span></a>
+        <a class="kpi" href="#"><span class="kpi-n">3</span><span class="kpi-l">Comptes verrouillés</span></a>
+      </div>
+
+      <div class="two">
+        <div class="card">
+          <h2 class="t">Journal récent</h2>
+          <ul class="log">
+            <li><time>14:02</time><span><b>Déverrouillage</b> — jdupont par admin</span></li>
+            <li><time>13:47</time><span><b>Connexion</b> — admin depuis 10.0.0.12</span></li>
+            <li><time>11:20</time><span><b>Restauration</b> — CN=Martin Léa depuis la corbeille</span></li>
+          </ul>
+          <p style="margin:12px 0 0"><a href="#">Voir tout le journal →</a></p>
+        </div>
+        <div class="card">
+          <h2 class="t">Note de sécurité</h2>
+          <p class="score warn">62<small>/100</small></p>
+          <div class="meter" role="meter" aria-valuenow="62" aria-valuemin="0" aria-valuemax="100" aria-label="Note de sécurité"><i style="width:62%"></i></div>
+          <p><span class="badge warn">▲ À améliorer</span></p>
+          <p class="muted">2 constats critiques, 4 élevés.</p>
+          <a href="#">Voir les constats →</a>
+        </div>
+      </div>
+    </section>
+
+    <hr class="sep">
+
+    <!-- ===== ÉCRAN 2 : LISTE D'UTILISATEURS ===== -->
+    <section id="users" aria-labelledby="h-users">
+      <span class="label-screen">Écran 2 — Liste d'utilisateurs</span>
+      <h1 id="h-users">Utilisateurs</h1>
+      <p class="crumb">Domaine : selest.local</p>
+
+      <form class="search" role="search" action="#">
+        <label class="sr" for="f">Filtrer les comptes</label>
+        <input id="f" name="filter" type="search" placeholder="Filtrer par nom, compte ou email">
+        <select aria-label="État du compte"><option>Tous les états</option><option>Actifs</option><option>Désactivés</option></select>
+        <button type="submit">Filtrer</button>
+      </form>
+
+      <div class="card">
+        <p class="count" aria-live="polite">4 résultats sur 128</p>
+        <div class="table-wrap" role="region" aria-label="Liste des utilisateurs" tabindex="0">
+          <table>
+            <caption class="sr">Utilisateurs du domaine selest.local</caption>
+            <thead><tr>
+              <th scope="col">Nom</th><th scope="col">Compte</th><th scope="col">Email</th>
+              <th scope="col">État</th><th scope="col">Groupes</th><th scope="col"><span class="sr">Actions</span></th>
+            </tr></thead>
+            <tbody>
+              <tr>
+                <td data-label="Nom"><a href="#">Jean Dupont</a></td><td data-label="Compte">jdupont</td>
+                <td data-label="Email"><a href="#">jean.dupont@selest.local</a></td>
+                <td data-label="État"><span class="badge ok">● Actif</span></td>
+                <td class="groups" data-label="Groupes">Compta, VPN</td>
+                <td class="act"><a class="btn btn-ghost btn-sm" href="#" aria-label="Ouvrir la fiche de Jean Dupont">Fiche</a></td>
+              </tr>
+              <tr>
+                <td data-label="Nom"><a href="#">Léa Martin</a></td><td data-label="Compte">lmartin</td>
+                <td data-label="Email"><a href="#">lea.martin@selest.local</a></td>
+                <td data-label="État"><span class="badge bad">⚠ Verrouillé</span></td>
+                <td class="groups" data-label="Groupes">RH</td>
+                <td class="act"><button class="btn-sm" aria-label="Déverrouiller Léa Martin">Déverrouiller</button></td>
+              </tr>
+              <tr>
+                <td data-label="Nom"><a href="#">Paul Bernard</a></td><td data-label="Compte">pbernard</td>
+                <td data-label="Email"><a href="#">paul.bernard@selest.local</a></td>
+                <td data-label="État"><span class="badge off">○ Désactivé</span></td>
+                <td class="groups" data-label="Groupes">Anciens</td>
+                <td class="act"><a class="btn btn-ghost btn-sm" href="#" aria-label="Ouvrir la fiche de Paul Bernard">Fiche</a></td>
+              </tr>
+              <tr>
+                <td data-label="Nom"><a href="#">Sara Petit</a></td><td data-label="Compte">spetit</td>
+                <td data-label="Email"><a href="#">sara.petit@selest.local</a></td>
+                <td data-label="État"><span class="badge ok">● Actif</span></td>
+                <td class="groups" data-label="Groupes">Admins du domaine, Support, VPN, Direction</td>
+                <td class="act"><a class="btn btn-ghost btn-sm" href="#" aria-label="Ouvrir la fiche de Sara Petit">Fiche</a></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <nav class="pager" aria-label="Pagination">
+          <span>Page 1 sur 32</span>
+          <div><a class="btn btn-ghost btn-sm" href="#" aria-disabled="true">← Précédent</a><a class="btn btn-ghost btn-sm" href="#">Suivant →</a></div>
+        </nav>
+      </div>
+
+      <h2 class="t muted" style="font-size:14px">Variante : état vide</h2>
+      <div class="card" style="text-align:center;padding:32px 16px;border-style:dashed">
+        <p><strong>Aucun utilisateur ne correspond à « zzz ».</strong></p>
+        <p class="muted">Vérifiez l'orthographe ou <a href="#users">effacez le filtre</a>.</p>
+      </div>
+    </section>
+
+  </main>
+</div>
+</body>
+</html>
