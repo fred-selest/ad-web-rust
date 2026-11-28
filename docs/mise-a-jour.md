@@ -1,5 +1,7 @@
 # Mise à jour signée d'AD Web Rust
 
+Première mise en service pas à pas : `docs/procedure-test-v1.5.1.md`.
+
 La page **Configuration › Mise à jour** (`/update`, rôle Admin) installe une nouvelle version publiée
 sur GitHub. Seul un binaire **signé par la clé de release** est installé.
 
