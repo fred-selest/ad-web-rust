@@ -1,0 +1,676 @@
+//! Backend de démonstration : mêmes comportements que l'annuaire, sans AD.
+//! Il permet de vérifier l'interface de bout en bout en local.
+
+use crate::{
+    AdError, Result,
+    directory::Directory,
+    models::{group_cn, group_is_privileged, mask_recovery_key, normalize_guid, page_window, AccountAlerts, AuthContext, BitlockerKey,
+             Computer, Count, DeletedObject, Finding, Gpo, GpoDetail, GpoLink, Group, GroupDetail, HitKind, LapsEntry, NewUser,
+             ObjectKind, OrganizationalUnit, Page, Role, SearchHit, SecuritySnapshot, Severity, Share, UpnList, User, UserEdit,
+             UserSearch, UserState},
+    search::rank_hits,
+    security::{dn_within, domain_key},
+};
+use std::{collections::HashMap, sync::Mutex};
+
+/// GUID de démonstration (format AD valide, requis par la page de détail GPO).
+pub const MOCK_GPO1: &str = "{31B2F340-016D-11D2-945F-00C04FB984F9}";
+pub const MOCK_GPO2: &str = "{6AC1786C-016F-11D2-945F-00C04FB984F9}";
+/// Clé factice du mock : sert à vérifier que l'inventaire BitLocker ne l'expose jamais en clair.
+pub const MOCK_RECOVERY_KEY: &str = "111111-222222-333333-444444-555555-666666-777777-888888";
+
+struct State {
+    contexts: HashMap<String, AuthContext>,
+    users: HashMap<String, Vec<User>>,
+    groups: HashMap<String, Vec<Group>>,
+    computers: HashMap<String, Vec<Computer>>,
+    ous: HashMap<String, Vec<OrganizationalUnit>>,
+    gpos: HashMap<String, Vec<Gpo>>,
+}
+
+pub struct MockDirectory {
+    state: Mutex<State>,
+    /// Identifiants de contextes libérés via `disconnect` (vérifiable dans les tests).
+    disconnected: Mutex<Vec<String>>,
+}
+
+impl Default for MockDirectory {
+    fn default() -> Self {
+        Self {
+            disconnected: Mutex::new(Vec::new()),
+            state: Mutex::new(State {
+                contexts: HashMap::new(),
+                users: HashMap::new(),
+                groups: HashMap::new(),
+                computers: HashMap::new(),
+                ous: HashMap::new(),
+                gpos: HashMap::new(),
+            }),
+        }
+    }
+}
+
+impl MockDirectory {
+    /// Contextes dont la connexion a été libérée (ordre chronologique).
+    pub fn disconnected_ids(&self) -> Vec<String> {
+        self.disconnected.lock().map(|d| d.clone()).unwrap_or_default()
+    }
+
+    fn state(&self) -> Result<std::sync::MutexGuard<'_, State>> {
+        self.state.lock().map_err(|_| AdError::Directory("verrou annuaire empoisonne".into()))
+    }
+
+    fn context(&self, id: &str) -> Result<AuthContext> {
+        self.state()?.contexts.get(id).cloned().ok_or(AdError::Session)
+    }
+
+    fn seed(&self, domain: &str, base_dn: &str) {
+        let mut state = self.state().expect("seed");
+        if state.users.contains_key(domain) {
+            return;
+        }
+        let suffix = base_dn.to_string();
+        let users = vec![
+            User {
+                dn: format!("CN=Jean Dupont,OU=Utilisateurs,{suffix}"),
+                sam_account_name: "jdupont".into(), display_name: "Jean Dupont".into(),
+                email: "jean.dupont@selest.info".into(), enabled: true, locked: false,
+                password_never_expires: false, last_logon: Some("2026-11-25T09:12:00Z".into()),
+                groups: vec!["Domain Admins".into(), "Direction".into()],
+            },
+            User {
+                dn: format!("CN=Marie Martin,OU=Utilisateurs,{suffix}"),
+                sam_account_name: "mmartin".into(), display_name: "Marie Martin".into(),
+                email: "marie.martin@selest.info".into(), enabled: false, locked: true,
+                password_never_expires: false, last_logon: Some("2026-10-02T14:30:00Z".into()),
+                groups: vec!["Utilisateurs du Domaine".into()],
+            },
+            User {
+                dn: format!("CN=Service Sauvegarde,OU=Comptes de service,{suffix}"),
+                sam_account_name: "svc_backup".into(), display_name: "Service Sauvegarde".into(),
+                email: "backup@selest.info".into(), enabled: true, locked: false,
+                password_never_expires: true, last_logon: None,
+                groups: vec!["Backup Operators".into()],
+            },
+        ];
+        let groups = vec![
+            Group { dn: format!("CN=Domain Admins,CN=Users,{suffix}"), name: "Domain Admins".into(), description: "Administrateurs du domaine".into(), member_count: 2 },
+            Group { dn: format!("CN=Utilisateurs du Domaine,CN=Users,{suffix}"), name: "Utilisateurs du Domaine".into(), description: "Tous les utilisateurs".into(), member_count: 12 },
+            Group { dn: format!("CN=Direction,CN=Users,{suffix}"), name: "Direction".into(), description: "Direction générale".into(), member_count: 3 },
+        ];
+        let computers = vec![
+            Computer { dn: format!("CN=SRV-AD01,OU=Serveurs,{suffix}"), name: "SRV-AD01".into(), enabled: true, os: "Windows Server 2022".into(), last_logon: Some("2026-11-26T07:00:00Z".into()) },
+            Computer { dn: format!("CN=POSTE-PC01,OU=Postes,{suffix}"), name: "POSTE-PC01".into(), enabled: true, os: "Windows 11 Pro".into(), last_logon: Some("2026-11-26T08:41:00Z".into()) },
+        ];
+        state.users.insert(domain.to_string(), users);
+        state.groups.insert(domain.to_string(), groups);
+        state.computers.insert(domain.to_string(), computers);
+        state.ous.insert(domain.to_string(), vec![
+            OrganizationalUnit { dn: format!("OU=Utilisateurs,{suffix}"), name: "Utilisateurs".into(), description: "Comptes utilisateurs".into() },
+            OrganizationalUnit { dn: format!("OU=Serveurs,{suffix}"), name: "Serveurs".into(), description: "Serveurs membres".into() },
+            OrganizationalUnit { dn: format!("OU=Anciens,{suffix}"), name: "Anciens".into(), description: "Collaborateurs sortis".into() },
+        ]);
+        state.gpos.insert(domain.to_string(), vec![
+            Gpo { dn: format!("CN={MOCK_GPO1},CN=Policies,CN=System,{suffix}"), name: "Politique mot de passe".into(),
+                  guid: MOCK_GPO1.into(), flags: 0, status: "Activée".into(), modified: Some("2026-11-20T10:00:00Z".into()),
+                  user_version: Some("2".into()), computer_version: Some("3".into()), wmi_filter: String::new(),
+                  allow_sids: vec!["S-1-5-21-DOMAIN-512".into()], deny_sids: Vec::new() },
+            Gpo { dn: format!("CN={MOCK_GPO2},CN=Policies,CN=System,{suffix}"), name: "Ancienne stratégie".into(),
+                  guid: MOCK_GPO2.into(), flags: 3, status: "Désactivée".into(), modified: Some("2025-04-11T08:00:00Z".into()),
+                  user_version: None, computer_version: Some("1".into()), wmi_filter: "OSVersion=\"10.0\"".into(),
+                  allow_sids: Vec::new(), deny_sids: vec!["S-1-5-21-DOMAIN-513".into()] },
+        ]);
+    }
+}
+
+impl Directory for MockDirectory {
+    fn authenticate(
+        &self, server: &str, port: u16, ssl: bool, start_tls: bool,
+        base_dn: &str, bind_dn: &str, password: &str,
+    ) -> Result<AuthContext> {
+        if password.is_empty() || password.eq_ignore_ascii_case("mauvais") {
+            return Err(AdError::Auth("identifiants invalides".into()));
+        }
+        let username = if bind_dn.is_empty() { "admin".to_string() } else { bind_dn.to_string() };
+        let domain = domain_key(base_dn);
+        if domain.is_empty() {
+            return Err(AdError::Config("base DN invalide".into()));
+        }
+        self.seed(&domain, base_dn);
+        let groups = if username.to_ascii_lowercase().contains("admin") {
+            vec!["Domain Admins".to_string()]
+        } else {
+            vec!["Utilisateurs du Domaine".to_string()]
+        };
+        let ctx = AuthContext {
+            id: uuid::Uuid::new_v4().to_string(),
+            server: server.to_string(), port, ssl, start_tls,
+            base_dn: base_dn.to_string(), bind_dn: username.clone(),
+            domain: domain.clone(), username,
+            role: Role::from_groups(&groups), groups,
+        };
+        self.state()?.contexts.insert(ctx.id.clone(), ctx.clone());
+        Ok(ctx)
+    }
+
+    fn disconnect(&self, ctx_id: &str) {
+        if let Ok(mut st) = self.state() { st.contexts.remove(ctx_id); }
+        if let Ok(mut d) = self.disconnected.lock() { d.push(ctx_id.to_string()); }
+    }
+
+    fn list_users(&self, ctx: &AuthContext, filter: Option<&str>, limit: usize) -> Result<Vec<User>> {
+        let st = self.state()?;
+        let users = st.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        let needle = filter.unwrap_or_default().to_ascii_lowercase();
+        Ok(users.iter()
+            .filter(|u| needle.is_empty()
+                || u.display_name.to_ascii_lowercase().contains(&needle)
+                || u.sam_account_name.to_ascii_lowercase().contains(&needle)
+                || u.email.to_ascii_lowercase().contains(&needle))
+            .take(limit).cloned().collect())
+    }
+
+    fn get_user(&self, ctx: &AuthContext, dn: &str) -> Result<Option<User>> {
+        Ok(self.state()?.users.get(&ctx.domain).and_then(|v| v.iter().find(|u| u.dn == dn)).cloned())
+    }
+
+    fn list_groups(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Group>> {
+        Ok(self.state()?.groups.get(&ctx.domain).ok_or(AdError::Session)?
+            .iter().take(limit).cloned().collect())
+    }
+
+    fn list_computers(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Computer>> {
+        Ok(self.state()?.computers.get(&ctx.domain).ok_or(AdError::Session)?
+            .iter().take(limit).cloned().collect())
+    }
+
+    fn quick_search(&self, ctx: &AuthContext, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let st = self.state()?;
+        let mut hits = Vec::new();
+        for u in st.users.get(&ctx.domain).into_iter().flatten() {
+            hits.push(SearchHit { kind: HitKind::User, id: u.dn.clone(), label: u.display_name.clone(), subtitle: u.sam_account_name.clone(), domain: ctx.domain.clone() });
+        }
+        for g in st.groups.get(&ctx.domain).into_iter().flatten() {
+            hits.push(SearchHit { kind: HitKind::Group, id: g.dn.clone(), label: g.name.clone(), subtitle: g.description.clone(), domain: ctx.domain.clone() });
+        }
+        for c in st.computers.get(&ctx.domain).into_iter().flatten() {
+            hits.push(SearchHit { kind: HitKind::Computer, id: c.dn.clone(), label: c.name.clone(), subtitle: c.os.clone(), domain: ctx.domain.clone() });
+        }
+        Ok(rank_hits(query, hits).into_iter().take(limit).collect())
+    }
+
+    fn list_deleted(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<DeletedObject>> {
+        let suffix = &ctx.base_dn;
+        Ok(vec![DeletedObject {
+            name: "AncienPC".into(),
+            dn: format!("CN=AncienPC\0DEL:1234,CN=Deleted Objects,{suffix}"),
+            kind: "Ordinateur".into(),
+            deleted_at: Some("2026-11-20T09:00:00Z".into()),
+            parent: format!("OU=PC selest,{suffix}"),
+        }].into_iter().take(limit).collect())
+    }
+
+    fn restore_deleted(&self, _ctx: &AuthContext, dn: &str) -> Result<String> { Ok(dn.to_string()) }
+
+    fn list_shares(&self, _ctx: &AuthContext, limit: usize) -> Result<Vec<Share>> {
+        Ok(vec![
+            Share { name: "Partage".into(), path: r"C:\Partage".into(), remark: "Tous".into() },
+            Share { name: "ADMIN$".into(), path: r"C:\Windows".into(), remark: "Admin distant".into() },
+        ].into_iter().take(limit).collect())
+    }
+
+    fn list_domain_shares(&self, _ctx: &AuthContext, limit: usize) -> Result<Vec<Share>> {
+        // Mock cohérent avec l'annuaire de démonstration (mêmes hôtes que les partages locaux).
+        Ok(vec![
+            Share { name: "PUBLIC".into(), path: r"\\srvdc2022\PUBLIC".into(), remark: "Documents partagés".into() },
+            Share { name: "SCAN".into(), path: r"\\srvdc2022\SCAN".into(), remark: "Scans du copieur".into() },
+        ].into_iter().take(limit).collect())
+    }
+
+    fn list_laps(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<LapsEntry>> {
+        Ok(self.state()?.computers.get(&ctx.domain).ok_or(AdError::Session)?
+            .iter().take(limit).enumerate().map(|(i, c)| LapsEntry {
+                computer: c.name.clone(),
+                kind: if i % 2 == 0 { "legacy".into() } else { "windows".into() },
+                has_password: i % 2 == 0,
+                expires: (i % 2 == 0).then_some("2026-12-01T00:00:00Z".into()),
+                last_password_set: Some("2026-11-25T08:00:00Z".into()),
+                gpo_present: true,
+            }).collect())
+    }
+
+    fn list_ous(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<OrganizationalUnit>> {
+        Ok(self.state()?.ous.get(&ctx.domain).ok_or(AdError::Session)?.iter().take(limit).cloned().collect())
+    }
+
+    fn list_gpos(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Gpo>> {
+        Ok(self.state()?.gpos.get(&ctx.domain).ok_or(AdError::Session)?.iter().take(limit).cloned().collect())
+    }
+
+    fn list_locked_users(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<User>> {
+        Ok(self.state()?.users.get(&ctx.domain).ok_or(AdError::Session)?
+            .iter().filter(|u| u.locked).take(limit).cloned().collect())
+    }
+
+    fn unlock_user(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        let mut st = self.state()?;
+        let u = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?
+            .iter_mut().find(|u| u.dn == dn).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        u.locked = false;
+        Ok(())
+    }
+
+    fn disable_user(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        let mut st = self.state()?;
+        let users = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        let u = users.iter_mut().find(|u| u.dn == dn).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        u.enabled = false;
+        Ok(())
+    }
+
+    fn enable_user(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        let mut st = self.state()?;
+        let users = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        let u = users.iter_mut().find(|u| u.dn == dn).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        u.enabled = true;
+        Ok(())
+    }
+
+    fn list_users_page(&self, ctx: &AuthContext, filter: Option<&str>, page: usize, per_page: usize) -> Result<Page<User>> {
+        let st = self.state()?;
+        let users = st.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        let needle = filter.unwrap_or_default().trim().to_ascii_lowercase();
+        let matching: Vec<&User> = users.iter()
+            .filter(|u| needle.is_empty()
+                || u.display_name.to_ascii_lowercase().contains(&needle)
+                || u.sam_account_name.to_ascii_lowercase().contains(&needle)
+                || u.email.to_ascii_lowercase().contains(&needle))
+            .collect();
+        let (page, per_page, start, end) = page_window(page, per_page);
+        Ok(Page {
+            total: matching.len(), truncated: false, page, per_page,
+            items: matching.into_iter().skip(start).take(end - start).cloned().collect(),
+        })
+    }
+
+    fn search_users_page(&self, ctx: &AuthContext, q: &UserSearch, page: usize, per_page: usize) -> Result<Page<User>> {
+        let st = self.state()?;
+        let users = st.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        let needle = q.text.trim().to_ascii_lowercase();
+        let ou = q.ou.trim().to_ascii_lowercase();
+        if !ou.is_empty() && !dn_within(&ou, &ctx.base_dn) {
+            return Err(AdError::Directory("OU hors du domaine actif".into()));
+        }
+        let group = q.group.trim();
+        let group_cn = (!group.is_empty()).then(|| crate::models::group_cn(group));
+        let matching: Vec<&User> = users.iter()
+            .filter(|u| needle.is_empty()
+                || u.display_name.to_ascii_lowercase().contains(&needle)
+                || u.sam_account_name.to_ascii_lowercase().contains(&needle)
+                || u.email.to_ascii_lowercase().contains(&needle))
+            .filter(|u| match q.state {
+                UserState::Any => true,
+                UserState::Locked => u.locked,
+                UserState::Disabled => !u.enabled,
+            })
+            .filter(|u| ou.is_empty() || u.dn.to_ascii_lowercase().ends_with(&format!(",{ou}")))
+            .filter(|u| group_cn.as_ref().map_or(true, |g| u.groups.iter().any(|ug| crate::models::group_cn(ug) == *g)))
+            .collect();
+        let (page, per_page, start, end) = page_window(page, per_page);
+        Ok(Page {
+            total: matching.len(), truncated: false, page, per_page,
+            items: matching.into_iter().skip(start).take(end - start).cloned().collect(),
+        })
+    }
+
+    fn count_objects(&self, ctx: &AuthContext, kind: ObjectKind) -> Result<Count> {
+        let st = self.state()?;
+        let total = match kind {
+            ObjectKind::User => st.users.get(&ctx.domain).map(Vec::len),
+            ObjectKind::Group => st.groups.get(&ctx.domain).map(Vec::len),
+            ObjectKind::Computer => st.computers.get(&ctx.domain).map(Vec::len),
+        }.ok_or(AdError::Session)?;
+        Ok(Count { total, truncated: false })
+    }
+
+    fn add_to_groups(&self, ctx: &AuthContext, dn: &str, groups: &[String]) -> Result<()> {
+        let mut st = self.state()?;
+        let users = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        let u = users.iter_mut().find(|u| u.dn == dn).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        for g in groups {
+            // Le mock stocke des noms ; un DN de groupe est comparé par son CN.
+            let cn = group_cn(g);
+            if !u.groups.iter().any(|x| group_cn(x) == cn) { u.groups.push(g.clone()); }
+        }
+        Ok(())
+    }
+
+    fn reset_password(&self, ctx: &AuthContext, dn: &str, _new_password: &str) -> Result<()> {
+        let mut st = self.state()?;
+        let users = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        let u = users.iter_mut().find(|u| u.dn == dn).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        u.locked = false;
+        Ok(())
+    }
+
+    fn remove_from_groups(&self, ctx: &AuthContext, dn: &str, groups: &[String]) -> Result<()> {
+        let mut st = self.state()?;
+        let users = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        let u = users.iter_mut().find(|u| u.dn == dn).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        u.groups.retain(|g| !groups.iter().any(|x| group_cn(x) == group_cn(g)));
+        Ok(())
+    }
+
+    fn check_group_target(&self, ctx: &AuthContext, group_dn: &str) -> Result<()> {
+        if !dn_within(group_dn, &ctx.base_dn) {
+            return Err(AdError::Directory("groupe hors du domaine actif".into()));
+        }
+        let st = self.state()?;
+        let g = st.groups.get(&ctx.domain).ok_or(AdError::Session)?
+            .iter().find(|g| g.dn.eq_ignore_ascii_case(group_dn)).ok_or_else(|| AdError::NotFound(group_dn.into()))?;
+        if ctx.role != Role::Admin && group_is_privileged(&g.dn, false) {
+            return Err(AdError::Directory("cible refusée : groupe privilégié (réservé au rôle Admin)".into()));
+        }
+        Ok(())
+    }
+
+    fn get_group(&self, ctx: &AuthContext, dn: &str, limit: usize) -> Result<Option<GroupDetail>> {
+        let st = self.state()?;
+        let Some(g) = st.groups.get(&ctx.domain).ok_or(AdError::Session)?
+            .iter().find(|g| g.dn.eq_ignore_ascii_case(dn)) else { return Ok(None) };
+        let cn = group_cn(&g.dn);
+        let all: Vec<String> = st.users.get(&ctx.domain).into_iter().flatten()
+            .filter(|u| u.groups.iter().any(|ug| group_cn(ug) == cn)).map(|u| u.dn.clone()).collect();
+        Ok(Some(GroupDetail {
+            dn: g.dn.clone(), name: g.name.clone(), description: g.description.clone(),
+            truncated: all.len() > limit, members: all.into_iter().take(limit).collect(),
+            privileged: group_is_privileged(&g.dn, false),
+        }))
+    }
+
+    fn create_user(&self, ctx: &AuthContext, user: &NewUser, ou: &str, _password: &str) -> Result<String> {
+        if !dn_within(ou, &ctx.base_dn) {
+            return Err(AdError::Directory("OU hors du domaine actif".into()));
+        }
+        let mut st = self.state()?;
+        let users = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        if users.iter().any(|u| u.sam_account_name.eq_ignore_ascii_case(&user.sam)) {
+            return Err(AdError::Directory("cet identifiant existe déjà".into()));
+        }
+        let dn = format!("CN={},{ou}", crate::security::escape_dn_value(&user.display_name));
+        users.push(User {
+            dn: dn.clone(), sam_account_name: user.sam.clone(), display_name: user.display_name.clone(),
+            email: user.email.clone(), enabled: true, locked: false, password_never_expires: false,
+            last_logon: None, groups: vec!["Utilisateurs du Domaine".into()],
+        });
+        Ok(dn)
+    }
+
+    fn update_user(&self, ctx: &AuthContext, dn: &str, edit: &UserEdit) -> Result<()> {
+        let mut st = self.state()?;
+        let u = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?
+            .iter_mut().find(|u| u.dn == dn).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        if !edit.display_name.is_empty() { u.display_name = edit.display_name.clone(); }
+        if !edit.email.is_empty() { u.email = edit.email.clone(); }
+        Ok(())
+    }
+
+    fn force_password_change(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        self.get_user(ctx, dn)?.map(|_| ()).ok_or_else(|| AdError::NotFound(dn.into()))
+    }
+
+    fn change_own_password(&self, ctx: &AuthContext, _old: &str, _new: &str) -> Result<()> {
+        self.context(&ctx.id).map(|_| ())
+    }
+
+    fn get_gpo(&self, ctx: &AuthContext, guid: &str) -> Result<Option<GpoDetail>> {
+        let guid = normalize_guid(guid).ok_or_else(|| AdError::Directory("GUID de GPO invalide".into()))?;
+        let st = self.state()?;
+        let Some(g) = st.gpos.get(&ctx.domain).ok_or(AdError::Session)?
+            .iter().find(|g| g.guid.eq_ignore_ascii_case(&guid)) else { return Ok(None) };
+        let links = if g.guid == MOCK_GPO1 {
+            vec![GpoLink { target_dn: ctx.base_dn.clone(), enabled: true, enforced: true, applies_to: "domain".into() },
+                 GpoLink { target_dn: format!("OU=Serveurs,{}", ctx.base_dn), enabled: false, enforced: false, applies_to: "ou".into() }]
+        } else { Vec::new() };
+        Ok(Some(GpoDetail {
+            file_sys_path: format!("\\\\{0}\\SysVol\\{0}\\Policies\\{1}", ctx.domain, g.guid),
+            user_config_enabled: g.flags & 1 == 0, computer_config_enabled: g.flags & 2 == 0,
+            gpo: g.clone(), links,
+        }))
+    }
+
+    fn list_bitlocker(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<BitlockerKey>> {
+        Ok(self.state()?.computers.get(&ctx.domain).ok_or(AdError::Session)?
+            .iter().take(limit).enumerate().map(|(i, c)| BitlockerKey {
+                computer: c.name.clone(),
+                recovery_guid: format!("0000000{i}-AAAA-BBBB-CCCC-DDDDDDDDDDDD"),
+                created: Some("20261101080000.0Z".into()),
+                key_masked: mask_recovery_key(MOCK_RECOVERY_KEY),
+            }).collect())
+    }
+
+    fn list_upns(&self, ctx: &AuthContext, limit: usize) -> Result<UpnList> {
+        let st = self.state()?;
+        let all: Vec<String> = st.users.get(&ctx.domain).ok_or(AdError::Session)?
+            .iter().map(|u| format!("{}@{}", u.sam_account_name, ctx.domain)).collect();
+        Ok(UpnList { truncated: all.len() > limit, upns: all.into_iter().take(limit).collect() })
+    }
+
+    fn account_alerts(&self, ctx: &AuthContext, soon_days: u32, limit: usize) -> Result<AccountAlerts> {
+        let st = self.state()?;
+        let users = st.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        let pick = |f: &dyn Fn(&User) -> bool| -> Vec<String> {
+            users.iter().filter(|u| f(u)).map(|u| u.sam_account_name.clone()).take(limit).collect()
+        };
+        Ok(AccountAlerts { disabled: pick(&|u| !u.enabled), locked: pick(&|u| u.locked), expiring: Vec::new() })
+    }
+
+
+    fn move_user(&self, ctx: &AuthContext, dn: &str, target_ou: &str) -> Result<()> {
+        let mut st = self.state()?;
+        let users = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        let u = users.iter_mut().find(|u| u.dn == dn).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        let rdn = crate::offboarding::rdn_of(&u.dn).to_string();
+        u.dn = format!("{rdn},{target_ou}");
+        Ok(())
+    }
+
+    fn security_snapshot(&self, ctx: &AuthContext) -> Result<SecuritySnapshot> {
+        let st = self.state()?;
+        let users = st.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        let mut findings = Vec::new();
+        let never_expire: Vec<&User> = users.iter().filter(|u| u.password_never_expires && u.enabled).collect();
+        if !never_expire.is_empty() {
+            findings.push(Finding {
+                title: format!("{} compte(s) avec mot de passe non expirable", never_expire.len()),
+                severity: Severity::High,
+                why: "Un secret compromis reste valable durablement sur ce compte.".into(),
+                action: "Activer l'expiration et remplacer le mot de passe de service.".into(),
+            });
+        }
+        let admins: Vec<&User> = users.iter().filter(|u| u.groups.iter().any(|g| g.eq_ignore_ascii_case("Domain Admins"))).collect();
+        if admins.len() > 1 {
+            findings.push(Finding {
+                title: format!("{} comptes administrateurs", admins.len()),
+                severity: Severity::Medium,
+                why: "Chaque compte admin élargit la surface d'attaque.".into(),
+                action: "Limiter le nombre de comptes dans Domain Admins.".into(),
+            });
+        }
+        let penalty: u16 = findings.iter().map(|f| match f.severity { Severity::Critical => 30, Severity::High => 15, Severity::Medium => 8, Severity::Low => 3 }).sum();
+        Ok(SecuritySnapshot { score: (100u16.saturating_sub(penalty)) as u8, findings })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(d: &MockDirectory) -> AuthContext {
+        d.authenticate("localhost", 389, false, false, "DC=selest,DC=local", "admin", "secret").unwrap()
+    }
+
+    #[test]
+    fn auth_and_role_are_domain_scoped() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        assert_eq!(c.domain, "selest.local");
+        assert_eq!(c.role, Role::Admin);
+        assert!(d.authenticate("localhost", 389, false, false, "DC=selest,DC=local", "admin", "").is_err());
+    }
+
+    #[test]
+    fn mutations_are_persisted_in_memory() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        d.disable_user(&c, "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local").unwrap();
+        let u = d.get_user(&c, "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local").unwrap().unwrap();
+        assert!(!u.enabled);
+        d.remove_from_groups(&c, &u.dn, &["Direction".into()]).unwrap();
+        let u = d.get_user(&c, &u.dn).unwrap().unwrap();
+        assert!(!u.groups.iter().any(|g| g == "Direction"));
+    }
+
+    #[test]
+    fn enable_is_the_inverse_of_disable() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        let dn = "CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local";
+        assert!(!d.get_user(&c, dn).unwrap().unwrap().enabled);
+        d.enable_user(&c, dn).unwrap();
+        assert!(d.get_user(&c, dn).unwrap().unwrap().enabled);
+        d.disable_user(&c, dn).unwrap();
+        assert!(!d.get_user(&c, dn).unwrap().unwrap().enabled);
+        assert!(d.enable_user(&c, "CN=Absent,DC=selest,DC=local").is_err());
+    }
+
+    #[test]
+    fn add_to_groups_restores_membership_without_duplicates() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local";
+        d.remove_from_groups(&c, dn, &["Direction".into()]).unwrap();
+        d.add_to_groups(&c, dn, &["Direction".into()]).unwrap();
+        d.add_to_groups(&c, dn, &["direction".into()]).unwrap();
+        let u = d.get_user(&c, dn).unwrap().unwrap();
+        assert_eq!(u.groups.iter().filter(|g| g.eq_ignore_ascii_case("Direction")).count(), 1);
+    }
+
+    #[test]
+    fn users_are_paginated_with_exact_total() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        let p1 = d.list_users_page(&c, None, 1, 2).unwrap();
+        assert_eq!((p1.items.len(), p1.total, p1.truncated), (2, 3, false));
+        let p2 = d.list_users_page(&c, None, 2, 2).unwrap();
+        assert_eq!((p2.items.len(), p2.total, p2.pages()), (1, 3, 2));
+        assert!(d.list_users_page(&c, None, 9, 2).unwrap().items.is_empty());
+        let f = d.list_users_page(&c, Some("martin"), 1, 50).unwrap();
+        assert_eq!(f.total, 1);
+        assert_eq!(d.count_objects(&c, ObjectKind::User).unwrap(), Count { total: 3, truncated: false });
+        assert_eq!(d.count_objects(&c, ObjectKind::Group).unwrap().total, 3);
+        assert_eq!(d.count_objects(&c, ObjectKind::Computer).unwrap().total, 2);
+    }
+
+    #[test]
+    fn advanced_search_filters_by_state_ou_and_group() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        let run = |q: UserSearch| d.search_users_page(&c, &q, 1, 50).unwrap();
+        let s = |state, ou: &str, group: &str| UserSearch { text: String::new(), state, ou: ou.into(), group: group.into() };
+        assert_eq!(run(s(UserState::Any, "", "")).total, 3);
+        let locked = run(s(UserState::Locked, "", ""));
+        assert_eq!(locked.items.iter().map(|u| u.sam_account_name.as_str()).collect::<Vec<_>>(), ["mmartin"]);
+        assert_eq!(run(s(UserState::Disabled, "", "")).total, 1);
+        // OU : sous-arbre uniquement (le compte de service est dans une autre OU).
+        assert_eq!(run(s(UserState::Any, "OU=Utilisateurs,DC=selest,DC=local", "")).total, 2);
+        // Groupe par nom ou par DN, insensible à la casse.
+        assert_eq!(run(s(UserState::Any, "", "backup operators")).total, 1);
+        assert_eq!(run(s(UserState::Any, "", "CN=Direction,CN=Users,DC=selest,DC=local")).total, 1);
+        // Combinaison : verrouillé ET dans le groupe Direction = aucun.
+        assert_eq!(run(s(UserState::Locked, "", "Direction")).total, 0);
+        // Texte + pagination conservée.
+        let p = d.search_users_page(&c, &s(UserState::Any, "OU=Utilisateurs,DC=selest,DC=local", ""), 2, 1).unwrap();
+        assert_eq!((p.items.len(), p.total, p.page, p.pages()), (1, 2, 2, 2));
+        // OU hors domaine : refusée.
+        assert!(d.search_users_page(&c, &s(UserState::Any, "OU=X,DC=autre,DC=org", ""), 1, 50).is_err());
+    }
+
+    #[test]
+    fn disconnect_is_recorded() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        d.disconnect(&c.id);
+        assert_eq!(d.disconnected_ids(), vec![c.id.clone()]);
+    }
+
+    #[test]
+    fn ou_gpo_and_unlock_flow() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        assert_eq!(d.list_ous(&c, 10).unwrap().len(), 3);
+        let gpos = d.list_gpos(&c, 10).unwrap();
+        assert_eq!(gpos.len(), 2);
+        assert!(gpos.iter().any(|g| g.flags == 3));
+        assert_eq!(d.list_locked_users(&c, 10).unwrap().len(), 1);
+        d.unlock_user(&c, "CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local").unwrap();
+        assert!(d.list_locked_users(&c, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn laps_inventory_never_exposes_passwords() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        let rows = d.list_laps(&c, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.has_password));
+    }
+
+    #[test]
+    fn security_snapshot_returns_actionable_findings() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        let s = d.security_snapshot(&c).unwrap();
+        assert!(s.score < 100);
+        assert!(s.findings.iter().any(|f| !f.action.is_empty()));
+    }
+
+    #[test]
+    fn gpo_detail_exposes_path_links_and_state() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        let det = d.get_gpo(&c, "31b2f340-016d-11d2-945f-00c04fb984f9").unwrap().unwrap();
+        assert!(det.file_sys_path.contains("SysVol"));
+        assert!(det.user_config_enabled && det.computer_config_enabled);
+        // Liens : le domaine (imposé) et une OU désactivée, avec le type de conteneur.
+        assert_eq!(det.links.len(), 2);
+        assert!(det.links.iter().any(|l| l.applies_to == "domain" && l.enforced && l.enabled));
+        assert!(det.links.iter().any(|l| l.applies_to == "ou" && !l.enabled));
+        // GPO désactivée (flags = 3) : les deux configurations sont éteintes, aucun lien.
+        let off = d.get_gpo(&c, MOCK_GPO2).unwrap().unwrap();
+        assert_eq!(off.gpo.status, "Désactivée");
+        assert!(!off.user_config_enabled && !off.computer_config_enabled && off.links.is_empty());
+        assert!(d.get_gpo(&c, "invalide").is_err());
+    }
+
+    #[test]
+    fn upn_comparison_between_ad_and_graph() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        let ad = d.list_upns(&c, 10).unwrap();
+        assert!(ad.upns.iter().any(|u| u.starts_with("jdupont@")));
+        assert!(!ad.truncated);
+        let graph = vec!["jdupont@selest.local".to_string(), "orphelin@selest.local".to_string()];
+        let diff = crate::m365::compare_upns(&ad.upns, &graph);
+        assert!(diff.only_graph.iter().any(|u| u == "orphelin@selest.local"));
+        assert!(diff.common >= 1);
+    }
+
+    #[test]
+    fn account_alerts_lists_each_category() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        let a = d.account_alerts(&c, 14, 50).unwrap();
+        assert!(a.disabled.iter().any(|s| s == "mmartin") || a.locked.iter().any(|s| s == "mmartin"));
+    }
+}

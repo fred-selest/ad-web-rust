@@ -1,0 +1,30 @@
+[package]
+name = "ad-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ad-core = { path = "../ad-core" }
+axum.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tower.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+url.workspace = true
+
+axum-server.workspace = true
+rustls-pemfile.workspace = true
+rustls.workspace = true
+rcgen = "0.14.10"
+x509-parser.workspace = true
+base64.workspace = true
+chrono.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
+
+[dev-dependencies]
+tempfile = "3"

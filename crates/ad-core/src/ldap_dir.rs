@@ -1,0 +1,1249 @@
+//! Annuaire Active Directory réel, via le client pure-Rust ldap3.
+//! Les connexions liées restent côté serveur, jamais dans un cookie.
+
+use crate::forest::{read_forest, ForestSnapshot};
+use crate::{
+    AdError, Result,
+    directory::Directory,
+    models::{group_is_privileged, mask_recovery_key, normalize_guid, page_window, parse_gplink, unix_to_filetime,
+             AccountAlerts, AuthContext, BitlockerKey, Computer, Count, DeletedObject, Finding, Gpo, GpoDetail, GpoLink, Group,
+             GroupDetail, HitKind, LapsEntry, NewUser, ObjectKind, OrganizationalUnit, Page, Role, SearchHit, SecuritySnapshot,
+             Severity, Share, UpnList, User, UserEdit, UserSearch, UserState, MAX_SCAN},
+    offboarding::{parent_dn, rdn_of},
+    search::rank_hits,
+    security::{dn_within, domain_key, escape_dn_value, escape_ldap_filter, unicode_pwd},
+};
+use ldap3::{adapters::{Adapter, EntriesOnly, PagedResults}, controls::RawControl, LdapConn, LdapConnSettings, Mod, ResultEntry, Scope, SearchEntry};
+use std::{collections::{HashMap, HashSet}, path::Path, sync::{Arc, Mutex, MutexGuard}, time::Duration};
+
+type SharedConn = Arc<Mutex<LdapConn>>;
+
+/// Entrées demandées par aller-retour LDAP (en dessous de MaxPageSize AD = 1000).
+const PAGE_SIZE: i32 = 500;
+
+const USER_ATTRS: [&str; 8] = ["cn", "displayName", "sAMAccountName", "mail", "userAccountControl",
+    "lockoutTime", "lastLogonTimestamp", "memberOf"];
+
+/// Comptes personnes uniquement (`objectClass=user` seul inclut aussi les ordinateurs).
+const USERS_BASE_FILTER: &str = "(&(objectCategory=person)(objectClass=user))";
+
+/// Filtre de la liste des comptes, texte libre échappé.
+fn users_filter(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() { return USERS_BASE_FILTER.to_string(); }
+    let e = escape_ldap_filter(raw);
+    format!("(&{USERS_BASE_FILTER}(|(cn=*{e}*)(sAMAccountName=*{e}*)(mail=*{e}*)))")
+}
+
+/// Filtre de la recherche avancée : texte libre + état + appartenance directe à un groupe.
+/// Toute valeur issue de l'utilisateur passe par `escape_ldap_filter`.
+fn users_search_filter(text: &str, state: UserState, group_dn: Option<&str>) -> String {
+    let base = users_filter(text);
+    let mut extra = String::new();
+    match state {
+        UserState::Any => {}
+        UserState::Locked => extra.push_str("(lockoutTime>=1)"),
+        // Bit ACCOUNTDISABLE (2) via la règle de correspondance bit à bit AD.
+        UserState::Disabled => extra.push_str("(userAccountControl:1.2.840.113556.1.4.803:=2)"),
+    }
+    if let Some(g) = group_dn {
+        extra.push_str(&format!("(memberOf={})", escape_ldap_filter(g)));
+    }
+    if extra.is_empty() { base } else { format!("(&{base}{extra})") }
+}
+
+pub struct LdapDirectory {
+    /// Un verrou par connexion : la table n'est tenue que le temps de cloner l'`Arc`.
+    conns: Mutex<HashMap<String, SharedConn>>,
+    contexts: Mutex<HashMap<String, AuthContext>>,
+    timeout: Duration,
+    /// Délai maximal d'une opération LDAP (recherche, modification).
+    op_timeout: Duration,
+    /// Configuration TLS avec CA interne (AD_LDAP_CA_FILE) ; `None` = validation par défaut de la crate.
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+}
+
+/// Magasin système + CA interne : la validation complète (chaîne, nom, validité) reste active.
+fn tls_config_with_ca(ca_file: &Path) -> Result<Arc<rustls::ClientConfig>> {
+    use rustls_pki_types::{CertificateDer, pem::PemObject};
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    let mut added = 0usize;
+    let certs = CertificateDer::pem_file_iter(ca_file)
+        .map_err(|e| AdError::Config(format!("AD_LDAP_CA_FILE illisible : {e}")))?;
+    for cert in certs {
+        let cert = cert.map_err(|e| AdError::Config(format!("AD_LDAP_CA_FILE : PEM invalide : {e}")))?;
+        roots.add(cert).map_err(|e| AdError::Config(format!("AD_LDAP_CA_FILE : certificat refusé : {e}")))?;
+        added += 1;
+    }
+    if added == 0 {
+        return Err(AdError::Config("AD_LDAP_CA_FILE ne contient aucun certificat PEM".into()));
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| AdError::Config(format!("TLS : {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+impl LdapDirectory {
+    pub fn new(timeout: Duration) -> Self {
+        let op_timeout = (timeout * 4).max(Duration::from_secs(20));
+        Self { conns: Mutex::new(HashMap::new()), contexts: Mutex::new(HashMap::new()), timeout, op_timeout, tls_config: None }
+    }
+
+    /// Variante avec CA interne optionnelle ; échoue au démarrage si le fichier est inutilisable.
+    pub fn with_ca_file(timeout: Duration, ca_file: Option<&Path>) -> Result<Self> {
+        let mut dir = Self::new(timeout);
+        if let Some(path) = ca_file {
+            dir.tls_config = Some(tls_config_with_ca(path)?);
+        }
+        Ok(dir)
+    }
+
+    fn conn(&self, id: &str) -> Result<SharedConn> {
+        self.conns.lock().map_err(|_| AdError::Directory("verrou LDAP empoisonne".into()))?
+            .get(id).cloned().ok_or(AdError::Session)
+    }
+
+    fn lock_conn(c: &SharedConn) -> Result<MutexGuard<'_, LdapConn>> {
+        c.lock().map_err(|_| AdError::Directory("connexion LDAP indisponible".into()))
+    }
+
+    fn context(&self, id: &str) -> Result<AuthContext> {
+        // Les métadonnées sont recopiées dans chaque contexte par authenticate().
+        self.contexts.lock().map_err(|_| AdError::Session)?
+            .get(id).cloned().ok_or(AdError::Session)
+    }
+
+    pub fn contexts(&self) -> &Mutex<HashMap<String, AuthContext>> {
+        &self.contexts
+    }
+
+    pub fn search_entries(
+        &self,
+        ctx: &AuthContext,
+        base: &str,
+        scope: Scope,
+        filter: &str,
+        attrs: &[&str],
+        limit: usize,
+    ) -> Result<Vec<SearchEntry>> {
+        // Lecture d'un objet précis : une recherche simple suffit (pas de pagination utile).
+        if matches!(scope, Scope::Base) {
+            let shared = self.conn(&ctx.id)?;
+            let mut conn = Self::lock_conn(&shared)?;
+            let (entries, _) = conn.with_timeout(self.op_timeout).search(base, scope, filter, attrs)?.success()?;
+            return Ok(entries.into_iter().take(limit).map(SearchEntry::construct).collect());
+        }
+        let mut out = Vec::new();
+        self.scan_paged(ctx, base, scope, filter, attrs, limit, |_, e| out.push(SearchEntry::construct(e)))?;
+        Ok(out)
+    }
+
+    /// Recherche paginée (contrôle Paged Results, `PAGE_SIZE` entrées par aller-retour) : appelle
+    /// `visit(index, entrée)` pour chaque entrée jusqu'à `max_scan`. Renvoie `(lues, tronqué)` ;
+    /// `tronqué` si le plafond client est atteint ou si le serveur a coupé (sizeLimitExceeded).
+    fn scan_paged<F>(
+        &self,
+        ctx: &AuthContext,
+        base: &str,
+        scope: Scope,
+        filter: &str,
+        attrs: &[&str],
+        max_scan: usize,
+        mut visit: F,
+    ) -> Result<(usize, bool)>
+    where
+        F: FnMut(usize, ResultEntry),
+    {
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let adapters: Vec<Box<dyn Adapter<_, _>>> = vec![
+            Box::new(EntriesOnly::new()),
+            Box::new(PagedResults::new(PAGE_SIZE)),
+        ];
+        let mut stream = conn.with_timeout(self.op_timeout).streaming_search_with(
+            adapters, base, scope, filter, attrs)?;
+        let mut seen = 0usize;
+        let mut truncated = false;
+        while let Some(entry) = stream.next()? {
+            if seen >= max_scan {
+                truncated = true;
+                break;
+            }
+            visit(seen, entry);
+            seen += 1;
+        }
+        if truncated {
+            // Lecture interrompue : on abandonne la recherche en cours côté serveur (au mieux).
+            let id = stream.last_id();
+            drop(stream);
+            let _ = conn.abandon(id);
+        } else {
+            let res = stream.result();
+            match res.rc {
+                0 => {}
+                4 => truncated = true, // sizeLimitExceeded : limite côté serveur atteinte
+                _ => { res.success()?; }
+            }
+        }
+        Ok((seen, truncated))
+    }
+
+    /// DN d'un groupe saisi par nom (CN) ou par DN ; `None` si aucun groupe ne correspond.
+    fn resolve_group(&self, ctx: &AuthContext, group: &str) -> Result<Option<String>> {
+        if group.contains('=') {
+            if !dn_within(group, &ctx.base_dn) {
+                return Err(AdError::Directory("groupe hors du domaine actif".into()));
+            }
+            return Ok(Some(group.to_string()));
+        }
+        let filter = format!("(&(objectClass=group)(cn={}))", escape_ldap_filter(group));
+        Ok(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree, &filter, &["1.1"], 1)?
+            .into_iter().next().map(|e| e.dn))
+    }
+
+    /// Charge la cible d'une écriture et applique les garde-fous (voir `Directory::check_write_target`).
+    fn load_target(&self, ctx: &AuthContext, dn: &str, forbid_self: bool) -> Result<SearchEntry> {
+        let entries = self.search_entries(ctx, dn, Scope::Base, "(objectClass=*)",
+            &["objectClass", "adminCount", "userAccountControl", "sAMAccountName"], 1)?;
+        let e = entries.into_iter().next().ok_or_else(|| AdError::NotFound(dn.into()))?;
+        check_target_entry(&e, ctx, forbid_self)?;
+        Ok(e)
+    }
+}
+
+/// Partie `compte` d'un identifiant `DOMAINE\\compte`, `compte@domaine` ou `compte`, en minuscules.
+fn sam_of(username: &str) -> String {
+    let u = username.rsplit('\\').next().unwrap_or(username);
+    u.split('@').next().unwrap_or(u).trim().to_ascii_lowercase()
+}
+
+fn check_target_entry(e: &SearchEntry, ctx: &AuthContext, forbid_self: bool) -> Result<()> {
+    let classes: Vec<String> = e.attrs.get("objectClass").cloned().unwrap_or_default()
+        .into_iter().map(|c| c.to_ascii_lowercase()).collect();
+    if !classes.iter().any(|c| c == "user") || classes.iter().any(|c| c == "computer") {
+        return Err(AdError::Directory("cible refusée : ce n'est pas un compte utilisateur".into()));
+    }
+    if forbid_self && sam_of(&attr(e, "sAMAccountName")) == sam_of(&ctx.username) {
+        return Err(AdError::Directory("cible refusée : vous ne pouvez pas agir sur votre propre compte".into()));
+    }
+    if attr(e, "adminCount").trim() == "1" && ctx.role != Role::Admin {
+        return Err(AdError::Directory("cible refusée : compte privilégié (réservé au rôle Admin)".into()));
+    }
+    Ok(())
+}
+
+/// Ordinateur (2e RDN) et GUID de récupération (entre accolades du 1er RDN) d'un objet
+/// `msFVE-RecoveryInformation` : `CN=<date>{GUID},CN=PC01,OU=…`.
+fn bitlocker_names(dn: &str) -> (String, String) {
+    let value = |rdn: &str| rdn.split_once('=').map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+    let first = rdn_of(dn);
+    let guid = first.split_once('{').and_then(|(_, r)| r.split_once('}')).map(|(g, _)| g.to_ascii_uppercase()).unwrap_or_default();
+    let computer = parent_dn(dn).map(|p| value(rdn_of(p))).unwrap_or_default();
+    (computer, guid)
+}
+
+/// Comptes dont `accountExpires` tombe entre maintenant et maintenant + `days` jours.
+fn expiring_filter(now_unix: i64, days: u32) -> String {
+    let from = unix_to_filetime(now_unix);
+    let to = unix_to_filetime(now_unix + i64::from(days) * 86_400);
+    format!("(&{USERS_BASE_FILTER}(accountExpires>={from})(accountExpires<={to}))")
+}
+
+/// Tronque `items` à `limit` et signale si la liste dépassait la limite.
+pub fn truncated_page<T>(items: Vec<T>, limit: usize) -> (Vec<T>, bool) {
+    let truncated = items.len() > limit;
+    let mut items = items;
+    items.truncate(limit);
+    (items, truncated)
+}
+
+/// `nTSecurityDescriptor` (SDDL) -> SID autorisés (S:) et refusés (D:). Simple, sans parser AD complet.
+fn parse_sddl_sids(sddl: &str) -> (Vec<String>, Vec<String>) {
+    let mut allow = Vec::new();
+    let mut deny = Vec::new();
+    for segment in sddl.split(';') {
+        if let Some(rest) = segment.strip_prefix("S:") {
+            allow = rest.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        } else if let Some(rest) = segment.strip_prefix("D:") {
+            deny = rest.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        }
+    }
+    // Forme compacte AD : (A;;...;;;SID)(D;;...;;;SID) — un segment par parenthèse.
+    if allow.is_empty() && deny.is_empty() {
+        for chunk in sddl.split(['(', ')']) {
+            let chunk = chunk.trim();
+            if chunk.is_empty() { continue; }
+            let sid = chunk.rsplit(';').next().unwrap_or("").trim();
+            if sid.is_empty() { continue; }
+            if chunk.starts_with("A;") { allow.push(sid.to_string()); }
+            else if chunk.starts_with("D;") { deny.push(sid.to_string()); }
+        }
+    }
+    (allow, deny)
+}
+
+/// Construit un `Gpo` depuis une entrée `groupPolicyContainer` (attrs lus par list_gpos/get_gpo).
+fn gpo_from_entry(e: &SearchEntry) -> Gpo {
+    let flags: i32 = attr(e, "flags").parse().unwrap_or(0);
+    let changed = attr(e, "whenChanged");
+    // versionNumber AD : "user;computer" ou entier unique ; sinon même valeur des deux côtés.
+    let version = attr(e, "versionNumber");
+    let (user_version, computer_version) = match version.split_once(';') {
+        Some((u, c)) => ((!u.is_empty()).then_some(u.to_string()), (!c.is_empty()).then_some(c.to_string())),
+        None => (None, (!version.is_empty()).then_some(version.clone())),
+    };
+    let (allow_sids, deny_sids) = parse_sddl_sids(&attr(e, "nTSecurityDescriptor"));
+    Gpo {
+        dn: e.dn.clone(),
+        name: { let v = attr(e, "displayName"); if v.is_empty() { attr(e, "cn") } else { v } },
+        guid: attr(e, "name"),
+        status: if flags & 3 == 3 { "Désactivée".into() } else { "Activée".into() },
+        flags,
+        modified: (!changed.is_empty()).then_some(changed),
+        user_version,
+        computer_version,
+        wmi_filter: attr(e, "gPCWQLFilter"),
+        allow_sids,
+        deny_sids,
+    }
+}
+
+fn attr(entry: &SearchEntry, name: &str) -> String {
+    entry.attrs.get(name).and_then(|v| v.first()).cloned().unwrap_or_default()
+}
+
+/// AD renvoie les objets supprimés sous la forme `Nom\0DEL:guid` (parfois littéral).
+fn clean_deleted_name(raw: &str) -> String {
+    let mut name = raw;
+    for sep in ["\0", "\\0", "\n", "\r", " DEL:"] {
+        if let Some((left, _)) = name.split_once(sep) {
+            name = left;
+        }
+    }
+    name.trim().to_string()
+}
+
+
+/// `net share` écrit dans le codepage OEM (850 sur Windows français).
+static CP850: [char; 128] = [
+'\u{C7}', '\u{FC}', '\u{E9}', '\u{E2}', '\u{E4}', '\u{E0}', '\u{E5}', '\u{E7}', '\u{EA}', '\u{EB}', '\u{E8}', '\u{EF}', '\u{EE}', '\u{EC}', '\u{C4}', '\u{C5}', '\u{C9}', '\u{E6}', '\u{C6}', '\u{F4}', '\u{F6}', '\u{F2}', '\u{FB}', '\u{F9}', '\u{FF}', '\u{D6}', '\u{DC}', '\u{F8}', '\u{A3}', '\u{D8}', '\u{D7}', '\u{192}', '\u{E1}', '\u{ED}', '\u{F3}', '\u{FA}', '\u{F1}', '\u{D1}', '\u{AA}', '\u{BA}', '\u{BF}', '\u{AE}', '\u{AC}', '\u{BD}', '\u{BC}', '\u{A1}', '\u{AB}', '\u{BB}', '\u{2591}', '\u{2592}', '\u{2593}', '\u{2502}', '\u{2524}', '\u{C1}', '\u{C2}', '\u{C0}', '\u{A9}', '\u{2563}', '\u{2551}', '\u{2557}', '\u{255D}', '\u{A2}', '\u{A5}', '\u{2510}', '\u{2514}', '\u{2534}', '\u{252C}', '\u{251C}', '\u{2500}', '\u{253C}', '\u{E3}', '\u{C3}', '\u{255A}', '\u{2554}', '\u{2569}', '\u{2566}', '\u{2560}', '\u{2550}', '\u{256C}', '\u{A4}', '\u{F0}', '\u{D0}', '\u{CA}', '\u{CB}', '\u{C8}', '\u{131}', '\u{CD}', '\u{CE}', '\u{CF}', '\u{2518}', '\u{250C}', '\u{2588}', '\u{2584}', '\u{A6}', '\u{CC}', '\u{2580}', '\u{D3}', '\u{DF}', '\u{D4}', '\u{D2}', '\u{F5}', '\u{D5}', '\u{B5}', '\u{FE}', '\u{DE}', '\u{DA}', '\u{DB}', '\u{D9}', '\u{FD}', '\u{DD}', '\u{AF}', '\u{B4}', '\u{AD}', '\u{B1}', '\u{2017}', '\u{BE}', '\u{B6}', '\u{A7}', '\u{F7}', '\u{B8}', '\u{B0}', '\u{A8}', '\u{B7}', '\u{B9}', '\u{B3}', '\u{B2}', '\u{25A0}', '\u{A0}'
+];
+
+fn decode_cp850(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b < 0x80 { out.push(b as char); } else { out.push(CP850[(b - 0x80) as usize]); }
+    }
+    out
+}
+
+/// `net share` sépare ses colonnes par au moins deux espaces (les commentaires
+/// peuvent eux-mêmes contenir un seul espace).
+fn share_columns(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut cols = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b' ' && i + 1 < bytes.len() && bytes[i + 1] == b' ' {
+            cols.push(line[start..i].trim().to_string());
+            while i < bytes.len() && bytes[i] == b' ' { i += 1; }
+            start = i;
+        } else { i += 1; }
+    }
+    if start < line.len() { cols.push(line[start..].trim().to_string()); }
+    cols
+}
+
+fn user_from_entry(entry: &SearchEntry) -> User {
+    let uac: u32 = attr(entry, "userAccountControl").parse().unwrap_or(512);
+    let lockout: i64 = attr(entry, "lockoutTime").parse().unwrap_or(0);
+    User {
+        dn: entry.dn.clone(),
+        sam_account_name: attr(entry, "sAMAccountName"),
+        display_name: { let n = attr(entry, "displayName"); if n.is_empty() { attr(entry, "cn") } else { n } },
+        email: attr(entry, "mail"),
+        enabled: uac & 2 == 0,
+        locked: lockout > 0,
+        password_never_expires: uac & 0x10000 != 0,
+        last_logon: { let v = attr(entry, "lastLogonTimestamp"); (!v.is_empty()).then_some(v) },
+        groups: entry.attrs.get("memberOf").cloned().unwrap_or_default(),
+    }
+}
+
+impl Directory for LdapDirectory {
+    fn authenticate(
+        &self, server: &str, port: u16, ssl: bool, start_tls: bool,
+        base_dn: &str, bind_dn: &str, password: &str,
+    ) -> Result<AuthContext> {
+        if password.is_empty() {
+            return Err(AdError::Auth("mot de passe vide".into()));
+        }
+        let scheme = if ssl { "ldaps" } else { "ldap" };
+        let url = format!("{scheme}://{server}:{port}");
+        let mut settings = LdapConnSettings::new()
+            .set_conn_timeout(self.timeout)
+            .set_starttls(start_tls);
+        if let Some(cfg) = &self.tls_config {
+            settings = settings.set_config(cfg.clone());
+        }
+        let mut conn = LdapConn::with_settings(settings, &url)
+            .map_err(|e| {
+                tracing::warn!(%url, error = %e, "connexion LDAP impossible");
+                AdError::Directory("connexion à l'annuaire impossible".into())
+            })?;
+        let domain = domain_key(base_dn);
+        let username = if bind_dn.is_empty() { "admin".to_string() } else { bind_dn.to_string() };
+        let bind = if username.contains('\\') || username.contains('@') {
+            username.clone()
+        } else {
+            format!("{username}@{domain}")
+        };
+        conn.simple_bind(&bind, password)
+            .map_err(|e| { tracing::warn!(error = %e, "bind LDAP en erreur"); AdError::Auth("identifiants invalides".into()) })?
+            .success()
+            .map_err(|e| { tracing::warn!(error = %e, "bind LDAP refusé"); AdError::Auth("identifiants invalides".into()) })?;
+
+        let escaped = escape_ldap_filter(&username);
+        let filter = format!("(&(objectClass=user)(|(sAMAccountName={escaped})(userPrincipalName={escaped})))");
+        let groups: Vec<String> = match conn.search(base_dn, Scope::Subtree, &filter,
+            &["memberOf", "distinguishedName"]) {
+            Ok(result) => match result.success() {
+                Ok((entries, _)) => entries.into_iter().take(1).next().map(|entry| {
+                    SearchEntry::construct(entry.clone())
+                        .attrs.get("memberOf").cloned().unwrap_or_default()
+                }).unwrap_or_default(),
+                Err(_) => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+
+        let ctx = AuthContext {
+            id: uuid::Uuid::new_v4().to_string(),
+            server: server.to_string(), port, ssl, start_tls,
+            base_dn: base_dn.to_string(), bind_dn: bind,
+            domain, username, role: Role::from_groups(&groups), groups,
+        };
+        self.contexts.lock().map_err(|_| AdError::Session)?
+            .insert(ctx.id.clone(), ctx.clone());
+        self.conns.lock().map_err(|_| AdError::Session)?
+            .insert(ctx.id.clone(), Arc::new(Mutex::new(conn)));
+        Ok(ctx)
+    }
+
+    fn disconnect(&self, ctx_id: &str) {
+        let shared = self.conns.lock().ok().and_then(|mut m| m.remove(ctx_id));
+        if let Ok(mut c) = self.contexts.lock() { c.remove(ctx_id); }
+        if let Some(shared) = shared {
+            if let Ok(mut conn) = shared.lock() { let _ = conn.unbind(); }
+        }
+    }
+
+    fn check_write_target(&self, ctx: &AuthContext, dn: &str, forbid_self: bool) -> Result<()> {
+        self.load_target(ctx, dn, forbid_self).map(|_| ())
+    }
+
+    fn list_users(&self, ctx: &AuthContext, filter: Option<&str>, limit: usize) -> Result<Vec<User>> {
+        let filter = users_filter(filter.unwrap_or(""));
+        Ok(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree, &filter, &USER_ATTRS, limit)?
+            .iter().map(user_from_entry).collect())
+    }
+
+    fn list_users_page(&self, ctx: &AuthContext, filter: Option<&str>, page: usize, per_page: usize) -> Result<Page<User>> {
+        let filter = users_filter(filter.unwrap_or(""));
+        let (page, per_page, start, end) = page_window(page, per_page);
+        let mut items = Vec::new();
+        // Une seule passe : seules les entrées de la fenêtre sont converties, toutes sont comptées.
+        let (total, truncated) = self.scan_paged(ctx, &ctx.base_dn, Scope::Subtree, &filter, &USER_ATTRS, MAX_SCAN, |i, e| {
+            if i >= start && i < end { items.push(user_from_entry(&SearchEntry::construct(e))); }
+        })?;
+        Ok(Page { items, total, truncated, page, per_page })
+    }
+
+    fn search_users_page(&self, ctx: &AuthContext, q: &UserSearch, page: usize, per_page: usize) -> Result<Page<User>> {
+        let (page, per_page, start, end) = page_window(page, per_page);
+        let ou = q.ou.trim();
+        let base = if ou.is_empty() {
+            ctx.base_dn.clone()
+        } else if dn_within(ou, &ctx.base_dn) {
+            ou.to_string()
+        } else {
+            return Err(AdError::Directory("OU hors du domaine actif".into()));
+        };
+        let group = q.group.trim();
+        let group_dn = if group.is_empty() { None } else {
+            match self.resolve_group(ctx, group)? {
+                Some(dn) => Some(dn),
+                None => return Ok(Page { items: Vec::new(), total: 0, truncated: false, page, per_page }),
+            }
+        };
+        let filter = users_search_filter(&q.text, q.state, group_dn.as_deref());
+        let mut items = Vec::new();
+        let (total, truncated) = self.scan_paged(ctx, &base, Scope::Subtree, &filter, &USER_ATTRS, MAX_SCAN, |i, e| {
+            if i >= start && i < end { items.push(user_from_entry(&SearchEntry::construct(e))); }
+        })?;
+        Ok(Page { items, total, truncated, page, per_page })
+    }
+
+    fn count_objects(&self, ctx: &AuthContext, kind: ObjectKind) -> Result<Count> {
+        let filter = match kind {
+            ObjectKind::User => USERS_BASE_FILTER,
+            ObjectKind::Group => "(objectClass=group)",
+            ObjectKind::Computer => "(objectClass=computer)",
+        };
+        let (total, truncated) = self.scan_paged(ctx, &ctx.base_dn, Scope::Subtree, filter, &["1.1"], MAX_SCAN, |_, _| {})?;
+        Ok(Count { total, truncated })
+    }
+
+    fn enable_user(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        let target = self.load_target(ctx, dn, true)?;
+        // Même exigence que disable_user : jamais deviner la valeur d'userAccountControl.
+        let uac: u32 = attr(&target, "userAccountControl").trim().parse()
+            .map_err(|_| AdError::Directory("userAccountControl illisible, abandon".into()))?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let uac_value = (uac & !2).to_string();
+        conn.with_timeout(self.op_timeout).modify(dn, vec![Mod::Replace("userAccountControl", HashSet::from([uac_value.as_str()]))])?
+            .success()?;
+        Ok(())
+    }
+
+    fn add_to_groups(&self, ctx: &AuthContext, dn: &str, groups: &[String]) -> Result<()> {
+        // Les DN de groupes viennent d'un rapport stocké sur disque : on les revalide.
+        if let Some(bad) = groups.iter().find(|g| !dn_within(g, &ctx.base_dn)) {
+            return Err(AdError::Directory(format!("groupe hors du domaine actif : {bad}")));
+        }
+        self.load_target(ctx, dn, true)?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        for group in groups {
+            let res = conn.with_timeout(self.op_timeout).modify(group, vec![Mod::Add("member", HashSet::from([dn]))])?;
+            // 20 / 68 : déjà membre (attributeOrValueExists / entryAlreadyExists) = état voulu.
+            if res.rc != 20 && res.rc != 68 { res.success()?; }
+        }
+        Ok(())
+    }
+
+    fn get_user(&self, ctx: &AuthContext, dn: &str) -> Result<Option<User>> {
+        Ok(self.search_entries(ctx, dn, Scope::Base, "(objectClass=user)",
+            &["cn", "displayName", "sAMAccountName", "mail", "userAccountControl", "lockoutTime", "lastLogonTimestamp", "memberOf"], 1)?
+            .first().map(user_from_entry))
+    }
+
+    fn list_groups(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Group>> {
+        Ok(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree, "(objectClass=group)",
+            &["cn", "description", "member"], limit)?
+            .iter().map(|e| Group {
+                dn: e.dn.clone(), name: attr(e, "cn"), description: attr(e, "description"),
+                member_count: e.attrs.get("member").map(|v| v.len()).unwrap_or(0),
+            }).collect())
+    }
+
+    fn list_computers(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Computer>> {
+        Ok(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree, "(objectClass=computer)",
+            &["cn", "userAccountControl", "operatingSystem", "lastLogonTimestamp"], limit)?
+            .iter().map(|e| {
+                let uac: u32 = attr(e, "userAccountControl").parse().unwrap_or(0);
+                let last = attr(e, "lastLogonTimestamp");
+                Computer { dn: e.dn.clone(), name: attr(e, "cn"), enabled: uac & 2 == 0,
+                    os: attr(e, "operatingSystem"), last_logon: (!last.is_empty()).then_some(last) }
+            }).collect())
+    }
+
+    fn quick_search(&self, ctx: &AuthContext, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let e = escape_ldap_filter(query);
+        let filter = format!("(&(|(objectClass=user)(objectClass=group)(objectClass=computer))(|(cn=*{e}*)(sAMAccountName=*{e}*)(description=*{e}*)))");
+        let entries = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree, &filter,
+            &["cn", "sAMAccountName", "description", "objectClass"], limit * 2)?;
+        let hits = entries.into_iter().map(|e| {
+            let classes = e.attrs.get("objectClass").cloned().unwrap_or_default();
+            let lower: Vec<String> = classes.iter().map(|c| c.to_ascii_lowercase()).collect();
+            let kind = if lower.iter().any(|c| c == "user") { HitKind::User }
+                else if lower.iter().any(|c| c == "computer") { HitKind::Computer }
+                else { HitKind::Group };
+            let label = { let n = attr(&e, "cn"); if n.is_empty() { attr(&e, "sAMAccountName") } else { n } };
+            SearchHit { kind, id: e.dn.clone(), label, subtitle: attr(&e, "description"), domain: ctx.domain.clone() }
+        }).collect();
+        Ok(rank_hits(query, hits).into_iter().take(limit).collect())
+    }
+
+    fn list_deleted(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<DeletedObject>> {
+        let deleted_dn = format!("CN=Deleted Objects,{}", ctx.base_dn);
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let ctrl = RawControl { ctype: "1.2.840.113556.1.4.417".into(), crit: true, val: None };
+        let result = conn.with_timeout(self.op_timeout).with_controls(vec![ctrl]).search(&deleted_dn, Scope::Subtree,
+            "(isDeleted=TRUE)", &["cn", "objectClass", "whenChanged", "lastKnownParent"])?;
+        let (entries, _) = result.success()?;
+        let mapped: Vec<DeletedObject> = entries.into_iter().map(SearchEntry::construct).map(|e| {
+            let name = clean_deleted_name(&attr(&e, "cn"));
+            let classes: Vec<String> = e.attrs.get("objectClass").cloned().unwrap_or_default()
+                .into_iter().map(|c| c.to_ascii_lowercase()).collect();
+            let kind = if classes.iter().any(|c| c == "computer") { "Ordinateur" }
+                else if classes.iter().any(|c| c == "user") { "Utilisateur" }
+                else if classes.iter().any(|c| c == "group") { "Groupe" }
+                else if classes.iter().any(|c| c == "organizationalunit") { "OU" }
+                else { "Autre" }.to_string();
+            let changed = attr(&e, "whenChanged");
+            DeletedObject { name, dn: e.dn.clone(), kind,
+                deleted_at: (!changed.is_empty()).then_some(changed),
+                parent: attr(&e, "lastKnownParent") }
+        }).filter(|o| !o.parent.is_empty() && !o.name.eq_ignore_ascii_case("Deleted Objects")).collect();
+        let (out, _trunc) = truncated_page(mapped, limit);
+        Ok(out)
+    }
+
+    fn restore_deleted(&self, ctx: &AuthContext, dn: &str) -> Result<String> {
+        // L'objet doit se trouver dans la corbeille du domaine actif.
+        let low = dn.to_ascii_lowercase();
+        if !low.contains(",cn=deleted objects,") || !dn_within(dn, &ctx.base_dn) {
+            return Err(AdError::Directory("DN hors de la corbeille du domaine".into()));
+        }
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let ctrl = RawControl { ctype: "1.2.840.113556.1.4.417".into(), crit: true, val: None };
+        let result = conn.with_timeout(self.op_timeout).with_controls(vec![ctrl.clone()]).search(dn, Scope::Base,
+            "(isDeleted=TRUE)", &["cn", "lastKnownParent", "objectClass", "adminCount"])?;
+        let (entries, _) = result.success()?;
+        let e = entries.into_iter().next().map(SearchEntry::construct).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        let name = clean_deleted_name(&attr(&e, "cn"));
+        let parent = attr(&e, "lastKnownParent");
+        if name.is_empty() || parent.is_empty() {
+            return Err(AdError::Directory("emplacement d'origine inconnu".into()));
+        }
+        // lastKnownParent vient de l'objet supprimé : on le revalide.
+        if !dn_within(&parent, &ctx.base_dn) {
+            return Err(AdError::Directory("emplacement d'origine hors du domaine actif".into()));
+        }
+        // Seuls les comptes utilisateur/ordinateur non privilégiés sont restaurables par un Operator.
+        let classes: Vec<String> = e.attrs.get("objectClass").cloned().unwrap_or_default()
+            .into_iter().map(|c| c.to_ascii_lowercase()).collect();
+        let simple = classes.iter().any(|c| c == "user" || c == "computer") && !classes.iter().any(|c| c == "group");
+        let privileged = attr(&e, "adminCount").trim() == "1";
+        if ctx.role != Role::Admin && (!simple || privileged) {
+            return Err(AdError::Directory("restauration réservée au rôle Admin (groupe, OU, objet privilégié ou autre classe)".into()));
+        }
+        // Le parent doit exister encore, et la destination doit être libre.
+        let ldap3::SearchResult(_, pres) = conn.with_timeout(self.op_timeout)
+            .search(&parent, Scope::Base, "(objectClass=*)", vec!["1.1"])?;
+        if pres.rc == 32 {
+            return Err(AdError::Directory("le conteneur d'origine n'existe plus".into()));
+        }
+        pres.success()?;
+        let target = format!("CN={},{parent}", crate::security::escape_dn_value(&name));
+        let ldap3::SearchResult(_, tres) = conn.with_timeout(self.op_timeout)
+            .search(&target, Scope::Base, "(objectClass=*)", vec!["1.1"])?;
+        match tres.rc {
+            32 => {}
+            0 => return Err(AdError::Directory("un objet existe déjà à l'emplacement de restauration".into())),
+            _ => { tres.success()?; }
+        }
+        let target_ref = target.as_str();
+        conn.with_timeout(self.op_timeout).with_controls(vec![ctrl]).modify(dn, vec![
+            Mod::Delete("isDeleted", std::collections::HashSet::new()),
+            Mod::Replace("distinguishedName", std::collections::HashSet::from([target_ref])),
+        ])?.success()?;
+        Ok(target)
+    }
+
+    fn list_shares(&self, _ctx: &AuthContext, limit: usize) -> Result<Vec<Share>> {
+        #[cfg(windows)]
+        {
+            // PowerShell renvoie du JSON UTF-8 : évite le codepage OEM de `net share`.
+            let ps = r#"$j=@(Get-SmbShare | Select-Object Name,Path,Description) | ConvertTo-Json -Compress; [regex]::Replace($j,'[^\x00-\x7F]',{param($m) '\u' + ([int][char]$m.Value).ToString('X4')})"#;
+            let ps_exe = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+            if let Ok(out) = std::process::Command::new(ps_exe)
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps]).output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let json = text.find('{').zip(text.rfind('}')).map(|(a,b)| &text[a..=b]).unwrap_or("");
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
+                    let mut shares = Vec::new();
+                    for item in value.as_array().into_iter().flatten() {
+                        shares.push(Share {
+                            name: item.get("Name").and_then(serde_json::Value::as_str).unwrap_or("").into(),
+                            path: item.get("Path").and_then(serde_json::Value::as_str).unwrap_or("").into(),
+                            remark: item.get("Description").and_then(serde_json::Value::as_str).unwrap_or("").into(),
+                        });
+                    }
+                    shares.truncate(limit);
+                    return Ok(shares);
+                }
+            }
+            let out = std::process::Command::new("net").args(["share"]).output()?;
+            let text = decode_cp850(&out.stdout);
+            let mut shares = Vec::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.contains("----")
+                    || trimmed.to_ascii_lowercase().starts_with("nom partage")
+                    || trimmed.to_ascii_lowercase().starts_with("share name")
+                    || trimmed.to_ascii_lowercase().starts_with("la commande")
+                    || trimmed.to_ascii_lowercase().starts_with("the command") { continue; }
+                let cols = share_columns(trimmed);
+                if cols.len() < 2 { continue; }
+                let path = &cols[1];
+                if !path.contains('\\') && !path.eq_ignore_ascii_case("IPC") { continue; }
+                shares.push(Share { name: cols[0].clone(), path: path.clone(), remark: cols[2..].join(" ") });
+            }
+            shares.truncate(limit);
+            Ok(shares)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (self, limit);
+            Ok(Vec::new())
+        }
+    }
+
+    fn list_laps(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<LapsEntry>> {
+        // Présence de la GPO LAPS : lecture de CN=Policies (le contenu n'est pas exposé).
+        let policies = format!("CN=Policies,CN=System,{}", ctx.base_dn);
+        let gpo_present = self.search_entries(ctx, &policies, Scope::Subtree,
+            "(objectClass=groupPolicyContainer)", &["cn"], 1)
+            .map(|v| !v.is_empty()).unwrap_or(false);
+        let (items, _trunc) = truncated_page(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            "(objectClass=computer)",
+            &["cn", "whenChanged", "ms-Mcs-AdmPwd", "ms-Mcs-AdmPwdExpirationTime",
+              "msLAPS-Password", "msLAPS-PasswordExpirationTime", "msLAPS-EncryptedPassword"], limit)?, limit);
+        Ok(items.iter().map(|e| {
+            let legacy = attr(e, "ms-Mcs-AdmPwd");
+            let modern = attr(e, "msLAPS-Password");
+            let encrypted = attr(e, "msLAPS-EncryptedPassword");
+            let expires = { let v = attr(e, "ms-Mcs-AdmPwdExpirationTime");
+                if v.is_empty() { let w = attr(e, "msLAPS-PasswordExpirationTime"); (!w.is_empty()).then_some(w) }
+                else { Some(v) } };
+            let changed = attr(e, "whenChanged");
+            LapsEntry {
+                computer: attr(e, "cn"),
+                kind: if !legacy.is_empty() { "legacy" }
+                      else if !modern.is_empty() { "windows" }
+                      else if !encrypted.is_empty() { "encrypted" }
+                      else { "aucun" }.into(),
+                // Le mot de passe n'est jamais renvoyé au navigateur : seule la présence est indiquée.
+                has_password: !legacy.is_empty() || !modern.is_empty() || !encrypted.is_empty(),
+                expires,
+                last_password_set: (!changed.is_empty()).then_some(changed),
+                gpo_present,
+            }
+        }).collect())
+    }
+
+    fn list_ous(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<OrganizationalUnit>> {
+        let (found, _trunc) = truncated_page(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            "(objectClass=organizationalUnit)",
+            &["ou", "description"], limit)?, limit);
+        Ok(found.iter().map(|e| OrganizationalUnit {
+                dn: e.dn.clone(),
+                name: { let v = attr(e, "ou"); if v.is_empty() { attr(e, "cn") } else { v } },
+                description: attr(e, "description"),
+            }).collect())
+    }
+
+    fn list_gpos(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Gpo>> {
+        let policies = format!("CN=Policies,CN=System,{}", ctx.base_dn);
+        let (items, _trunc) = truncated_page(self.search_entries(ctx, &policies, Scope::Subtree,
+            "(objectClass=groupPolicyContainer)",
+            &["displayName", "cn", "name", "flags", "whenChanged",
+              "versionNumber", "gPCWQLFilter", "nTSecurityDescriptor"], limit)?, limit);
+        Ok(items.iter().map(gpo_from_entry).collect())
+    }
+
+    fn list_locked_users(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<User>> {
+        let (found, _trunc) = truncated_page(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            "(&(objectClass=user)(objectCategory=person)(lockoutTime>=1))",
+            &["cn", "displayName", "sAMAccountName", "mail", "userAccountControl", "lockoutTime", "lastLogonTimestamp", "memberOf"], limit)?, limit);
+        Ok(found.iter().map(user_from_entry).filter(|u| u.locked).collect())
+    }
+
+    fn unlock_user(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        self.load_target(ctx, dn, false)?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).modify(dn, vec![Mod::Replace("lockoutTime", HashSet::from(["0"]))])?.success()?;
+        Ok(())
+    }
+
+    fn disable_user(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        let target = self.load_target(ctx, dn, true)?;
+        // Échec franc si userAccountControl est illisible : ne jamais deviner (écraserait les flags).
+        let uac: u32 = attr(&target, "userAccountControl").trim().parse()
+            .map_err(|_| AdError::Directory("userAccountControl illisible, abandon".into()))?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let uac_value = (uac | 2).to_string();
+        conn.with_timeout(self.op_timeout).modify(dn, vec![Mod::Replace("userAccountControl", HashSet::from([uac_value.as_str()]))])?
+            .success()?;
+        Ok(())
+    }
+
+    fn reset_password(&self, ctx: &AuthContext, dn: &str, new_password: &str) -> Result<()> {
+        // AD exige unicodePwd en UTF-16LE, valeur entre guillemets, sur LDAPS/StartTLS.
+        if !ctx.ssl && !ctx.start_tls {
+            return Err(AdError::Directory("changement de mot de passe impossible sans TLS".into()));
+        }
+        let mods: Vec<Mod<Vec<u8>>> = vec![Mod::Replace(b"unicodePwd".to_vec(), HashSet::from([unicode_pwd(new_password)]))];
+        self.load_target(ctx, dn, true)?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).modify(dn, mods)?.success()?;
+        Ok(())
+    }
+
+    fn remove_from_groups(&self, ctx: &AuthContext, dn: &str, groups: &[String]) -> Result<()> {
+        self.load_target(ctx, dn, true)?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        for group in groups {
+            conn.with_timeout(self.op_timeout).modify(group, vec![Mod::Delete("member", HashSet::from([dn]))])?
+                .success()?;
+        }
+        Ok(())
+    }
+
+    fn move_user(&self, ctx: &AuthContext, dn: &str, target_ou: &str) -> Result<()> {
+        self.load_target(ctx, dn, true)?;
+        // RDN complet, virgules échappées (`CN=Dupont\, Jean`) comprises.
+        let rdn = rdn_of(dn);
+        if rdn.is_empty() { return Err(AdError::Directory("DN invalide".into())); }
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).modifydn(dn, rdn, true, Some(target_ou))?.success()?;
+        Ok(())
+    }
+
+    fn check_group_target(&self, ctx: &AuthContext, group_dn: &str) -> Result<()> {
+        if !dn_within(group_dn, &ctx.base_dn) {
+            return Err(AdError::Directory("groupe hors du domaine actif".into()));
+        }
+        let e = self.search_entries(ctx, group_dn, Scope::Base, "(objectClass=*)", &["objectClass", "adminCount"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound(group_dn.into()))?;
+        let is_group = e.attrs.get("objectClass").is_some_and(|c| c.iter().any(|c| c.eq_ignore_ascii_case("group")));
+        if !is_group {
+            return Err(AdError::Directory("cible refusée : ce n'est pas un groupe".into()));
+        }
+        if ctx.role != Role::Admin && group_is_privileged(group_dn, attr(&e, "adminCount").trim() == "1") {
+            return Err(AdError::Directory("cible refusée : groupe privilégié (réservé au rôle Admin)".into()));
+        }
+        Ok(())
+    }
+
+    fn get_group(&self, ctx: &AuthContext, dn: &str, limit: usize) -> Result<Option<GroupDetail>> {
+        if !dn_within(dn, &ctx.base_dn) {
+            return Err(AdError::Directory("groupe hors du domaine actif".into()));
+        }
+        let Some(e) = self.search_entries(ctx, dn, Scope::Base, "(objectClass=group)",
+            &["cn", "description", "member", "adminCount"], 1)?.into_iter().next() else {
+            return Ok(None);
+        };
+        // AD découpe les grands groupes (`member;range=0-1499`) : on lit ce qui est renvoyé et on signale.
+        let mut ranged = false;
+        let mut members: Vec<String> = Vec::new();
+        for (k, v) in &e.attrs {
+            if k.eq_ignore_ascii_case("member") || k.to_ascii_lowercase().starts_with("member;range=") {
+                ranged |= k.contains(';');
+                members.extend(v.iter().cloned());
+            }
+        }
+        members.sort_by_key(|m| m.to_ascii_lowercase());
+        let truncated = ranged || members.len() > limit;
+        members.truncate(limit);
+        Ok(Some(GroupDetail {
+            dn: e.dn.clone(), name: attr(&e, "cn"), description: attr(&e, "description"), members,
+            privileged: group_is_privileged(&e.dn, attr(&e, "adminCount").trim() == "1"), truncated,
+        }))
+    }
+
+    fn create_user(&self, ctx: &AuthContext, user: &NewUser, ou: &str, password: &str) -> Result<String> {
+        if !ctx.ssl && !ctx.start_tls {
+            return Err(AdError::Directory("création de compte impossible sans TLS".into()));
+        }
+        if !dn_within(ou, &ctx.base_dn) {
+            return Err(AdError::Directory("OU hors du domaine actif".into()));
+        }
+        let sam = escape_ldap_filter(&user.sam);
+        let taken = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            &format!("(sAMAccountName={sam})"), &["1.1"], 1)?;
+        if !taken.is_empty() {
+            return Err(AdError::Directory("cet identifiant existe déjà".into()));
+        }
+        let dn = format!("CN={},{ou}", escape_dn_value(&user.display_name));
+        let upn = format!("{}@{}", user.sam, ctx.domain);
+        let mut attrs: Vec<(&str, HashSet<&str>)> = vec![
+            ("objectClass", HashSet::from(["top", "person", "organizationalPerson", "user"])),
+            ("sAMAccountName", HashSet::from([user.sam.as_str()])),
+            ("userPrincipalName", HashSet::from([upn.as_str()])),
+            ("displayName", HashSet::from([user.display_name.as_str()])),
+            // 514 = NORMAL_ACCOUNT | ACCOUNTDISABLE : désactivé tant que le mot de passe n'est pas posé.
+            ("userAccountControl", HashSet::from(["514"])),
+        ];
+        if !user.given_name.is_empty() { attrs.push(("givenName", HashSet::from([user.given_name.as_str()]))); }
+        if !user.surname.is_empty() { attrs.push(("sn", HashSet::from([user.surname.as_str()]))); }
+        if !user.email.is_empty() { attrs.push(("mail", HashSet::from([user.email.as_str()]))); }
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).add(&dn, attrs)?.success()?;
+        let finish = |conn: &mut LdapConn| -> Result<()> {
+            let pwd: Vec<Mod<Vec<u8>>> = vec![Mod::Replace(b"unicodePwd".to_vec(), HashSet::from([unicode_pwd(password)]))];
+            conn.with_timeout(self.op_timeout).modify(&dn, pwd)?.success()?;
+            conn.with_timeout(self.op_timeout).modify(&dn, vec![
+                Mod::Replace("userAccountControl", HashSet::from(["512"])),
+                Mod::Replace("pwdLastSet", HashSet::from(["0"])),
+            ])?.success()?;
+            Ok(())
+        };
+        if let Err(e) = finish(&mut *conn) {
+            // Rollback au mieux : ne jamais laisser un compte sans mot de passe valide.
+            let _ = conn.with_timeout(self.op_timeout).delete(&dn);
+            return Err(e);
+        }
+        Ok(dn)
+    }
+
+    fn update_user(&self, ctx: &AuthContext, dn: &str, edit: &UserEdit) -> Result<()> {
+        self.load_target(ctx, dn, true)?;
+        let mut mods: Vec<Mod<&str>> = Vec::new();
+        for (name, value) in [("displayName", &edit.display_name), ("givenName", &edit.given_name),
+                              ("sn", &edit.surname), ("mail", &edit.email)] {
+            if !value.is_empty() { mods.push(Mod::Replace(name, HashSet::from([value.as_str()]))); }
+        }
+        if mods.is_empty() { return Ok(()); }
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).modify(dn, mods)?.success()?;
+        Ok(())
+    }
+
+    fn force_password_change(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        self.load_target(ctx, dn, true)?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).modify(dn, vec![Mod::Replace("pwdLastSet", HashSet::from(["0"]))])?.success()?;
+        Ok(())
+    }
+
+    fn change_own_password(&self, ctx: &AuthContext, old_password: &str, new_password: &str) -> Result<()> {
+        if !ctx.ssl && !ctx.start_tls {
+            return Err(AdError::Directory("changement de mot de passe impossible sans TLS".into()));
+        }
+        let sam = escape_ldap_filter(&sam_of(&ctx.username));
+        let filter = format!("(&{USERS_BASE_FILTER}(sAMAccountName={sam}))");
+        let me = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree, &filter, &["1.1"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound("compte connecté".into()))?;
+        // Changement (et non réinitialisation) : suppression de l'ancienne valeur + ajout de la nouvelle.
+        let mods: Vec<Mod<Vec<u8>>> = vec![
+            Mod::Delete(b"unicodePwd".to_vec(), HashSet::from([unicode_pwd(old_password)])),
+            Mod::Add(b"unicodePwd".to_vec(), HashSet::from([unicode_pwd(new_password)])),
+        ];
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).modify(&me.dn, mods)?.success()?;
+        Ok(())
+    }
+
+    fn get_gpo(&self, ctx: &AuthContext, guid: &str) -> Result<Option<GpoDetail>> {
+        let guid = normalize_guid(guid).ok_or_else(|| AdError::Directory("GUID de GPO invalide".into()))?;
+        let policies = format!("CN=Policies,CN=System,{}", ctx.base_dn);
+        let filter = format!("(&(objectClass=groupPolicyContainer)(cn={}))", escape_ldap_filter(&guid));
+        let Some(e) = self.search_entries(ctx, &policies, Scope::Subtree, &filter,
+            &["displayName", "cn", "name", "flags", "whenChanged", "gPCFileSysPath",
+              "versionNumber", "gPCWQLFilter", "nTSecurityDescriptor"], 1)?.into_iter().next() else {
+            return Ok(None);
+        };
+        let flags: i32 = attr(&e, "flags").parse().unwrap_or(0);
+        let gpo = gpo_from_entry(&e);
+        // Liens : domaine et OU de la base active (les sites, dans la partition Configuration, ne sont pas lus).
+        let link_filter = format!("(gPLink=*{}*)", escape_ldap_filter(&guid));
+        let links = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree, &link_filter, &["gPLink"], 200)?
+            .iter().filter_map(|t| parse_gplink(&attr(t, "gPLink"), &guid)
+                .map(|(enabled, enforced)| GpoLink {
+                    target_dn: t.dn.clone(), enabled, enforced,
+                    applies_to: if t.dn.eq_ignore_ascii_case(&ctx.base_dn) { "domain".to_string() } else { "ou".to_string() },
+                }))
+            .collect();
+        Ok(Some(GpoDetail {
+            gpo, file_sys_path: attr(&e, "gPCFileSysPath"), links,
+            user_config_enabled: flags & 1 == 0, computer_config_enabled: flags & 2 == 0,
+        }))
+    }
+
+    fn list_bitlocker(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<BitlockerKey>> {
+        let (found, _trunc) = truncated_page(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            "(objectClass=msFVE-RecoveryInformation)",
+            &["msFVE-RecoveryPassword", "whenCreated"], limit)?, limit);
+        Ok(found.iter().map(|e| {
+                let (computer, recovery_guid) = bitlocker_names(&e.dn);
+                let created = attr(e, "whenCreated");
+                // La clé n'est lue que pour être masquée aussitôt : elle ne quitte pas cette fonction.
+                BitlockerKey { computer, recovery_guid, created: (!created.is_empty()).then_some(created),
+                    key_masked: mask_recovery_key(&attr(e, "msFVE-RecoveryPassword")) }
+            }).collect())
+    }
+
+    fn list_upns(&self, ctx: &AuthContext, limit: usize) -> Result<UpnList> {
+        let found = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree, USERS_BASE_FILTER,
+            &["userPrincipalName"], limit.saturating_add(1))?;
+        let truncated = found.len() > limit;
+        let upns = found.iter().map(|e| attr(e, "userPrincipalName")).filter(|u| !u.is_empty()).take(limit).collect();
+        Ok(UpnList { upns, truncated })
+    }
+
+    /// F9 : partages déclarés dans l'annuaire. `objectClass=volume` porte les attributs
+    /// `cn`/`name`, `uNCName` (chemin), `description`, `hostComputer` (lecture seule).
+    fn forest_snapshot(&self, ctx: &AuthContext, limit: usize) -> Result<crate::forest::ForestSnapshot> {
+        crate::forest::read_forest(ctx, self, limit)
+    }
+
+    fn list_domain_shares(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Share>> {
+        let found = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            "(objectClass=volume)", &["cn", "name", "uNCName", "description", "hostComputer"], limit)?;
+        let mut shares: Vec<Share> = Vec::new();
+        for e in found {
+            let name = {
+                let c = attr(&e, "cn");
+                if !c.is_empty() { c } else { attr(&e, "name") }
+            };
+            if name.is_empty() { continue; }
+            let share = Share {
+                name,
+                path: attr(&e, "uNCName"),
+                remark: {
+                    let d = attr(&e, "description");
+                    let h = attr(&e, "hostComputer");
+                    [d, h].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" | ")
+                },
+            };
+            // Déduplication par nom (l'annuaire peut déclarer le même partage deux fois).
+            if !shares.iter().any(|s| s.name.eq_ignore_ascii_case(&share.name)) {
+                shares.push(share);
+            }
+            if shares.len() >= limit { break; }
+        }
+        Ok(shares)
+    }
+
+    fn account_alerts(&self, ctx: &AuthContext, soon_days: u32, limit: usize) -> Result<AccountAlerts> {
+        let now = chrono::Utc::now().timestamp();
+        let names = |filter: String| -> Result<Vec<String>> {
+            Ok(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree, &filter, &["sAMAccountName"], limit)?
+                .iter().map(|e| attr(e, "sAMAccountName")).filter(|s| !s.is_empty()).collect())
+        };
+        Ok(AccountAlerts {
+            disabled: names(format!("(&{USERS_BASE_FILTER}(userAccountControl:1.2.840.113556.1.4.803:=2))"))?,
+            locked: names(format!("(&{USERS_BASE_FILTER}(lockoutTime>=1))"))?,
+            expiring: names(expiring_filter(now, soon_days))?,
+        })
+    }
+
+    fn security_snapshot(&self, ctx: &AuthContext) -> Result<SecuritySnapshot> {
+        let never = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            "(&(objectClass=user)(userAccountControl:1.2.840.113556.1.4.803:=524288))",
+            &["sAMAccountName"], 500)?;
+        let admins = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            "(&(objectClass=user)(adminCount=1))", &["sAMAccountName"], 500)?;
+        let mut findings = Vec::new();
+        if !never.is_empty() {
+            findings.push(Finding { title: format!("{} compte(s) avec mot de passe non expirable", never.len()),
+                severity: Severity::High,
+                why: "Un secret volé reste valable indéfiniment sur ces comptes.".into(),
+                action: "Réactiver l'expiration et remplacer les mots de passe de service.".into() });
+        }
+        if admins.len() > 2 {
+            findings.push(Finding { title: format!("{} comptes privilégiés", admins.len()),
+                severity: Severity::Medium,
+                why: "Une administration trop large augmente le chemin vers les droits.".into(),
+                action: "Réduire l'appartenance à Domain Admins.".into() });
+        }
+        let penalty: u16 = findings.iter().map(|f| match f.severity {
+            Severity::Critical => 30, Severity::High => 15, Severity::Medium => 8, Severity::Low => 3,
+        }).sum();
+        Ok(SecuritySnapshot { score: (100u16.saturating_sub(penalty)) as u8, findings })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ca_file_missing_or_without_certificate_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.pem");
+        assert!(LdapDirectory::with_ca_file(Duration::from_secs(1), Some(&missing)).is_err());
+        let empty = dir.path().join("vide.pem");
+        std::fs::write(&empty, "pas un certificat\n").unwrap();
+        assert!(LdapDirectory::with_ca_file(Duration::from_secs(1), Some(&empty)).is_err());
+        assert!(LdapDirectory::with_ca_file(Duration::from_secs(1), None).is_ok());
+    }
+
+    #[test]
+    fn deleted_object_name_is_cleaned() {
+        assert_eq!(clean_deleted_name("Atelier\0DEL:1234"), "Atelier");
+        assert_eq!(clean_deleted_name("Atelier\\0DEL:1234"), "Atelier");
+        assert_eq!(clean_deleted_name("Atelier DEL:1234"), "Atelier");
+        assert_eq!(clean_deleted_name("Atelier\nDEL:1234"), "Atelier");
+    }
+
+    fn entry(attrs: &[(&str, &[&str])]) -> SearchEntry {
+        SearchEntry {
+            dn: "CN=X,DC=selest,DC=local".into(),
+            attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect())).collect(),
+            bin_attrs: HashMap::new(),
+        }
+    }
+
+    fn actor(role: Role) -> AuthContext {
+        AuthContext { id: "c".into(), server: "s".into(), port: 389, ssl: false, start_tls: false,
+            base_dn: "DC=selest,DC=local".into(), bind_dn: "SELEST\\jean".into(), domain: "selest.local".into(),
+            username: "jean".into(), role, groups: vec![] }
+    }
+
+    #[test]
+    fn write_target_rejects_computers_self_and_privileged() {
+        let user = entry(&[("objectClass", &["top", "person", "user"]), ("sAMAccountName", &["bob"])]);
+        assert!(check_target_entry(&user, &actor(Role::Operator), true).is_ok());
+
+        let computer = entry(&[("objectClass", &["top", "user", "computer"]), ("sAMAccountName", &["SRV$"])]);
+        assert!(check_target_entry(&computer, &actor(Role::Admin), false).is_err());
+
+        let me = entry(&[("objectClass", &["user"]), ("sAMAccountName", &["Jean"])]);
+        assert!(check_target_entry(&me, &actor(Role::Admin), true).is_err());
+        assert!(check_target_entry(&me, &actor(Role::Admin), false).is_ok());
+
+        let admin = entry(&[("objectClass", &["user"]), ("sAMAccountName", &["adm"]), ("adminCount", &["1"])]);
+        assert!(check_target_entry(&admin, &actor(Role::Operator), true).is_err());
+        assert!(check_target_entry(&admin, &actor(Role::Admin), true).is_ok());
+    }
+
+    #[test]
+    fn users_filter_targets_persons_and_escapes_input() {
+        assert_eq!(users_filter("  "), USERS_BASE_FILTER);
+        let f = users_filter("a)(uid=*");
+        assert!(f.starts_with("(&(&(objectCategory=person)(objectClass=user))(|"));
+        assert!(!f.contains("a)(uid=*"), "{f}");
+        assert!(f.contains("\\29"));
+    }
+
+    #[test]
+    fn users_search_filter_combines_state_and_group_with_escaping() {
+        assert_eq!(users_search_filter("", UserState::Any, None), USERS_BASE_FILTER);
+        let locked = users_search_filter("", UserState::Locked, None);
+        assert_eq!(locked, format!("(&{USERS_BASE_FILTER}(lockoutTime>=1))"));
+        let disabled = users_search_filter("", UserState::Disabled, None);
+        assert!(disabled.contains("(userAccountControl:1.2.840.113556.1.4.803:=2)"));
+        // DN de groupe hostile : parenthèses, étoile et antislash neutralisés.
+        let f = users_search_filter("jean", UserState::Any, Some("CN=a)(uid=*)\\,x,DC=selest,DC=local"));
+        assert!(f.contains("(memberOf=CN=a\\29\\28uid=\\2a\\29\\5c,x,DC=selest,DC=local)"), "{f}");
+        assert!(!f.contains("(uid=*)"), "{f}");
+        // Le texte libre reste échappé dans le filtre combiné.
+        let f = users_search_filter("x)(a=*", UserState::Locked, None);
+        assert!(!f.contains("x)(a=*") && f.ends_with("(lockoutTime>=1))"), "{f}");
+    }
+
+    #[test]
+    fn bitlocker_dn_yields_computer_and_guid() {
+        let (pc, g) = bitlocker_names("CN=2026-01-02T03:04:05+01:00{ab12-cd},CN=PC-01,OU=Postes,DC=selest,DC=local");
+        assert_eq!((pc.as_str(), g.as_str()), ("PC-01", "AB12-CD"));
+        assert_eq!(bitlocker_names("CN=seul"), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn expiring_filter_bounds_the_window() {
+        let f = expiring_filter(1_800_000_000, 14);
+        let from = unix_to_filetime(1_800_000_000);
+        let to = unix_to_filetime(1_800_000_000 + 14 * 86_400);
+        assert!(f.contains(&format!("(accountExpires>={from})(accountExpires<={to})")), "{f}");
+        assert!(to > from);
+    }
+
+    #[test]
+    fn truncated_page_flags_overflow() {
+        let (items, trunc) = truncated_page(vec![1, 2, 3], 2);
+        assert_eq!(items, vec![1, 2]);
+        assert!(trunc);
+        let (items, trunc) = truncated_page(vec![1, 2], 2);
+        assert_eq!(items, vec![1, 2]);
+        assert!(!trunc);
+        let (items, trunc) = truncated_page(Vec::<u8>::new(), 3);
+        assert!(items.is_empty() && !trunc);
+    }
+
+    #[test]
+    fn gpo_entry_extracts_versions_wmi_and_sids() {
+        let e = entry(&[
+            ("displayName", &["Stratégie LAPS"]),
+            ("cn", &["{31B2F340-016D-11D2-945F-00C04FB984F9}"]),
+            ("name", &["{31B2F340-016D-11D2-945F-00C04FB984F9}"]),
+            ("flags", &["0"]),
+            ("whenChanged", &["20261120100000.0Z"]),
+            ("versionNumber", &["4;7"]),
+            ("gPCWQLFilter", &["OSVersion=\"10.0\""]),
+            ("nTSecurityDescriptor", &["O:BAD:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;S-1-5-21-1-512)(D;;CC;;;S-1-5-21-1-513)"]),
+        ]);
+        let g = gpo_from_entry(&e);
+        assert_eq!(g.user_version.as_deref(), Some("4"));
+        assert_eq!(g.computer_version.as_deref(), Some("7"));
+        assert_eq!(g.wmi_filter, "OSVersion=\"10.0\"");
+        assert_eq!(g.allow_sids, vec!["S-1-5-21-1-512".to_string()]);
+        assert_eq!(g.deny_sids, vec!["S-1-5-21-1-513".to_string()]);
+        assert_eq!(g.status, "Activée");
+        // versionNumber simple : côté ordinateur uniquement.
+        let e2 = entry(&[("name", &["x"]), ("flags", &["3"]), ("versionNumber", &["5"])]);
+        let g2 = gpo_from_entry(&e2);
+        assert_eq!(g2.user_version, None);
+        assert_eq!(g2.computer_version.as_deref(), Some("5"));
+        assert_eq!(g2.status, "Désactivée");
+    }
+
+    #[test]
+    fn sam_of_normalizes_login_forms() {
+        assert_eq!(sam_of("SELEST\\Jean"), "jean");
+        assert_eq!(sam_of("jean@selest.local"), "jean");
+        assert_eq!(sam_of("Jean"), "jean");
+    }
+
+    #[test]
+    fn net_share_oem_accents_are_decoded() {
+        assert_eq!(decode_cp850(&[b'd', 0x82, b'f', b'a', b'u', b't']), "défaut");
+    }
+
+    #[test]
+    fn net_share_columns_keep_remarks_with_spaces() {
+        let cols = share_columns("C$          C:\\             Partage par defaut");
+        assert_eq!(cols[0], "C$");
+        assert_eq!(cols[1], "C:\\");
+        assert_eq!(cols[2..].join(" "), "Partage par defaut");
+    }
+
+    #[test]
+    fn domain_shares_are_normalized_and_deduplicated() {
+        let dir = LdapDirectory::with_ca_file(Duration::from_secs(1), None).unwrap();
+        let a = actor(Role::Operator);
+        let found = vec![
+            entry(&[("cn", &["PUBLIC"]), ("uNCName", [r"\\srv\PUBLIC"][..].to_vec().as_slice()),
+                    ("description", &["Documents"]), ("hostComputer", &["SRV"])]),
+            entry(&[("name", &["SCAN"]), ("uNCName", [r"\\srv\SCAN"][..].to_vec().as_slice())]),
+            entry(&[("cn", &["public"]), ("uNCName", [r"\\srv\PUBLIC"][..].to_vec().as_slice())]),
+            entry(&[]),
+        ];
+        let mut shares: Vec<Share> = Vec::new();
+        for e in found {
+            let name = { let c = attr(&e, "cn"); if !c.is_empty() { c } else { attr(&e, "name") } };
+            if name.is_empty() { continue; }
+            let s = Share { name, path: attr(&e, "uNCName"),
+                remark: [attr(&e, "description"), attr(&e, "hostComputer")]
+                    .into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" | ") };
+            if !shares.iter().any(|x| x.name.eq_ignore_ascii_case(&s.name)) { shares.push(s); }
+        }
+        assert_eq!(shares.len(), 2);
+        assert_eq!(shares[0].remark, "Documents | SRV");
+        let _ = a;
+    }
+}

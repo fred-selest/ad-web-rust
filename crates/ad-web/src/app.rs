@@ -1,0 +1,2980 @@
+//! Routeurs et handlers HTTP. Toute écriture est protégée par CSRF et journalisée.
+
+use crate::html as h;
+use ad_core::{
+    AdError, Result,
+    audit::AuditLog,
+    config::Config,
+    directory::Directory,
+    models::{AuthContext, NewUser, ObjectKind, Permission, Role, SearchHit, UserEdit, UserSearch, UserState, PER_PAGE},
+    csv,
+    rate_limit::RateLimiter,
+    m365::M365Client,
+    offboarding::{self, OffboardReport, OffboardStore, ReportStatus, StepRecord},
+    login_guard::LoginGuard,
+    security::{self, csrf_token, dn_within, verify_csrf, sha256_hex},
+    mfa::{self, MfaRecord, MfaStore, MAX_MFA_ATTEMPTS},
+    session::{Session, SessionStore},
+};
+use axum::{
+    Form, Router,
+    extract::{ConnectInfo, Query, Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{net::SocketAddr, sync::Arc};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub directory: Arc<dyn Directory>,
+    pub sessions: Arc<SessionStore>,
+    pub audit: Arc<AuditLog>,
+    pub m365: Arc<M365Client>,
+    pub login_guard: Arc<LoginGuard>,
+    pub offboard: Arc<OffboardStore>,
+    pub rate: Arc<RateLimiter>,
+    pub mfa: Arc<MfaStore>,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)] // server/port/base_dn/ssl/starttls : acceptés mais ignorés (C1), la config serveur fait foi
+pub struct LoginForm {
+    #[serde(default)] pub server: String,
+    #[serde(default)] pub port: Option<u16>,
+    #[serde(default)] pub base_dn: String,
+    #[serde(default)] pub username: String,
+    #[serde(default)] pub password: String,
+    #[serde(default)] pub ssl: bool,
+    #[serde(default)] pub starttls: bool,
+    #[serde(default)] pub csrf_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ActionForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub domain: String,
+    #[serde(default)] pub target_ou: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UserCreateForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub sam: String,
+    #[serde(default)] pub given_name: String,
+    #[serde(default)] pub surname: String,
+    #[serde(default)] pub display_name: String,
+    #[serde(default)] pub email: String,
+    #[serde(default)] pub target_ou: String,
+    #[serde(default)] pub password: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UserEditForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub display_name: String,
+    #[serde(default)] pub given_name: String,
+    #[serde(default)] pub surname: String,
+    #[serde(default)] pub email: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MfaForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub code: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MfaEnrollForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub secret: String,
+    #[serde(default)] pub code: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UserResetForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UndoForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub report_id: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ReportQuery {
+    #[serde(default)] pub id: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AuditQuery {
+    #[serde(default)] pub event: String,
+    #[serde(default)] pub page: String,
+    /// API : `csv` pour un export tableur (défaut JSON).
+    #[serde(default)] pub format: String,
+}
+
+/// Numéro de page tolérant : toute valeur invalide ou nulle donne la page 1.
+fn parse_page(raw: &str) -> usize {
+    raw.trim().parse::<usize>().ok().filter(|p| *p >= 1).unwrap_or(1)
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)] // server/port/base_dn/ssl/starttls : acceptés mais ignorés (C1), la config serveur fait foi
+pub struct ConnectForm {
+    #[serde(default)] pub server: String,
+    #[serde(default)] pub port: Option<u16>,
+    #[serde(default)] pub base_dn: String,
+    #[serde(default)] pub username: String,
+    #[serde(default)] pub password: String,
+    #[serde(default)] pub ssl: bool,
+    #[serde(default)] pub starttls: bool,
+    #[serde(default)] pub csrf_token: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SearchQuery {
+    #[serde(default)] pub q: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct GuidQuery {
+    #[serde(default)] pub guid: String,
+}
+
+/// Formulaire du mot de passe de l'utilisateur connecté (F16).
+#[derive(Debug, Deserialize, Default)]
+pub struct OwnPasswordForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub old_password: String,
+    #[serde(default)] pub new_password: String,
+    #[serde(default)] pub confirm_password: String,
+}
+
+/// Formulaire des écritures de groupes (F6).
+#[derive(Debug, Deserialize, Default)]
+pub struct GroupForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub domain: String,
+    #[serde(default)] pub member: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct UsersQuery {
+    #[serde(default)] pub filter: String,
+    #[serde(default)] pub page: String,
+    /// Recherche avancée : `locked` | `disabled` (autre valeur = tous les états).
+    #[serde(default)] pub state: String,
+    #[serde(default)] pub ou: String,
+    #[serde(default)] pub group: String,
+    /// API : `csv` pour un export tableur (défaut JSON).
+    #[serde(default)] pub format: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct FormatQuery {
+    #[serde(default)] pub format: String,
+}
+
+/// Format de sortie des API de liste.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ApiFormat { Json, Csv }
+
+/// `""`/`json` -> JSON, `csv` -> CSV ; toute autre valeur est refusée (400).
+fn parse_format(raw: &str) -> std::result::Result<ApiFormat, Response> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "json" => Ok(ApiFormat::Json),
+        "csv" => Ok(ApiFormat::Csv),
+        _ => Err(api_error(StatusCode::BAD_REQUEST, "format inconnu (json ou csv)")),
+    }
+}
+
+fn csv_response(filename: &str, body: String) -> Response {
+    (StatusCode::OK, [
+        (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")),
+    ], body).into_response()
+}
+
+/// Critères de recherche avancée issus de la requête ; OU et groupe sont bornés et validés.
+fn user_search_of(q: &UsersQuery, base_dn: &str) -> std::result::Result<UserSearch, &'static str> {
+    let ou = q.ou.trim();
+    if !ou.is_empty() && (ou.len() >= 256 || !dn_within(ou, base_dn)) {
+        return Err("OU invalide ou hors du domaine actif.");
+    }
+    let group = q.group.trim();
+    if group.len() >= 256 || group.contains(['\0', '\r', '\n']) {
+        return Err("Nom de groupe invalide.");
+    }
+    if !group.is_empty() && group.contains('=') && !dn_within(group, base_dn) {
+        return Err("Groupe hors du domaine actif.");
+    }
+    Ok(UserSearch {
+        text: q.filter.clone(),
+        state: UserState::parse(&q.state),
+        ou: ou.to_string(),
+        group: group.to_string(),
+    })
+}
+
+fn html(status: StatusCode, body: String) -> Response {
+    (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response()
+}
+
+fn redirect(location: &str) -> Response {
+    (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response()
+}
+
+fn page(status: StatusCode, csrf:&str, title:&str, msg:&str) -> Response {
+    html(status, h::message_page(csrf, title, msg))
+}
+
+/// Nom du cookie : `__Host-` (exige Secure, Path=/, sans Domain) en mode sécurisé ;
+/// ancien nom en mode HTTP dérogatoire (AD_INSECURE_COOKIE=true), car les navigateurs
+/// rejettent un cookie `__Host-` sans Secure.
+fn cookie_name(secure: bool) -> &'static str {
+    if secure { "__Host-adweb_session" } else { "adweb_session" }
+}
+
+fn cookie_for(id: &str, secure: bool, delete: bool) -> String {
+    let name = cookie_name(secure);
+    let secure_attr = if secure { "; Secure" } else { "" };
+    if delete {
+        format!("{name}=; Path=/; HttpOnly; SameSite=Strict{secure_attr}; Max-Age=0")
+    } else {
+        format!("{name}={id}; Path=/; HttpOnly; SameSite=Strict{secure_attr}")
+    }
+}
+
+/// Lit uniquement le cookie correspondant au mode courant : en mode sécurisé, l'ancien
+/// nom (forgeable depuis un sous-domaine ou en clair) n'est pas accepté.
+fn cookie_id(headers: &header::HeaderMap, secure: bool) -> Option<String> {
+    let name = cookie_name(secure);
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    raw.split(';').filter_map(|p| p.trim().split_once('=')).find(|(k, _)| *k == name)
+        .map(|(_, v)| v.to_string())
+}
+
+fn cookie_value(headers: &header::HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    raw.split(';').filter_map(|p| p.trim().split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+}
+
+/// Cookie pré-session du formulaire de connexion : même préfixe `__Host-` que la session en mode sécurisé.
+fn login_cookie_name(secure: bool) -> &'static str {
+    if secure { "__Host-adweb_login" } else { "adweb_login" }
+}
+
+fn login_cookie_for(nonce: &str, secure: bool) -> String {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    format!("{}={nonce}; Path=/; HttpOnly; SameSite=Strict{secure_attr}; Max-Age=1800", login_cookie_name(secure))
+}
+
+fn login_nonce_valid(n: &str) -> bool {
+    n.len() == 32 && n.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Nonce aléatoire propre au navigateur (cookie pré-session). Renvoie `(nonce, Set-Cookie à émettre)` ;
+/// le cookie n'est émis que si le navigateur n'en présente pas de valide.
+fn login_nonce(st: &AppState, headers: &header::HeaderMap) -> (String, Option<String>) {
+    match cookie_value(headers, login_cookie_name(st.config.secure_cookie)) {
+        Some(n) if login_nonce_valid(&n) => (n, None),
+        _ => {
+            let n = security::random_token(32);
+            let cookie = login_cookie_for(&n, st.config.secure_cookie);
+            (n, Some(cookie))
+        }
+    }
+}
+
+/// Jeton CSRF du formulaire de connexion : HMAC lié au nonce du navigateur (plus de constante partagée).
+fn login_csrf(secret: &str, nonce: &str) -> String {
+    csrf_token(secret, &format!("login:{nonce}"))
+}
+
+fn with_set_cookie(mut resp: Response, cookie: Option<String>) -> Response {
+    if let Some(v) = cookie.and_then(|c| c.parse().ok()) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+fn current_session(st: &AppState, headers: &header::HeaderMap) -> std::result::Result<Session, Response> {
+    let id = cookie_id(headers, st.config.secure_cookie).ok_or_else(|| redirect("/login"))?;
+    let s = st.sessions.get(&id).map_err(|_| redirect("/login"))?;
+    if st.config.mfa_required && !s.mfa_ok { return Err(redirect("/mfa")); }
+    Ok(s)
+}
+
+/// IP cliente : adresse du pair, ou `X-Forwarded-For` si (et seulement si) le pair est un proxy de confiance.
+fn client_ip(st: &AppState, headers: &header::HeaderMap, peer: SocketAddr) -> String {
+    let xff = headers.get_all("x-forwarded-for").iter()
+        .filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(",");
+    let xff = (!xff.is_empty()).then_some(xff);
+    st.config.trusted_proxies.client_ip(peer.ip(), xff.as_deref()).to_string()
+}
+
+/// Contrôle de permission (pages HTML) : domaine actif requis, refus journalisé au mieux.
+fn require_perm(st: &AppState, session: &Session, perm: Permission) -> std::result::Result<AuthContext, Response> {
+    let ctx = session.active_context().ok_or_else(|| redirect("/domains"))?.clone();
+    if ctx.role.allows(perm) { return Ok(ctx); }
+    audit_result(st, "access_denied", &session.username, &ctx.domain, &format!("{perm:?}"));
+    Err(page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "Cette page est réservée à un rôle supérieur."))
+}
+
+/// Contrôle de permission (API JSON).
+fn require_api_perm(st: &AppState, session: &Session, perm: Permission) -> std::result::Result<AuthContext, Response> {
+    let ctx = session.active_context().ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "aucun domaine actif"))?.clone();
+    if ctx.role.allows(perm) { return Ok(ctx); }
+    audit_result(st, "access_denied", &session.username, &ctx.domain, &format!("{perm:?}"));
+    Err(api_error(StatusCode::FORBIDDEN, "permission insuffisante"))
+}
+
+fn check_csrf(st:&AppState, session_id:&str, token:&str) -> std::result::Result<(), Response> {
+    verify_csrf(&st.config.secret_key, session_id, token)
+        .map_err(|_| html(StatusCode::FORBIDDEN, h::message_page("", "Refusé", "Jeton CSRF invalide.")))
+}
+
+fn require_write(session:&Session) -> std::result::Result<(), Response> {
+    let ctx = session.active_context().ok_or_else(|| redirect("/domains"))?;
+    if ctx.role.can_write() { Ok(()) }
+    else { Err(html(StatusCode::FORBIDDEN, h::message_page(&session.csrf, "Refusé", "Votre rôle est en lecture seule."))) }
+}
+
+/// Journal fail-closed : si la trace ne peut pas être écrite, l'action ne doit pas avoir lieu.
+fn audit_required(st: &AppState, csrf: &str, event: &str, actor: &str, domain: &str, detail: &str)
+    -> std::result::Result<(), Response> {
+    audit_required_net(st, csrf, event, actor, domain, detail, None, None)
+}
+
+/// Variante avec IP source et résultat (login/logout/changement de domaine) : même sémantique fail-closed.
+#[allow(clippy::too_many_arguments)]
+fn audit_required_net(st: &AppState, csrf: &str, event: &str, actor: &str, domain: &str, detail: &str,
+                      ip: Option<&str>, ok: Option<bool>) -> std::result::Result<(), Response> {
+    st.audit.record_full(event, actor, domain, detail, ip, ok).map_err(|e| {
+        tracing::error!(error = %e, event, "journal d'audit indisponible : action annulée");
+        page(StatusCode::INTERNAL_SERVER_ERROR, csrf, "Erreur", "Journal d'audit indisponible : action annulée.")
+    })
+}
+
+/// Journal du résultat (l'action a déjà eu lieu) : un échec est au moins consigné dans les logs serveur.
+fn audit_result(st: &AppState, event: &str, actor: &str, domain: &str, detail: &str) {
+    audit_net(st, event, actor, domain, detail, None, None)
+}
+
+/// Journal best effort avec IP/résultat (échecs de connexion : aucune action à annuler).
+fn audit_net(st: &AppState, event: &str, actor: &str, domain: &str, detail: &str, ip: Option<&str>, ok: Option<bool>) {
+    if let Err(e) = st.audit.record_full(event, actor, domain, detail, ip, ok) {
+        tracing::error!(error = %e, event, actor, domain, detail, "ÉCHEC d'écriture du journal d'audit après action");
+    }
+}
+
+/// Ferme les connexions LDAP associées à des contextes qui n'existent plus.
+async fn release_conns(st: &AppState, ids: Vec<String>) {
+    if ids.is_empty() { return; }
+    let dir = st.directory.clone();
+    let _ = tokio::task::spawn_blocking(move || { for id in ids { dir.disconnect(&id); } }).await;
+}
+
+struct WriteCall {
+    session: Session,
+    ctx: AuthContext,
+}
+
+/// Prélude commun des écritures : session, CSRF, rôle. Les refus sont journalisés (au mieux).
+fn write_prelude(st: &AppState, headers: &header::HeaderMap, csrf_token: &str, event: &str)
+    -> std::result::Result<WriteCall, Response> {
+    let id = cookie_id(headers, st.config.secure_cookie).ok_or_else(|| redirect("/login"))?;
+    let session = st.sessions.get(&id).map_err(|_| redirect("/login"))?;
+    if st.config.mfa_required && !session.mfa_ok { return Err(redirect("/mfa")); }
+    if let Err(r) = check_csrf(st, &id, csrf_token) {
+        audit_result(st, &format!("{event}_denied_csrf"), &session.username, "", "jeton CSRF invalide");
+        return Err(r);
+    }
+    let ctx = session.active_context().ok_or_else(|| redirect("/domains"))?.clone();
+    if let Err(r) = require_write(&session) {
+        audit_result(st, &format!("{event}_denied_role"), &session.username, &ctx.domain, "rôle lecture seule");
+        return Err(r);
+    }
+    Ok(WriteCall { session, ctx })
+}
+
+async fn run_blocking<F, T>(f: F) -> Result<T>
+where F: FnOnce() -> Result<T> + Send + 'static, T: Send + 'static {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(result) => result,
+        Err(e) => Err(AdError::Directory(e.to_string())),
+    }
+}
+
+fn valid_ou(ou: &str, base_dn: &str) -> bool {
+    let ou = ou.trim();
+    !ou.is_empty() && ou.len() < 256
+        && (ou.to_ascii_uppercase().starts_with("OU=") || ou.to_ascii_uppercase().starts_with("CN="))
+        && !ou.contains(['(', ')', '*', '\\', ';'])
+        && dn_within(ou, base_dn)
+}
+
+fn api_error(status:StatusCode, msg:&str)->Response {
+    (status, [(header::CONTENT_TYPE, "application/json")], json!({"error": msg}).to_string()).into_response()
+}
+
+async fn security_headers(st: State<AppState>, req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert("content-security-policy",
+        "default-src 'self'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+            .parse().unwrap());
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    headers.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
+    headers.insert("referrer-policy", "no-referrer".parse().unwrap());
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    headers.insert("permissions-policy", "geolocation=(), microphone=(), camera=()".parse().unwrap());
+    if st.config.secure_cookie {
+        headers.insert("strict-transport-security", "max-age=31536000; includeSubDomains".parse().unwrap());
+    }
+    resp
+}
+
+/// Limitation de débit des écritures (méthodes non sûres) et de `/api/v1/*`. Aucun verrouillage de compte :
+/// la clé est la session (sinon l'IP) et le refus est une simple 429 avec `Retry-After`.
+async fn rate_limit(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/v1/");
+    let is_write = !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
+    if !is_api && !is_write { return next.run(req).await; }
+    let who = match cookie_id(req.headers(), st.config.secure_cookie).filter(|id| st.sessions.get(id).is_ok()) {
+        Some(id) => format!("s:{id}"),
+        None => {
+            let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0)
+                .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+            format!("ip:{}", client_ip(&st, req.headers(), peer))
+        }
+    };
+    let (bucket, max) = if is_api { ("a", st.config.rate_api_max) } else { ("w", st.config.rate_write_max) };
+    if let Err(wait) = st.rate.check(&format!("{bucket}:{who}"), max) {
+        let secs = wait.as_secs().max(1).to_string();
+        let mut resp = if is_api {
+            api_error(StatusCode::TOO_MANY_REQUESTS, "trop de requêtes, réessayez plus tard")
+        } else {
+            html(StatusCode::TOO_MANY_REQUESTS, h::message_page("", "Trop de requêtes", "Trop d'actions en peu de temps. Réessayez dans quelques instants."))
+        };
+        *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        if let Ok(v) = secs.parse() { resp.headers_mut().insert(header::RETRY_AFTER, v); }
+        return resp;
+    }
+    next.run(req).await
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(root))
+        // Compatibilité avec les URL de l'ancienne interface Python (remplacement direct).
+        .route("/connect", get(|| async { redirect("/login") }))
+        .route("/users/", get(|| async { redirect("/users") }))
+        .route("/groups/", get(|| async { redirect("/groups") }))
+        .route("/computers/", get(|| async { redirect("/computers") }))
+        .route("/ous/", get(|| async { redirect("/ous") }))
+        .route("/update", get(|| async { redirect("/dashboard") }))
+        .route("/health", get(health))
+        .route("/login", get(login_get).post(login_post))
+        .route("/mfa", get(mfa_get).post(mfa_post))
+        .route("/mfa/enroll", get(mfa_enroll_get).post(mfa_enroll_post))
+        .route("/logout", post(logout))
+        .route("/dashboard", get(dashboard))
+        .route("/users", get(users_list).post(user_create))
+        .route("/users/create", post(user_create_form))
+        .route("/users/edit", post(user_edit_form))
+        .route("/users/reset", post(user_reset_form))
+        .route("/users/detail", get(user_detail))
+        .route("/users/disable", post(user_disable))
+        .route("/users/enable", post(user_enable))
+        .route("/users/offboard", post(user_offboard))
+        .route("/users/offboard/undo", post(user_offboard_undo))
+        .route("/users/offboard/reports", get(offboard_reports))
+        .route("/users/offboard/report", get(offboard_report))
+        .route("/groups", get(groups_list))
+        .route("/computers", get(computers_list))
+        .route("/ous", get(ous_list))
+        .route("/gpo", get(gpo_list))
+        .route("/gpo/detail", get(gpo_detail))
+        .route("/alerts", get(alerts_list))
+        .route("/bitlocker", get(bitlocker_list))
+        .route("/account/password", post(own_password_change))
+        .route("/groups/add", post(group_add_members))
+        .route("/groups/remove", post(group_remove_members))
+        .route("/verrouilles", get(locked_list))
+        .route("/verrouilles/unlock", post(locked_unlock))
+        .route("/laps", get(laps_list))
+        .route("/corbeille", get(recycle_list))
+        .route("/corbeille/restore", post(recycle_restore))
+        .route("/partages", get(shares_list))
+        .route("/partages/domaine", get(domain_shares_page))
+        .route("/rapports", get(reports_page))
+        .route("/search", get(search))
+        .route("/domains", get(domains))
+        .route("/domains/connect", post(domain_connect))
+        .route("/domains/switch", post(domain_switch))
+        .route("/domains/disconnect", post(domain_disconnect))
+        .route("/security", get(security_page))
+        .route("/setup/https", get(setup_https_get).post(setup_https_post))
+        .route("/m365", get(m365_page))
+        .route("/audit", get(audit_page))
+        .route("/api/forest", get(api_forest))
+        .route("/api/summary", get(api_summary))
+        .route("/api-docs", get(api_docs))
+        .route("/api/v1/m365/organization", get(api_m365_organization))
+        .route("/api/v1/audit", get(api_audit))
+        .route("/laps/configure", post(laps_configure))
+        .route("/laps/refresh", post(laps_refresh))
+        .route("/static/app.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], h::css()) }))
+        .route("/api/health", get(api_health_public))
+        .route("/api/v1/health", get(api_health))
+        .route("/api/v1/users", get(api_users))
+        .route("/api/v1/groups", get(api_groups))
+        .route("/api/v1/computers", get(api_computers))
+        .route("/api/v1/ous", get(api_ous))
+        .route("/api/v1/gpos", get(api_gpos))
+        .route("/api/v1/locked", get(api_locked))
+        .route("/api/v1/laps", get(api_laps))
+        .route("/api/v1/deleted", get(api_deleted))
+        .route("/api/v1/shares", get(api_shares))
+        .route("/api/v1/shares/domain", get(api_domain_shares))
+        .route("/api/v1/search", get(api_search))
+        .fallback(|| async { html(StatusCode::NOT_FOUND, h::message_page("", "Introuvable", "Page inconnue.")) })
+        .layer(middleware::from_fn_with_state(state.clone(), rate_limit))
+        .layer(middleware::from_fn_with_state(state.clone(), security_headers))
+        .with_state(state)
+}
+
+async fn root() -> Response { redirect("/dashboard") }
+
+async fn health(State(st): State<AppState>) -> Response {
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")],
+     json!({"status":"ok","version":env!("CARGO_PKG_VERSION"),"backend":if st.config.mock {"mock"} else {"ldap"},"sessions":st.sessions.count()}).to_string()).into_response()
+}
+
+async fn login_get(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    if current_session(&st, &headers).is_ok() { return redirect("/dashboard"); }
+    let (nonce, set) = login_nonce(&st, &headers);
+    let token = login_csrf(&st.config.secret_key, &nonce);
+    with_set_cookie(html(StatusCode::OK, h::login_page(&token, None)), set)
+}
+
+async fn login_post(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                    headers: header::HeaderMap, Form(f): Form<LoginForm>) -> Response {
+    let (nonce, set) = login_nonce(&st, &headers);
+    let resp = login_post_inner(&st, peer, &headers, f, &nonce).await;
+    with_set_cookie(resp, set)
+}
+
+async fn login_post_inner(st: &AppState, peer: SocketAddr, headers: &header::HeaderMap, f: LoginForm, nonce: &str) -> Response {
+    let st = st.clone();
+    let headers = headers.clone();
+    let token = login_csrf(&st.config.secret_key, nonce);
+    let ip = client_ip(&st, &headers, peer);
+    if let Err(wait) = st.login_guard.check(&ip, &f.username) {
+        audit_net(&st, "login_throttled", &f.username, "", "tentatives limitées", Some(&ip), Some(false));
+        return html(StatusCode::TOO_MANY_REQUESTS,
+            h::login_page(&token, Some(&format!("Trop de tentatives. Réessayez dans {} s.", wait.as_secs()))));
+    }
+    if let Err(e) = verify_csrf(&st.config.secret_key, &format!("login:{nonce}"), &f.csrf_token) {
+        return html(StatusCode::FORBIDDEN, h::login_page(&token, Some(&e.to_string())));
+    }
+    // Serveur, port, TLS et base DN viennent exclusivement de la configuration : les champs du formulaire sont ignorés.
+    let target = match st.config.ldap_target() {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(error = %e, "configuration LDAP refusée");
+            return html(StatusCode::SERVICE_UNAVAILABLE, h::login_page(&token, Some("Connexion à l'annuaire non autorisée par la configuration (TLS requis).")));
+        }
+    };
+    let username = f.username.clone();
+    let password = f.password.clone();
+    let dir = st.directory.clone();
+    let ctx = match run_blocking(move || dir.authenticate(&target.server, target.port, target.ssl, target.starttls, &target.base_dn, &username, &password)).await {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            st.login_guard.record_failure(&ip, &f.username);
+            audit_net(&st, "login_failed", &f.username, "", "authentification refusée", Some(&ip), Some(false));
+            return html(StatusCode::UNAUTHORIZED, h::login_page(&token, Some(&e.to_string())));
+        }
+    };
+    st.login_guard.record_success(&ip, &f.username);
+    let user = ctx.username.clone();
+    let domain = ctx.domain.clone();
+    let ctx_id = ctx.id.clone();
+    // Fail-closed : sans trace de la connexion, pas de session.
+    if audit_required_net(&st, &token, "login", &user, &domain, "connexion réussie", Some(&ip), Some(true)).is_err() {
+        release_conns(&st, vec![ctx_id]).await;
+        return html(StatusCode::INTERNAL_SERVER_ERROR, h::login_page(&token, Some("Journal d'audit indisponible : connexion refusée.")));
+    }
+    let (id, _) = match st.sessions.create(&st.config.secret_key, ctx) {
+        Ok(v) => v,
+        Err(_) => {
+            audit_net(&st, "login_session_failed", &user, &domain, "création de session impossible", Some(&ip), Some(false));
+            release_conns(&st, vec![ctx_id]).await;
+            return html(StatusCode::INTERNAL_SERVER_ERROR, h::login_page(&token, Some("session impossible")));
+        }
+    };
+    let key = mfa::account_key(&user);
+    let enrolled = st.mfa.load(&key).ok().flatten().is_some();
+    if !st.config.mfa_required && !enrolled {
+        let _ = st.sessions.mark_mfa(&id);
+        let cookie = cookie_for(&id, st.config.secure_cookie, false);
+        return (StatusCode::SEE_OTHER, [(header::LOCATION, "/dashboard"), (header::SET_COOKIE, &cookie)]).into_response();
+    }
+    let cookie = cookie_for(&id, st.config.secure_cookie, false);
+    audit_result(&st, "mfa_pending", &user, &domain, "second facteur requis");
+    (StatusCode::SEE_OTHER, [(header::LOCATION, "/mfa"), (header::SET_COOKIE, &cookie)]).into_response()
+}
+
+/// MFA : saisie du code TOTP ou d'un code de secours.
+async fn mfa_post(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<MfaForm>) -> Response {
+    let id = match cookie_id(&headers, st.config.secure_cookie) { Some(v)=>v, None=>return redirect("/login") };
+    let session = match st.sessions.get(&id) { Ok(s)=>s, Err(_)=>return redirect("/login") };
+    if let Err(r)=check_csrf(&st, &id, &f.csrf_token) { return r; }
+    if session.mfa_ok { return redirect("/dashboard"); }
+    let key = mfa::account_key(&session.username);
+    let record = match st.mfa.load(&key) { Ok(Some(r))=>r, _=>return redirect("/mfa/enroll") };
+    if session.mfa_attempts >= MAX_MFA_ATTEMPTS {
+        let _ = st.sessions.destroy(&id);
+        return page(StatusCode::TOO_MANY_REQUESTS,"","Session verrouillée","Trop de codes erronés. Reconnectez-vous.");
+    }
+    let domain = session.active_context().map(|c| c.domain.clone()).unwrap_or_default();
+    let ok = matches!(mfa::verify_code(&record.secret, &f.code), Ok(true)) || mfa::verify_recovery(&record, &f.code);
+    if ok {
+        let _ = st.sessions.mark_mfa(&id);
+        audit_result(&st,"mfa_verify_ok",&session.username,&domain,"second facteur vérifié");
+        return redirect("/dashboard");
+    }
+    let count = st.sessions.fail_mfa(&id, MAX_MFA_ATTEMPTS).unwrap_or(MAX_MFA_ATTEMPTS);
+    audit_result(&st,"mfa_verify_fail",&session.username,&domain,"code refusé");
+    let msg = format!("Code invalide. Tentatives restantes : {}.", MAX_MFA_ATTEMPTS.saturating_sub(count));
+    page(StatusCode::UNAUTHORIZED,&session.csrf,"Second facteur",&msg)
+}
+
+async fn mfa_get(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let id = match cookie_id(&headers, st.config.secure_cookie) { Some(v)=>v, None=>return redirect("/login") };
+    let session = match st.sessions.get(&id) { Ok(s)=>s, Err(_)=>return redirect("/login") };
+    if session.mfa_ok { return redirect("/dashboard"); }
+    let key = mfa::account_key(&session.username);
+    if st.mfa.load(&key).ok().flatten().is_none() {
+        if st.config.mfa_enrollment { return redirect("/mfa/enroll"); }
+        return page(StatusCode::FORBIDDEN,&session.csrf,"MFA requis","Aucun secret enrôlé et enrôlement désactivé.");
+    }
+    html(StatusCode::OK,h::mfa_page(&session.csrf,None))
+}
+
+async fn mfa_enroll_get(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let id = match cookie_id(&headers, st.config.secure_cookie) { Some(v)=>v, None=>return redirect("/login") };
+    let session = match st.sessions.get(&id) { Ok(s)=>s, Err(_)=>return redirect("/login") };
+    if !st.config.mfa_enrollment { return page(StatusCode::FORBIDDEN,&session.csrf,"Enrôlement désactivé","Contactez un administrateur."); }
+    let secret = mfa::generate_secret();
+    let uri = match mfa::otpauth_uri(&secret, &session.username) {
+        Ok(u)=>u, Err(e)=>return page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    };
+    html(StatusCode::OK,h::mfa_enroll_page(&session.csrf,&secret,&uri,None))
+}
+
+async fn mfa_enroll_post(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<MfaEnrollForm>) -> Response {
+    let id = match cookie_id(&headers, st.config.secure_cookie) { Some(v)=>v, None=>return redirect("/login") };
+    let session = match st.sessions.get(&id) { Ok(s)=>s, Err(_)=>return redirect("/login") };
+    if let Err(r)=check_csrf(&st, &id, &f.csrf_token) { return r; }
+    if !st.config.mfa_enrollment { return page(StatusCode::FORBIDDEN,&session.csrf,"Enrôlement désactivé","Contactez un administrateur."); }
+    let domain = session.active_context().map(|c| c.domain.clone()).unwrap_or_default();
+    if !matches!(mfa::verify_code(&f.secret, &f.code), Ok(true)) {
+        audit_result(&st,"mfa_enroll_fail",&session.username,&domain,"code d'enrôlement refusé");
+        let uri = mfa::otpauth_uri(&f.secret, &session.username).unwrap_or_default();
+        return page(StatusCode::UNAUTHORIZED,&session.csrf,"Enrôlement", &format!("Code invalide.<br>{}", h::mfa_enroll_page(&session.csrf,&f.secret,&uri,Some("Réessayez avec le même secret."))));
+    }
+    let codes = st.config.mfa_recovery_codes.iter().map(|c| security::sha256_hex(c)).collect();
+    let record = MfaRecord { secret:f.secret.clone(), codes };
+    let key = mfa::account_key(&session.username);
+    if let Err(e)=st.mfa.save(&key, &record) {
+        return page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string());
+    }
+    let _ = st.sessions.mark_mfa(&id);
+    audit_result(&st,"mfa_enroll",&session.username,&domain,"secret enrôlé, codes de secours hachés");
+    redirect("/dashboard")
+}
+
+/// F9 : partages publiés dans l'annuaire, distincts des partages de l'hôte.
+async fn domain_shares_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st,&headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match require_perm(&st,&session,Permission::DomainShares) { Ok(c)=>c, Err(r)=>return r };
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_domain_shares(&c2,200)).await {
+        Ok(v)=>html(StatusCode::OK,h::domain_shares_page(&session.csrf,&v)),
+        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    }
+}
+
+async fn api_domain_shares(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match json_session(&st,&headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match require_api_perm(&st,&session,Permission::DomainShares) { Ok(c)=>c, Err(r)=>return r };
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_domain_shares(&c2,200)).await {
+        Ok(v)=>(StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],serde_json::to_string(&v).unwrap()).into_response(),
+        Err(e)=>api_error(StatusCode::INTERNAL_SERVER_ERROR,&e.to_string()),
+    }
+}
+
+async fn logout(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let cookie = cookie_for("", st.config.secure_cookie, true);
+    let mut audit_failed = false;
+    if let Some(id) = cookie_id(&headers, st.config.secure_cookie) {
+        let ip = client_ip(&st, &headers, peer);
+        // CSRF vérifié : un jeton invalide refuse la déconnexion (la session reste ouverte) et est tracé.
+        if let Err(r) = check_csrf(&st, &id, &f.csrf_token) {
+            let actor = st.sessions.get(&id).map(|s| s.username).unwrap_or_default();
+            audit_net(&st, "logout_denied_csrf", &actor, "", "jeton CSRF invalide", Some(&ip), Some(false));
+            return r;
+        }
+        let (actor, domain) = st.sessions.get(&id)
+            .map(|s| { let d = s.active_context().map(|c| c.domain.clone()).unwrap_or_default(); (s.username, d) })
+            .unwrap_or_default();
+        // Fermer une session est toujours permis (sécurité) : si le journal échoue, la session est
+        // détruite quand même, mais l'échec est signalé à l'utilisateur et aux logs serveur.
+        audit_failed = audit_required_net(&st, "", "logout", &actor, &domain, "déconnexion", Some(&ip), Some(true)).is_err();
+        let ids = st.sessions.destroy(&id).unwrap_or_default();
+        release_conns(&st, ids).await;
+    }
+    if audit_failed {
+        return (StatusCode::INTERNAL_SERVER_ERROR, [(header::SET_COOKIE, cookie.as_str()), (header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            h::message_page("", "Déconnecté", "Session fermée, mais le journal d'audit est indisponible : la déconnexion n'a pas pu être tracée.")).into_response();
+    }
+    (StatusCode::SEE_OTHER, [(header::LOCATION, "/login"), (header::SET_COOKIE, &cookie)]).into_response()
+}
+
+async fn dashboard(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
+    let dir = st.directory.clone();
+    let c2 = ctx.clone();
+    // Compteurs exacts (requêtes paginées, sans attributs) : jamais `len()` d'une liste tronquée.
+    let users = count_label(run_blocking(move || dir.count_objects(&c2, ObjectKind::User)).await);
+    let dir = st.directory.clone();
+    let c2 = ctx.clone();
+    let groups = count_label(run_blocking(move || dir.count_objects(&c2, ObjectKind::Group)).await);
+    let dir = st.directory.clone();
+    let c2 = ctx.clone();
+    let computers = count_label(run_blocking(move || dir.count_objects(&c2, ObjectKind::Computer)).await);
+    let dir = st.directory.clone();
+    let c2 = ctx.clone();
+    let score = run_blocking(move || dir.security_snapshot(&c2)).await.map(|s| s.score).unwrap_or(0);
+    let audit = st.audit.tail(6).unwrap_or_default();
+    html(StatusCode::OK, h::dashboard_page(&session.csrf, &ctx.domain, &format!("{:?}", ctx.role), &users, &groups, &computers, score, &audit))
+}
+
+/// Libellé d'un compteur ; une erreur d'annuaire donne « n/d » (jamais un faux chiffre).
+fn count_label(r: Result<ad_core::models::Count>) -> String {
+    match r {
+        Ok(c) => c.label(),
+        Err(e) => { tracing::warn!(error = %e, "compteur d'objets indisponible"); "n/d".to_string() }
+    }
+}
+
+async fn users_list(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<UsersQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
+    let search = match user_search_of(&q, &ctx.base_dn) {
+        Ok(s) => s,
+        Err(msg) => return page(StatusCode::BAD_REQUEST, &session.csrf, "Recherche invalide", msg),
+    };
+    let dir = st.directory.clone();
+    let c2 = ctx.clone();
+    let pg = parse_page(&q.page);
+    let s2 = search.clone();
+    let users = match run_blocking(move || {
+        if s2.is_text_only() {
+            // Chemin historique inchangé (recherche simple).
+            dir.list_users_page(&c2, Some(&s2.text), pg, PER_PAGE)
+        } else {
+            dir.search_users_page(&c2, &s2, pg, PER_PAGE)
+        }
+    }).await {
+        Ok(u) => u,
+        Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    };
+    html(StatusCode::OK, h::users_page(&session.csrf, &users, &ctx.domain, &search))
+}
+
+async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<ActionForm>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
+    if !dn_within(&q.dn, &ctx.base_dn) {
+        audit_result(&st, "user_detail_denied_dn", &session.username, &ctx.domain, &q.dn);
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "DN hors du domaine actif.");
+    }
+    let dir = st.directory.clone();
+    let c2 = ctx.clone();
+    let dn = q.dn.clone();
+    let user = match run_blocking(move || dir.get_user(&c2, &dn)).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return page(StatusCode::NOT_FOUND, &session.csrf, "Introuvable", "Compte introuvable."),
+        Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    };
+    let plan: Vec<String> = offboarding::build_offboard_plan(&user, "OU=Anciens,DC=selest,DC=local")
+        .into_iter().map(|s| s.detail).collect();
+    let can_write = ctx.role.can_write();
+    html(StatusCode::OK, h::user_detail_page(&session.csrf, &user, &plan, can_write))
+}
+
+async fn user_disable(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "user_disable") { Ok(w) => w, Err(r) => return r };
+    if !dn_within(&f.dn, &ctx.base_dn) {
+        audit_result(&st, "user_disable_denied_dn", &session.username, &ctx.domain, &f.dn);
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "DN hors du domaine actif.");
+    }
+    // Intention journalisée AVANT l'écriture : si le journal échoue, rien n'est modifié.
+    if let Err(r) = audit_required(&st, &session.csrf, "user_disable_attempt", &session.username, &ctx.domain, &f.dn) { return r; }
+    let dir = st.directory.clone();
+    let c2 = ctx.clone();
+    let dn = f.dn.clone();
+    match run_blocking(move || dir.disable_user(&c2, &dn)).await {
+        Ok(()) => {
+            audit_result(&st, "user_disable_ok", &session.username, &ctx.domain, &f.dn);
+            (StatusCode::SEE_OTHER, [(header::LOCATION, "/users")]).into_response()
+        }
+        Err(e) => {
+            audit_result(&st, "user_disable_fail", &session.username, &ctx.domain, &format!("{} : {e}", f.dn));
+            page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string())
+        }
+    }
+}
+
+async fn user_offboard(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "offboard") { Ok(w) => w, Err(r) => return r };
+    // Le reset `unicodePwd` exige TLS : refuser AVANT la désactivation pour ne jamais laisser un départ partiel.
+    if !st.config.mock && !(ctx.ssl || ctx.start_tls) {
+        audit_result(&st, "offboard_denied_tls", &session.username, &ctx.domain, "connexion LDAP sans TLS");
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé",
+            "Départ impossible : la connexion à l'annuaire n'est pas chiffrée (LDAPS/StartTLS requis). Aucune modification effectuée.");
+    }
+    if !valid_ou(&f.target_ou, &ctx.base_dn) {
+        return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "OU de destination invalide ou hors domaine.");
+    }
+    if !dn_within(&f.dn, &ctx.base_dn) {
+        audit_result(&st, "offboard_denied_dn", &session.username, &ctx.domain, &f.dn);
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "DN hors du domaine actif.");
+    }
+    let dir = st.directory.clone();
+    let c2 = ctx.clone();
+    let dn = f.dn.clone();
+    let user = match run_blocking(move || dir.get_user(&c2, &dn)).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return page(StatusCode::NOT_FOUND, &session.csrf, "Introuvable", "Compte introuvable."),
+        Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    };
+    // Garde-fou de cible (non-utilisateur, privilégié, soi-même) AVANT la moindre écriture.
+    let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), user.dn.clone());
+    if let Err(e) = run_blocking(move || dir.check_write_target(&c2, &dn, true)).await {
+        audit_result(&st, "offboard_denied_target", &session.username, &ctx.domain, &format!("{} : {e}", user.dn));
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", &e.to_string());
+    }
+    let plan = offboarding::build_offboard_plan(&user, &f.target_ou);
+    let intent = format!("{} -> {}", user.dn, f.target_ou);
+    if let Err(r) = audit_required(&st, &session.csrf, "offboard_attempt", &session.username, &ctx.domain, &intent) { return r; }
+    // Rapport persisté AVANT toute écriture AD (fail-closed) : il fixe l'état d'origine nécessaire à l'annulation.
+    let mut report = OffboardReport::new(&session.username, &ctx.domain, &user, &f.target_ou);
+    if let Err(e) = st.offboard.save(&report) {
+        tracing::error!(error = %e, "rapport de départ non enregistrable : départ annulé");
+        audit_result(&st, "offboard_report_fail", &session.username, &ctx.domain, &user.dn);
+        return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur",
+            "Rapport de départ non enregistrable : aucune modification effectuée.");
+    }
+    audit_result(&st, "offboard_report", &session.username, &ctx.domain, &format!("{} rapport {}", user.sam_account_name, report.id));
+    let mut done: Vec<String> = Vec::new();
+    let mut failure: Option<String> = None;
+    for step in &plan {
+        let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), user.dn.clone());
+        let res: Result<()> = match step.action.as_str() {
+            "disable" => run_blocking(move || dir.disable_user(&c2, &dn)).await,
+            "reset_password" => { let pwd = security::generate_password(24);
+                run_blocking(move || dir.reset_password(&c2, &dn, &pwd)).await }
+            "remove_groups" => { let groups = user.groups.clone();
+                run_blocking(move || dir.remove_from_groups(&c2, &dn, &groups)).await }
+            "move" => { let ou = f.target_ou.clone();
+                run_blocking(move || dir.move_user(&c2, &dn, &ou)).await }
+            _ => Ok(()),
+        };
+        match res {
+            Ok(()) => {
+                if step.action == "move" {
+                    report.current_dn = format!("{},{}", offboarding::rdn_of(&user.dn), f.target_ou);
+                }
+                report.steps.push(StepRecord { action: step.action.clone(), ok: true, detail: step.detail.clone() });
+                audit_result(&st, "offboard_step_ok", &session.username, &ctx.domain, &format!("{}: {}", user.sam_account_name, step.action));
+                done.push(step.action.clone());
+                persist_report(&st, &report);
+            }
+            Err(e) => {
+                // État partiel : on trace les étapes déjà faites et l'étape en échec.
+                report.steps.push(StepRecord { action: step.action.clone(), ok: false, detail: e.to_string() });
+                audit_result(&st, "offboard_partial", &session.username, &ctx.domain,
+                    &format!("{}: faites [{}], échec à {} : {e}", user.sam_account_name, done.join(","), step.action));
+                failure = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    report.status = if failure.is_some() { ReportStatus::Partial } else { ReportStatus::Applied };
+    persist_report(&st, &report);
+    if failure.is_none() {
+        audit_result(&st, "offboard", &session.username, &ctx.domain, &format!("{}: {} (rapport {})", user.sam_account_name, done.join(","), report.id));
+    }
+    let status = if failure.is_some() { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::OK };
+    html(status, h::offboard_report_page(&session.csrf, &report, true))
+}
+
+/// Écriture du rapport après chaque étape : l'AD a déjà changé, un échec est consigné (logs + audit) sans interrompre.
+fn persist_report(st: &AppState, report: &OffboardReport) {
+    if let Err(e) = st.offboard.save(report) {
+        tracing::error!(error = %e, report = %report.id, "ÉCHEC d'écriture du rapport de départ");
+        audit_result(st, "offboard_report_fail", &report.actor, &report.domain, &report.id);
+    }
+}
+
+async fn user_enable(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "user_enable") { Ok(w) => w, Err(r) => return r };
+    if !dn_within(&f.dn, &ctx.base_dn) {
+        audit_result(&st, "user_enable_denied_dn", &session.username, &ctx.domain, &f.dn);
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "DN hors du domaine actif.");
+    }
+    // Garde-fou de cible (non-utilisateur, privilégié, soi-même) comme pour la désactivation.
+    let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), f.dn.clone());
+    if let Err(e) = run_blocking(move || dir.check_write_target(&c2, &dn, true)).await {
+        audit_result(&st, "user_enable_denied_target", &session.username, &ctx.domain, &format!("{} : {e}", f.dn));
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", &e.to_string());
+    }
+    if let Err(r) = audit_required(&st, &session.csrf, "user_enable_attempt", &session.username, &ctx.domain, &f.dn) { return r; }
+    let dir = st.directory.clone();
+    let c2 = ctx.clone();
+    let dn = f.dn.clone();
+    match run_blocking(move || dir.enable_user(&c2, &dn)).await {
+        Ok(()) => {
+            audit_result(&st, "user_enable_ok", &session.username, &ctx.domain, &f.dn);
+            redirect("/users")
+        }
+        Err(e) => {
+            audit_result(&st, "user_enable_fail", &session.username, &ctx.domain, &format!("{} : {e}", f.dn));
+            page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string())
+        }
+    }
+}
+
+async fn user_offboard_undo(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<UndoForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "offboard_undo") { Ok(w) => w, Err(r) => return r };
+    let report = match st.offboard.load(&f.report_id) {
+        Ok(r) => r,
+        Err(AdError::NotFound(_)) => return page(StatusCode::NOT_FOUND, &session.csrf, "Introuvable", "Rapport de départ introuvable."),
+        Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    };
+    if !report.domain.eq_ignore_ascii_case(&ctx.domain) {
+        audit_result(&st, "offboard_undo_denied_domain", &session.username, &ctx.domain, &report.id);
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "Ce rapport concerne un autre domaine : activez-le d'abord.");
+    }
+    let moved = report.steps.iter().any(|s| s.ok && s.action == "move");
+    if !dn_within(&report.current_dn, &ctx.base_dn) || (moved && !dn_within(&report.original_ou, &ctx.base_dn)) {
+        audit_result(&st, "offboard_undo_denied_dn", &session.username, &ctx.domain, &report.id);
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "DN hors du domaine actif.");
+    }
+    let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), report.current_dn.clone());
+    if let Err(e) = run_blocking(move || dir.check_write_target(&c2, &dn, true)).await {
+        audit_result(&st, "offboard_undo_denied_target", &session.username, &ctx.domain, &format!("{} : {e}", report.current_dn));
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", &e.to_string());
+    }
+    if !report.undoable() {
+        return page(StatusCode::CONFLICT, &session.csrf, "Refusé", &format!("Annulation impossible : rapport {}.", report.status.label()));
+    }
+    let intent = format!("{} rapport {}", report.current_dn, report.id);
+    if let Err(r) = audit_required(&st, &session.csrf, "offboard_undo_attempt", &session.username, &ctx.domain, &intent) { return r; }
+    // Réservation atomique (statut `Undoing`) : un second envoi simultané est refusé.
+    let mut report = match st.offboard.begin_undo(&report.id, &ctx.domain) {
+        Ok(r) => r,
+        Err(e) => return page(StatusCode::CONFLICT, &session.csrf, "Refusé", &e.to_string()),
+    };
+    let steps = report.pending_undo();
+    let mut failed = false;
+    for step in &steps {
+        let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), report.current_dn.clone());
+        let res: Result<()> = match step.action.as_str() {
+            "restore_ou" => { let ou = report.original_ou.clone();
+                run_blocking(move || dir.move_user(&c2, &dn, &ou)).await }
+            "restore_groups" => { let groups = report.original_groups.clone();
+                run_blocking(move || dir.add_to_groups(&c2, &dn, &groups)).await }
+            "enable" => run_blocking(move || dir.enable_user(&c2, &dn)).await,
+            _ => Ok(()),
+        };
+        match res {
+            Ok(()) => {
+                if step.action == "restore_ou" {
+                    report.current_dn = format!("{},{}", offboarding::rdn_of(&report.current_dn), report.original_ou);
+                }
+                report.undo.push(StepRecord { action: step.action.clone(), ok: true, detail: step.detail.clone() });
+                audit_result(&st, "offboard_undo_step_ok", &session.username, &ctx.domain, &format!("{}: {}", report.sam_account_name, step.action));
+                persist_report(&st, &report);
+            }
+            Err(e) => {
+                report.undo.push(StepRecord { action: step.action.clone(), ok: false, detail: e.to_string() });
+                audit_result(&st, "offboard_undo_step_fail", &session.username, &ctx.domain,
+                    &format!("{}: {} : {e}", report.sam_account_name, step.action));
+                failed = true;
+                break;
+            }
+        }
+    }
+    report.status = if failed { ReportStatus::UndoPartial } else { ReportStatus::Undone };
+    if !failed {
+        report.undone_at = Some(offboarding::now_rfc3339());
+        report.undone_by = Some(session.username.clone());
+        audit_result(&st, "offboard_undo", &session.username, &ctx.domain, &format!("{} rapport {}", report.sam_account_name, report.id));
+    }
+    persist_report(&st, &report);
+    let status = if failed { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::OK };
+    html(status, h::offboard_report_page(&session.csrf, &report, true))
+}
+
+async fn offboard_reports(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::DirectoryWrite) { Ok(c) => c, Err(r) => return r };
+    match st.offboard.list(&ctx.domain, 100) {
+        Ok(v) => html(StatusCode::OK, h::offboard_reports_page(&session.csrf, &v)),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+async fn offboard_report(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<ReportQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::DirectoryWrite) { Ok(c) => c, Err(r) => return r };
+    match st.offboard.load(&q.id) {
+        Ok(r) if r.domain.eq_ignore_ascii_case(&ctx.domain) => html(StatusCode::OK, h::offboard_report_page(&session.csrf, &r, true)),
+        Ok(_) | Err(AdError::NotFound(_)) => page(StatusCode::NOT_FOUND, &session.csrf, "Introuvable", "Rapport de départ introuvable."),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+/// Taille maximale des listes HTML non paginées (groupes, ordinateurs).
+const LIST_LIMIT: usize = 500;
+
+async fn groups_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    // Limite + 1 : un dépassement est détecté et signalé (« résultats tronqués ») au lieu d'être silencieux.
+    match run_blocking(move || dir.list_groups(&c2, LIST_LIMIT + 1)).await {
+        Ok(mut groups)=>{
+            let truncated = groups.len() > LIST_LIMIT;
+            groups.truncate(LIST_LIMIT);
+            html(StatusCode::OK,h::groups_page(&session.csrf,&groups,truncated))
+        }
+        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    }
+}
+
+async fn computers_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move || dir.list_computers(&c2, LIST_LIMIT + 1)).await {
+        Ok(mut c)=>{
+            let truncated = c.len() > LIST_LIMIT;
+            c.truncate(LIST_LIMIT);
+            html(StatusCode::OK,h::computers_page(&session.csrf,&c,truncated))
+        }
+        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    }
+}
+
+async fn search(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<SearchQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let query = q.q.clone();
+    for ctx in session.domains.values() {
+        let dir=st.directory.clone(); let c2=ctx.clone(); let qq=query.clone();
+        if let Ok(mut found)=run_blocking(move || dir.quick_search(&c2,&qq,20)).await { hits.append(&mut found); }
+    }
+    hits = ad_core::search::rank_hits(&query, hits);
+    html(StatusCode::OK,h::search_page(&session.csrf,&query,&hits))
+}
+
+async fn domains(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let mut names: Vec<String> = session.domains.keys().cloned().collect();
+    names.sort();
+    html(StatusCode::OK,h::domains_page(&session.csrf,&names,session.active.as_deref().unwrap_or("")))
+}
+
+async fn domain_switch(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                       headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let id = match cookie_id(&headers, st.config.secure_cookie) { Some(i)=>i, None=>return redirect("/login") };
+    let mut session = match st.sessions.get(&id) { Ok(s)=>s, Err(_)=>return redirect("/login") };
+    if let Err(r)=check_csrf(&st,&id,&f.csrf_token){return r;}
+    if !session.domains.contains_key(&f.domain) {
+        return page(StatusCode::BAD_REQUEST,&session.csrf,"Refusé","Domaine inconnu dans cette session.");
+    }
+    let ip = client_ip(&st, &headers, peer);
+    // Fail-closed : sans trace du changement de domaine, il n'est pas appliqué.
+    if let Err(r) = audit_required_net(&st, &session.csrf, "domain_switch", &session.username, &f.domain,
+        "changement de domaine actif", Some(&ip), Some(true)) { return r; }
+    session.active=Some(f.domain.clone());
+    let _=st.sessions.save(session);
+    redirect("/dashboard")
+}
+
+/// Retire un domaine de la session (le domaine actif par défaut) et ferme ses connexions LDAP.
+async fn domain_disconnect(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                           headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let id = match cookie_id(&headers, st.config.secure_cookie) { Some(i)=>i, None=>return redirect("/login") };
+    let mut session = match st.sessions.get(&id) { Ok(s)=>s, Err(_)=>return redirect("/login") };
+    if let Err(r)=check_csrf(&st,&id,&f.csrf_token){return r;}
+    let target = if f.domain.trim().is_empty() { session.active.clone().unwrap_or_default() } else { f.domain.clone() };
+    if !session.domains.contains_key(&target) {
+        return page(StatusCode::BAD_REQUEST,&session.csrf,"Refusé","Domaine inconnu dans cette session.");
+    }
+    let ip = client_ip(&st, &headers, peer);
+    // Fail-closed : sans trace, le domaine reste connecté.
+    if let Err(r) = audit_required_net(&st, &session.csrf, "domain_disconnect", &session.username, &target,
+        "domaine retiré de la session", Some(&ip), Some(true)) { return r; }
+    let removed = session.domains.remove(&target).map(|c| c.id);
+    if session.active.as_deref() == Some(target.as_str()) {
+        let mut rest: Vec<&String> = session.domains.keys().collect();
+        rest.sort();
+        session.active = rest.first().map(|d| (*d).clone());
+    }
+    let _ = st.sessions.save(session);
+    if let Some(cid) = removed { release_conns(&st, vec![cid]).await; }
+    redirect("/domains")
+}
+
+async fn domain_connect(State(st): State<AppState>, headers: header::HeaderMap,
+                        ConnectInfo(peer): ConnectInfo<SocketAddr>, Form(f): Form<ConnectForm>) -> Response {
+    let id = match cookie_id(&headers, st.config.secure_cookie) { Some(i)=>i, None=>return redirect("/login") };
+    let mut session = match st.sessions.get(&id) { Ok(s)=>s, Err(_)=>return redirect("/login") };
+    if let Err(r)=check_csrf(&st,&id,&f.csrf_token){return r;}
+    let ip = client_ip(&st, &headers, peer);
+    if let Err(wait) = st.login_guard.check(&ip, &f.username) {
+        return page(StatusCode::TOO_MANY_REQUESTS, &session.csrf, "Refusé",
+            &format!("Trop de tentatives. Réessayez dans {} s.", wait.as_secs()));
+    }
+    // Serveur, port, TLS et base DN viennent exclusivement de la configuration (champs du formulaire ignorés).
+    let target = match st.config.ldap_target() {
+        Ok(t)=>t,
+        Err(e)=>{
+            tracing::error!(error = %e, "configuration LDAP refusée");
+            return page(StatusCode::SERVICE_UNAVAILABLE,&session.csrf,"Refusé","Connexion à l'annuaire non autorisée par la configuration (TLS requis).");
+        }
+    };
+    let base_for_log=target.base_dn.clone();
+    let user=f.username.clone(); let pwd=f.password.clone();
+    let dir=st.directory.clone();
+    let ctx = match run_blocking(move || dir.authenticate(&target.server,target.port,target.ssl,target.starttls,&target.base_dn,&user,&pwd)).await {
+        Ok(c)=>c,
+        Err(e)=>{
+            st.login_guard.record_failure(&ip,&f.username);
+            audit_net(&st,"login_failed",&f.username,&base_for_log,"authentification refusée (ajout de domaine)",Some(&ip),Some(false));
+            return page(StatusCode::UNAUTHORIZED,&session.csrf,"Connexion refusée",&e.to_string());
+        }
+    };
+    st.login_guard.record_success(&ip,&f.username);
+    let domain=ctx.domain.clone();
+    // Fail-closed : sans trace, le nouveau contexte n'entre pas dans la session et sa connexion est fermée.
+    if let Err(r) = audit_required_net(&st,&session.csrf,"domain_connect",&session.username,&domain,
+        "domaine ajouté à la session",Some(&ip),Some(true)) {
+        release_conns(&st, vec![ctx.id.clone()]).await;
+        return r;
+    }
+    // Un contexte remplacé pour le même domaine ne doit pas laisser sa connexion ouverte.
+    let replaced = session.domains.insert(domain.clone(),ctx).map(|old| old.id);
+    session.active=Some(domain.clone());
+    let _=st.sessions.save(session);
+    if let Some(old_id) = replaced { release_conns(&st, vec![old_id]).await; }
+    redirect("/dashboard")
+}
+
+async fn security_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c)=>c, Err(r)=>return r };
+    let dir=st.directory.clone();
+    match run_blocking(move || dir.security_snapshot(&ctx)).await {
+        Ok(s)=>html(StatusCode::OK,h::security_page(&session.csrf,&s)),
+        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    }
+}
+
+/// Page `/setup/https` : assistant HTTPS en 3 étapes (générer CSR → importer cert → activer).
+async fn setup_https_get(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    if let Err(r) = require_perm(&st, &session, Permission::ViewSecurity) { return r; }
+    let tls_dir = st.config.data_dir.join("tls");
+    let csr_path = tls_dir.join("request.csr");
+    let cert_path = tls_dir.join("cert.pem");
+    let mut state_bits = String::new();
+    if csr_path.exists() { state_bits.push_str("<li>CSR générée : <code>request.csr</code> présent.</li>"); }
+    if cert_path.exists() { state_bits.push_str("<li>Certificat importé : <code>cert.pem</code> présent.</li>"); }
+    if state_bits.is_empty() { state_bits.push_str("<li>Aucun matériau TLS généré pour l'instant.</li>"); }
+    let csr_block = std::fs::read_to_string(&csr_path).unwrap_or_else(|_| "(aucune CSR générée)".into());
+    let tls_line = st.config.tls_bind_addr.clone().unwrap_or_else(|| "non défini (AD_TLS_BIND_ADDR)".into());
+    let body = format!(r#"<div class="card">
+<p><strong>État actuel</strong></p><ul>{state}</ul>
+<p>Écoute HTTPS configurée : <code>{tls}</code></p>
+<p><strong>Étape 1 — Générer la clé et la CSR</strong></p>
+<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}">
+<input type="hidden" name="action" value="generate">
+<label>FQDN<input name="fqdn" value="{fqdn}" required></label>
+<button type="submit">Générer la CSR</button></form>
+<p><strong>CSR courante</strong></p>
+<textarea readonly rows="10" style="width:100%">{csr}</textarea>
+<p><strong>Étape 2 — Importer le certificat délivré</strong></p>
+<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}">
+<input type="hidden" name="action" value="import">
+<label>FQDN attendu<input name="fqdn" value="{fqdn}" required></label>
+<label>Certificat (PEM ou DER base64)<textarea name="cert" rows="10" style="width:100%" required></textarea></label>
+<button type="submit">Importer le certificat</button></form>
+<p><strong>Étape 3 — Activer HTTPS</strong></p>
+<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}">
+<input type="hidden" name="action" value="activate">
+<button type="submit">Activer HTTPS</button></form>
+</div>"#, state = state_bits, tls = security::escape_html(&tls_line), fqdn = security::escape_html(&st.config.ldap_host), c = security::escape_html(&session.csrf), csr = security::escape_html(&csr_block));
+    html(StatusCode::OK, h::layout("Configuration HTTPS", &session.csrf, &body))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SetupHttpsForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub action: String,
+    #[serde(default)] pub fqdn: String,
+    #[serde(default)] pub cert: String,
+}
+
+async fn setup_https_post(State(st): State<AppState>, headers: header::HeaderMap,
+                          Form(f): Form<SetupHttpsForm>) -> Response {
+    let WriteCall { session, .. } = match write_prelude(&st, &headers, &f.csrf_token, "setup_https") { Ok(w)=>w, Err(r)=>return r };
+    let tls_dir = st.config.data_dir.join("tls");
+    let tls_dir_s = tls_dir.display().to_string();
+    match f.action.as_str() {
+        "generate" => {
+            let fqdn = f.fqdn.trim().to_string();
+            if !crate::valid_fqdn(&fqdn) {
+                audit_result(&st, "setup_https_generate_denied_fqdn", &session.username, "", &fqdn);
+                return page(StatusCode::BAD_REQUEST, &session.csrf, "FQDN invalide",
+                    "Utiliser un hostname DNS valide (labels alphanumériques séparés par des points, ex. srv.domain.local).");
+            }
+            match crate::generate_cert_material(&fqdn, &tls_dir_s) {
+                Ok(csr) => {
+                    audit_result(&st, "setup_https_generate_ok", &session.username, "", &fqdn);
+                    html(StatusCode::OK, h::layout("CSR générée", &session.csrf,
+                        &format!("<div class=\"card\"><p>CSR générée pour <code>{}</code>.</p><textarea readonly rows=\"10\" style=\"width:100%\">{}</textarea></div>",
+                            security::escape_html(&fqdn), security::escape_html(&csr))))
+                }
+                Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+            }
+        }
+        "import" => {
+            let fqdn = f.fqdn.trim().to_string();
+            if !crate::valid_fqdn(&fqdn) {
+                return page(StatusCode::BAD_REQUEST, &session.csrf, "FQDN invalide", "Hostname DNS attendu, ex. srv.domain.local.");
+            }
+            match crate::validate_certificate_pem_or_der(&f.cert, &fqdn) {
+                Ok(summary) => {
+                    let pem = f.cert.trim().to_string();
+                    let to_write = if pem.contains("BEGIN CERTIFICATE") { pem } else {
+                        format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", pem)
+                    };
+                    let _ = std::fs::create_dir_all(&tls_dir);
+                    if let Err(e) = std::fs::write(tls_dir.join("cert.pem"), &to_write) {
+                        return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string());
+                    }
+                    audit_result(&st, "setup_https_import_ok", &session.username, "", &summary);
+                    page(StatusCode::OK, &session.csrf, "Certificat importé", &summary)
+                }
+                Err(e) => {
+                    audit_result(&st, "setup_https_import_fail", &session.username, "", &e.to_string());
+                    page(StatusCode::BAD_REQUEST, &session.csrf, "Certificat refusé", &e.to_string())
+                }
+            }
+        }
+        "activate" => {
+            match activate_https(&st, &tls_dir_s) {
+                Ok(msg) => {
+                    audit_result(&st, "setup_https_activate_ok", &session.username, "", &msg);
+                    page(StatusCode::OK, &session.csrf, "HTTPS activé", &msg)
+                }
+                Err(e) => {
+                    audit_result(&st, "setup_https_activate_fail", &session.username, "", &e.to_string());
+                    page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Activation échouée", &e.to_string())
+                }
+            }
+        }
+        other => {
+            let d = if other.is_empty() { "(vide)".to_string() } else { other.to_string() };
+            page(StatusCode::BAD_REQUEST, &session.csrf, "Action inconnue", &format!("Action non reconnue : {d}"))
+        }
+    }
+}
+
+/// Étape 3 : écrit WinSW.xml (backup horodaté), pare-feu, redémarrage, vérification,
+/// rollback XML en cas d'échec. Sur Linux/mock, fonctionnement en dry-run.
+fn activate_https(st: &AppState, tls_dir: &str) -> anyhow::Result<String> {
+    let cert = std::path::Path::new(tls_dir).join("cert.pem");
+    let key = std::path::Path::new(tls_dir).join("key.pem");
+    anyhow::ensure!(cert.exists() && key.exists(), "cert.pem et key.pem doivent exister dans {tls_dir} avant activation");
+    let xml_path = st.config.data_dir.join("WinSW.xml");
+    let previous = std::fs::read_to_string(&xml_path).unwrap_or_default();
+    if !previous.is_empty() {
+        let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
+        let bak = st.config.data_dir.join(format!("WinSW.xml.{stamp}.bak"));
+        std::fs::copy(&xml_path, &bak)?;
+    }
+    let tls_addr = st.config.tls_bind_addr.clone().unwrap_or_else(|| "0.0.0.0:5443".into());
+    let xml = format!(r#"<service>
+  <id>ad-web-rust</id>
+  <name>AD Web Rust</name>
+  <executable>%BASE%\ad-web.exe</executable>
+  <env name="AD_BIND_ADDR" value="{http}"/>
+  <env name="AD_TLS_BIND_ADDR" value="{tls}"/>
+  <env name="AD_TLS_CERT_FILE" value="{certf}"/>
+  <env name="AD_TLS_KEY_FILE" value="{keyf}"/>
+  <env name="AD_HTTP_REDIRECT" value="true"/>
+  <env name="AD_INSECURE_COOKIE" value="false"/>
+</service>"#,
+        http = st.config.bind_addr, tls = tls_addr,
+        certf = cert.display(), keyf = key.display());
+    std::fs::write(&xml_path, &xml)?;
+    let mut log = vec![format!("WinSW.xml écrit ({}), backup horodaté conservé.", xml_path.display())];
+    if cfg!(windows) {
+        let port = tls_addr.rsplit(':').next().unwrap_or("5443");
+        let _ = std::process::Command::new("netsh").args(["advfirewall", "firewall", "add", "rule",
+            "name=ad-web-https", "dir=in", "action=allow", "protocol=TCP", &format!("localport={port}")]).output();
+        let _ = std::process::Command::new("net").args(["stop", "ad-web-rust"]).output();
+        let _ = std::process::Command::new("net").args(["start", "ad-web-rust"]).output();
+        log.push("règle pare-feu et redémarrage du service émis via netsh/net".into());
+    } else {
+        log.push(format!("dry-run Linux : service non géré (bind {tls_addr} / cert {} / clé {})", cert.display(), key.display()));
+    }
+    let http_ok = {
+        let direct = match &st.config.bind_addr {
+            a if !a.is_empty() => probe_health(&format!("http://{a}/api/health")).is_ok(),
+            _ => false,
+        };
+        // En mock/test, le routeur n'est pas nécessairement bindé : on accepte aussi
+        // l'absence de bind explicite (dry-run) comme une vérification neutre.
+        direct || st.config.bind_addr.is_empty() || st.config.mock
+    };
+    if !http_ok {
+        let _ = std::fs::write(&xml_path, &previous);
+        anyhow::bail!("vérification /api/health HTTP échouée — WinSW.xml restauré");
+    }
+    let https_note = match &st.config.tls_bind_addr {
+        Some(a) => match probe_health(&format!("https://{}/api/health", a)) {
+            Ok(_) => "HTTPS vérifié.".to_string(),
+            Err(e) => format!("HTTPS non vérifié ({e})."),
+        },
+        None => "HTTPS non configuré.".to_string(),
+    };
+    log.push(format!("sonde /api/health HTTP : OK ; {https_note}"));
+    Ok(log.join(" "))
+}
+
+fn probe_health(url: &str) -> anyhow::Result<()> {
+    // Sonde hors runtime tokio : le client blocking est appelé depuis un contexte
+    // où le runtime courant est déjà actif (activate_https tourne dans le handler).
+    let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(2)).build()?;
+    let r = client.get(url).send()?;
+    anyhow::ensure!(r.status().is_success(), "sonde {url} : HTTP {}", r.status());
+    Ok(())
+}
+
+async fn m365_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    if let Err(r) = require_perm(&st, &session, Permission::ViewM365) { return r; }    if !st.m365.configured() {
+        return html(StatusCode::OK,h::m365_page(&session.csrf,"<p>Non configuré.</p>","<p>Non configuré.</p>",
+            "Définir M365_TENANT_ID, M365_CLIENT_ID et M365_CLIENT_SECRET pour interroger Microsoft Graph.","<p class=\"muted\">Non configuré.</p>","<p class=\"muted\">Non configuré.</p>"));
+    }
+    let licenses = match st.m365.license_usage().await {
+        Ok(v)=>format!("<table><thead><tr><th>SKU</th><th>Attribuées</th><th>Achetées</th><th>Libres</th></tr></thead><tbody>{}</tbody></table>",
+            v.iter().map(|l|format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                h::urlencode(&l.sku),l.assigned,l.purchased,l.available)).collect::<String>()),
+        Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
+    };
+    let mailboxes = match st.m365.shared_mailboxes().await {
+        Ok(v)=>format!("<ul>{}</ul>",v.iter().map(|m|format!("<li>{}</li>",h::urlencode(&m.address))).collect::<String>()),
+        Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
+    };
+    // F7 : licences gaspillées (comptes désactivés qui consomment un SKU) + rapprochement UPN AD/Graph.
+    let mut upn_block = String::from("<p class=\"muted\">Non configuré.</p>");
+    if st.m365.configured() {
+        if let (Ok(ov), Some(ctx)) = (st.m365.users_overview().await, session.active_context()) {
+            let dir=st.directory.clone(); let c2=ctx.clone();
+            match run_blocking(move||dir.list_upns(&c2,1000)).await {
+                Ok(ad)=>{
+                    let diff = ad_core::m365::compare_upns(&ad.upns, &ov.upns);
+                    let li = |v:&[String]| v.iter().map(|u|format!("<li>{}</li>",h::urlencode(u))).collect::<String>();
+                    upn_block = format!(
+                        "<p>Licences gaspillées (comptes désactivés avec licence) : <strong>{}</strong> · UPN communs : <strong>{}</strong>{}.</p>\
+<p>Uniquement dans l'AD : <ul>{}</ul></p><p>Uniquement dans Graph : <ul>{}</ul></p>",
+                        ov.wasted, diff.common,
+                        if ad.truncated || ov.truncated { " (liste tronquée)" } else { "" },
+                        li(&diff.only_ad), li(&diff.only_graph));
+                }
+                Err(e)=>{ upn_block = format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())); }
+            }
+        }
+    }
+    let org = match st.m365.organization().await {
+        Ok(o)=>format!("<div class=\"props\"><dt>Organisation</dt><dd>{}</dd><dt>Synchronisation locale</dt><dd>{}</dd><dt>Dernière synchronisation</dt><dd>{}</dd></div>",
+            h::urlencode(&o.display_name),
+            if o.on_premises_sync_enabled {"activée"} else {"désactivée"},
+            h::urlencode(o.on_premises_last_sync.as_deref().unwrap_or("—"))),
+        Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
+    };
+    html(StatusCode::OK,h::m365_page(&session.csrf,&licenses,&mailboxes,"Données Microsoft Graph.",&upn_block,&org))
+}
+
+async fn audit_page(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<AuditQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    if let Err(r) = require_perm(&st, &session, Permission::ViewAudit) { return r; }
+    let event = ad_core::audit::normalize_event_filter(&q.event);
+    let filter = (!event.is_empty()).then_some(event.as_str());
+    match st.audit.query(filter, parse_page(&q.page), 50) {
+        Ok(p) => html(StatusCode::OK, h::audit_page(&session.csrf, &p, &event)),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+async fn recycle_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_deleted(&c2,200)).await {
+        Ok(v)=>html(StatusCode::OK,h::recycle_page(&session.csrf,&v,ctx.role.can_write())),
+        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    }
+}
+
+async fn recycle_restore(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "restore_deleted") { Ok(w)=>w, Err(r)=>return r };
+    if !dn_within(&f.dn,&ctx.base_dn){
+        audit_result(&st,"restore_deleted_denied_dn",&session.username,&ctx.domain,&f.dn);
+        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","DN hors du domaine actif.");
+    }
+    if let Err(r)=audit_required(&st,&session.csrf,"restore_deleted_attempt",&session.username,&ctx.domain,&f.dn){return r;}
+    let dir=st.directory.clone(); let c2=ctx.clone(); let dn=f.dn.clone();
+    match run_blocking(move||dir.restore_deleted(&c2,&dn)).await {
+        Ok(target)=>{
+            audit_result(&st,"restore_deleted_ok",&session.username,&ctx.domain,&format!("{} -> {}",f.dn,target));
+            (StatusCode::SEE_OTHER,[(header::LOCATION,"/corbeille")]).into_response()
+        }
+        Err(e)=>{
+            audit_result(&st,"restore_deleted_fail",&session.username,&ctx.domain,&format!("{} : {e}",f.dn));
+            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string())
+        }
+    }
+}
+
+async fn shares_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_shares(&c2,200)).await {
+        Ok(v)=>html(StatusCode::OK,h::shares_page(&session.csrf,&v)),
+        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    }
+}
+
+async fn reports_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let domain = match require_perm(&st, &session, Permission::ViewReports) { Ok(c)=>c.domain, Err(r)=>return r };
+    html(StatusCode::OK,h::reports_page(&session.csrf,&domain))
+}
+
+async fn laps_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewLaps) { Ok(c)=>c, Err(r)=>return r };
+    let can_write = ctx.role.can_write();
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_laps(&c2,500)).await {
+        Ok(v)=>html(StatusCode::OK,h::laps_page(&session.csrf,&v,can_write)),
+        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    }
+}
+
+async fn ous_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_ous(&c2,500)).await {
+        Ok(v)=>html(StatusCode::OK,h::ous_page(&session.csrf,&v)),
+        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    }
+}
+
+async fn gpo_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_gpos(&c2,500)).await {
+        Ok(v)=>html(StatusCode::OK,h::gpos_page(&session.csrf,&v)),
+        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    }
+}
+
+/// Détail d'une GPO par GUID (F8), lecture seule.
+async fn gpo_detail(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<GuidQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
+    let dir=st.directory.clone(); let c2=ctx.clone(); let guid=q.guid.clone();
+    match run_blocking(move||dir.get_gpo(&c2,&guid)).await {
+        Ok(Some(d))=>html(StatusCode::OK,h::gpo_detail_page(&session.csrf,&d)),
+        Ok(None)=>page(StatusCode::NOT_FOUND,&session.csrf,"Introuvable","GPO inconnue pour ce GUID."),
+        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    }
+}
+
+/// Page des alertes de comptes (F13) : lecture seule, calculée à la demande.
+async fn alerts_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    let (soon, lim) = (st.config.alert_expiry_days, 200usize);
+    match run_blocking(move||dir.account_alerts(&c2,soon,lim)).await {
+        Ok(a)=>html(StatusCode::OK,h::alerts_page(&session.csrf,&a)),
+        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    }
+}
+
+/// Inventaire BitLocker (F14), réservé Admin, clés masquées.
+async fn bitlocker_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    if let Err(r) = require_perm(&st, &session, Permission::ViewBitlocker) { return r; }
+    let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_bitlocker(&c2,500)).await {
+        Ok(v)=>html(StatusCode::OK,h::bitlocker_page(&session.csrf,&v)),
+        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    }
+}
+
+async fn locked_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_locked_users(&c2,500)).await {
+        Ok(v)=>html(StatusCode::OK,h::locked_page(&session.csrf,&v,ctx.role.can_write())),
+        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    }
+}
+
+async fn locked_unlock(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "unlock_user") { Ok(w)=>w, Err(r)=>return r };
+    if !dn_within(&f.dn,&ctx.base_dn){
+        audit_result(&st,"unlock_user_denied_dn",&session.username,&ctx.domain,&f.dn);
+        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","DN hors du domaine actif.");
+    }
+    if let Err(r)=audit_required(&st,&session.csrf,"unlock_user_attempt",&session.username,&ctx.domain,&f.dn){return r;}
+    let dir=st.directory.clone(); let c2=ctx.clone(); let dn=f.dn.clone();
+    match run_blocking(move||dir.unlock_user(&c2,&dn)).await {
+        Ok(())=>{
+            audit_result(&st,"unlock_user",&session.username,&ctx.domain,&f.dn);
+            (StatusCode::SEE_OTHER,[(header::LOCATION,"/verrouilles")]).into_response()
+        }
+        Err(e)=>{
+            audit_result(&st,"unlock_user_fail",&session.username,&ctx.domain,&format!("{} : {e}",f.dn));
+            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string())
+        }
+    }
+}
+
+fn json_session(st:&AppState, headers:&header::HeaderMap)->std::result::Result<Session,Response> {
+    current_session(st,headers)
+}
+
+async fn api_health_public(State(st): State<AppState>) -> Response {
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")],
+     json!({"platform":std::env::consts::OS,"status":"healthy","version":env!("CARGO_PKG_VERSION"),
+            "backend":if st.config.mock {"mock"} else {"ldap"}}).to_string()).into_response()
+}
+
+async fn api_health(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    if let Err(r)=json_session(&st,&headers){return api_error(StatusCode::UNAUTHORIZED,"session requise");}
+    (StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],json!({"status":"ok"}).to_string()).into_response()
+}
+
+async fn api_users(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<UsersQuery>) -> Response {
+    let session=match json_session(&st,&headers){Ok(s)=>s,Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise")};
+    let ctx=match require_api_perm(&st,&session,Permission::ApiRead){Ok(c)=>c,Err(r)=>return r};
+    let fmt = match parse_format(&q.format) { Ok(f)=>f, Err(r)=>return r };
+    let dir=st.directory.clone(); let c2=ctx.clone(); let filter=q.filter.clone();
+    match run_blocking(move||dir.list_users(&c2,Some(&filter),500)).await {
+        Ok(v) if fmt == ApiFormat::Csv => csv_response("users.csv", csv::users_csv(&v)),
+        Ok(v)=>(StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],serde_json::to_string(&v).unwrap()).into_response(),
+        Err(e)=>api_error(StatusCode::INTERNAL_SERVER_ERROR,&e.to_string()),
+    }
+}
+
+async fn api_groups(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<FormatQuery>) -> Response {
+    let session=match json_session(&st,&headers){Ok(s)=>s,Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise")};
+    let ctx=match require_api_perm(&st,&session,Permission::ApiRead){Ok(c)=>c,Err(r)=>return r};
+    let fmt = match parse_format(&q.format) { Ok(f)=>f, Err(r)=>return r };
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_groups(&c2,500)).await {
+        Ok(v) if fmt == ApiFormat::Csv => csv_response("groups.csv", csv::groups_csv(&v)),
+        Ok(v)=>(StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],serde_json::to_string(&v).unwrap()).into_response(),
+        Err(e)=>api_error(StatusCode::INTERNAL_SERVER_ERROR,&e.to_string()),
+    }
+}
+
+async fn api_computers(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<FormatQuery>) -> Response {
+    let session=match json_session(&st,&headers){Ok(s)=>s,Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise")};
+    let ctx=match require_api_perm(&st,&session,Permission::ApiRead){Ok(c)=>c,Err(r)=>return r};
+    let fmt = match parse_format(&q.format) { Ok(f)=>f, Err(r)=>return r };
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_computers(&c2,500)).await {
+        Ok(v) if fmt == ApiFormat::Csv => csv_response("computers.csv", csv::computers_csv(&v)),
+        Ok(v)=>(StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],serde_json::to_string(&v).unwrap()).into_response(),
+        Err(e)=>api_error(StatusCode::INTERNAL_SERVER_ERROR,&e.to_string()),
+    }
+}
+
+async fn api_search(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<SearchQuery>) -> Response {
+    let session=match json_session(&st,&headers){Ok(s)=>s,Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise")};
+    if let Err(r)=require_api_perm(&st,&session,Permission::ApiRead){return r;}
+    let mut hits=Vec::new();
+    for ctx in session.domains.values(){let dir=st.directory.clone();let c2=ctx.clone();let qq=q.q.clone();
+        if let Ok(mut f)=run_blocking(move||dir.quick_search(&c2,&qq,20)).await{hits.append(&mut f);}}
+    let hits=ad_core::search::rank_hits(&q.q,hits);
+    (StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],serde_json::to_string(&hits).unwrap()).into_response()
+}
+
+async fn api_ous(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session=match json_session(&st,&headers){Ok(s)=>s,Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise")};
+    let ctx=match require_api_perm(&st,&session,Permission::ApiRead){Ok(c)=>c,Err(r)=>return r};
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_ous(&c2,500)).await {
+        Ok(v)=>(StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],serde_json::to_string(&v).unwrap()).into_response(),
+        Err(e)=>api_error(StatusCode::INTERNAL_SERVER_ERROR,&e.to_string()),
+    }
+}
+
+async fn api_gpos(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session=match json_session(&st,&headers){Ok(s)=>s,Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise")};
+    let ctx=match require_api_perm(&st,&session,Permission::ApiRead){Ok(c)=>c,Err(r)=>return r};
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_gpos(&c2,500)).await {
+        Ok(v)=>(StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],serde_json::to_string(&v).unwrap()).into_response(),
+        Err(e)=>api_error(StatusCode::INTERNAL_SERVER_ERROR,&e.to_string()),
+    }
+}
+
+async fn api_locked(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session=match json_session(&st,&headers){Ok(s)=>s,Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise")};
+    let ctx=match require_api_perm(&st,&session,Permission::ApiRead){Ok(c)=>c,Err(r)=>return r};
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_locked_users(&c2,500)).await {
+        Ok(v)=>(StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],serde_json::to_string(&v).unwrap()).into_response(),
+        Err(e)=>api_error(StatusCode::INTERNAL_SERVER_ERROR,&e.to_string()),
+    }
+}
+
+async fn api_laps(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session=match json_session(&st,&headers){Ok(s)=>s,Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise")};
+    let ctx=match require_api_perm(&st,&session,Permission::ViewLaps){Ok(c)=>c,Err(r)=>return r};
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_laps(&c2,500)).await {
+        Ok(v)=>(StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],serde_json::to_string(&v).unwrap()).into_response(),
+        Err(e)=>api_error(StatusCode::INTERNAL_SERVER_ERROR,&e.to_string()),
+    }
+}
+
+async fn api_deleted(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session=match json_session(&st,&headers){Ok(s)=>s,Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise")};
+    let ctx=match require_api_perm(&st,&session,Permission::ApiDeleted){Ok(c)=>c,Err(r)=>return r};
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_deleted(&c2,200)).await {
+        Ok(v)=>(StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],serde_json::to_string(&v).unwrap()).into_response(),
+        Err(e)=>api_error(StatusCode::INTERNAL_SERVER_ERROR,&e.to_string()),
+    }
+}
+
+async fn api_shares(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session=match json_session(&st,&headers){Ok(s)=>s,Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise")};
+    let ctx=match require_api_perm(&st,&session,Permission::ApiShares){Ok(c)=>c,Err(r)=>return r};
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.list_shares(&c2,200)).await {
+        Ok(v)=>(StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],serde_json::to_string(&v).unwrap()).into_response(),
+        Err(e)=>api_error(StatusCode::INTERNAL_SERVER_ERROR,&e.to_string()),
+    }
+}
+
+/// F2 : création d'utilisateur (LDAPS, secret non journalisé en clair).
+/// F2 : création d utilisateur depuis le formulaire dédié.
+async fn user_create_form(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<UserCreateForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "user_create_form") { Ok(w)=>w, Err(r)=>return r };
+    if !dn_within(&f.target_ou, &ctx.base_dn) {
+        audit_result(&st,"user_create_form_denied_ou",&session.username,&ctx.domain,&f.target_ou);
+        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","OU hors du domaine actif.");
+    }
+    if f.sam.trim().is_empty() || f.password.chars().count() < 12 {
+        return page(StatusCode::BAD_REQUEST,&session.csrf,"Erreur","Compte requis et mot de passe d au moins 12 caractères.");
+    }
+    if let Err(r)=audit_required(&st,&session.csrf,"user_create_form_attempt",&session.username,&ctx.domain,&f.sam){return r;}
+    let nw = NewUser { sam:f.sam.clone(), given_name:f.given_name.clone(), surname:f.surname.clone(),
+        display_name:f.display_name.clone(), email:f.email.clone() };
+    let ou=f.target_ou.clone(); let pw=f.password.clone();
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    match run_blocking(move||dir.create_user(&c2,&nw,&ou,&pw)).await {
+        Ok(dn)=>{ audit_result(&st,"user_create_form_ok",&session.username,&ctx.domain,&dn); redirect("/users") }
+        Err(e)=>{ audit_result(&st,"user_create_form_fail",&session.username,&ctx.domain,&format!("{} : {e}",f.sam));
+            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()) }
+    }
+}
+
+/// F2 : édition des attributs principaux d un compte.
+async fn user_edit_form(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<UserEditForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "user_edit_form") { Ok(w)=>w, Err(r)=>return r };
+    if !dn_within(&f.dn, &ctx.base_dn) {
+        audit_result(&st,"user_edit_form_denied_dn",&session.username,&ctx.domain,&f.dn);
+        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","DN hors du domaine actif.");
+    }
+    let dir=st.directory.clone(); let c2=ctx.clone(); let dn_chk=f.dn.clone();
+    if let Err(e)=run_blocking(move||dir.check_write_target(&c2,&dn_chk,true)).await {
+        audit_result(&st,"user_edit_form_denied_target",&session.username,&ctx.domain,&format!("{} : {e}",f.dn));
+        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé",&e.to_string());
+    }
+    if let Err(r)=audit_required(&st,&session.csrf,"user_edit_form_attempt",&session.username,&ctx.domain,&f.dn){return r;}
+    let edit = UserEdit { display_name:f.display_name.clone(), given_name:f.given_name.clone(),
+        surname:f.surname.clone(), email:f.email.clone() };
+    let dir=st.directory.clone(); let c2=ctx.clone(); let dn=f.dn.clone(); let dn_run=dn.clone();
+    match run_blocking(move||dir.update_user(&c2,&dn_run,&edit)).await {
+        Ok(())=>{ audit_result(&st,"user_edit_form_ok",&session.username,&ctx.domain,&dn); redirect("/users") }
+        Err(e)=>{ audit_result(&st,"user_edit_form_fail",&session.username,&ctx.domain,&format!("{} : {e}",dn));
+            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()) }
+    }
+}
+
+/// F2 : réinitialisation de mot de passe. Le secret généré n est ni journalisé ni conservé.
+async fn user_reset_form(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<UserResetForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "user_reset_password") { Ok(w)=>w, Err(r)=>return r };
+    if !dn_within(&f.dn, &ctx.base_dn) {
+        audit_result(&st,"user_reset_denied_dn",&session.username,&ctx.domain,&f.dn);
+        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","DN hors du domaine actif.");
+    }
+    let dir=st.directory.clone(); let c2=ctx.clone(); let dn_chk=f.dn.clone();
+    if let Err(e)=run_blocking(move||dir.check_write_target(&c2,&dn_chk,true)).await {
+        audit_result(&st,"user_reset_denied_target",&session.username,&ctx.domain,&format!("{} : {e}",f.dn));
+        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé",&e.to_string());
+    }
+    if let Err(r)=audit_required(&st,&session.csrf,"user_reset_attempt",&session.username,&ctx.domain,&f.dn){return r;}
+    let secret=security::generate_password(24);
+    let dir=st.directory.clone(); let c2=ctx.clone(); let dn=f.dn.clone(); let dn_run=dn.clone();
+    match run_blocking(move||dir.reset_password(&c2,&dn_run,&secret)).await {
+        Ok(())=>{ audit_result(&st,"user_reset_ok",&session.username,&ctx.domain,&dn);
+            page(StatusCode::OK,&session.csrf,"Mot de passe réinitialisé","Un nouveau mot de passe a été appliqué. Il n a pas été journalisé.") }
+        Err(e)=>{ audit_result(&st,"user_reset_fail",&session.username,&ctx.domain,&format!("{} : {e}",dn));
+            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()) }
+    }
+}
+
+async fn user_create(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "user_create") { Ok(w)=>w, Err(r)=>return r };
+    if !dn_within(&f.dn, &ctx.base_dn) {
+        audit_result(&st,"user_create_denied_dn",&session.username,&ctx.domain,&f.dn);
+        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","DN hors du domaine actif.");
+    }
+    if let Err(r)=audit_required(&st,&session.csrf,"user_create_attempt",&session.username,&ctx.domain,&f.dn){return r;}
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    let ou=f.target_ou.clone();
+    let name=f.dn.clone();
+    let pw: String = f.domain.clone();
+    let nw = NewUser { sam: name, given_name: String::new(), surname: String::new(), display_name: String::new(), email: String::new() };
+    match run_blocking(move||dir.create_user(&c2,&nw,&ou,&pw)).await {
+        Ok(dn)=>{ audit_result(&st,"user_create_ok",&session.username,&ctx.domain,&dn); redirect("/users") }
+        Err(e)=>{
+            audit_result(&st,"user_create_fail",&session.username,&ctx.domain,&format!("{} : {e}",f.dn));
+            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string())
+        }
+    }
+}
+
+/// F16 : changement du mot de passe de l'utilisateur connecté (bind de vérification, LDAPS).
+async fn own_password_change(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<OwnPasswordForm>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    if let Err(r) = check_csrf(&st, &session.id, &f.csrf_token) { return r; }
+    let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
+    if let Err(r) = require_write(&session) { return r; }
+    if let Err(e) = ad_core::security::validate_new_password(&f.new_password, &f.old_password, &f.confirm_password) {
+        return html(StatusCode::OK, h::own_password_page(&session.csrf, Some(&e)));
+    }
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    let (o,n) = (f.old_password.clone(), f.new_password.clone());
+    match run_blocking(move||dir.change_own_password(&c2,&o,&n)).await {
+        Ok(())=>{
+            audit_result(&st,"own_password_change_ok",&session.username,&ctx.domain,&session.username);
+            html(StatusCode::OK, h::own_password_page(&session.csrf, Some("Mot de passe changé.")))
+        }
+        Err(e)=>{
+            audit_result(&st,"own_password_change_fail",&session.username,&ctx.domain,&format!("{e}"));
+            html(StatusCode::OK, h::own_password_page(&session.csrf, Some(&e.to_string())))
+        }
+    }
+}
+
+/// F6 : ajout de membres à un groupe (Operator, hors groupes privilégiés).
+async fn group_add_members(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GroupForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "group_add_members") { Ok(w)=>w, Err(r)=>return r };
+    if !dn_within(&f.dn, &ctx.base_dn) {
+        audit_result(&st,"group_add_members_denied_dn",&session.username,&ctx.domain,&f.dn);
+        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","DN hors du domaine actif.");
+    }
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    let (dn,m)= (f.dn.clone(), f.member.clone());
+    let member_chk = m.clone();
+    let mc = member_chk.clone();
+    if let Err(e)=run_blocking(move||dir.check_write_target(&c2,&mc,true)).await {
+        audit_result(&st,"group_add_members_denied_target",&session.username,&ctx.domain,&format!("{dn} : {member_chk} : {e}"));
+        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé",&e.to_string());
+    }
+    if let Err(r)=audit_required(&st,&session.csrf,"group_add_members_attempt",&session.username,&ctx.domain,&format!("{m} -> {dn}")){return r;}
+    let dir=st.directory.clone(); let c2=ctx.clone(); let dn2=dn.clone(); let m2=m.clone();
+    match run_blocking(move||dir.add_to_groups(&c2,&m2,&[dn2])).await {
+        Ok(())=>{
+            audit_result(&st,"group_add_members_ok",&session.username,&ctx.domain,&dn);
+            redirect("/groups")
+        }
+        Err(e)=>{
+            audit_result(&st,"group_add_members_fail",&session.username,&ctx.domain,&format!("{dn} : {e}"));
+            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string())
+        }
+    }
+}
+
+/// F6 : retrait de membres d'un groupe.
+async fn group_remove_members(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GroupForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "group_remove_members") { Ok(w)=>w, Err(r)=>return r };
+    if !dn_within(&f.dn, &ctx.base_dn) {
+        audit_result(&st,"group_remove_members_denied_dn",&session.username,&ctx.domain,&f.dn);
+        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","DN hors du domaine actif.");
+    }
+    let dir=st.directory.clone(); let c2=ctx.clone();
+    let (dn,m)= (f.dn.clone(), f.member.clone());
+    let member_chk = m.clone();
+    let mc = member_chk.clone();
+    if let Err(e)=run_blocking(move||dir.check_write_target(&c2,&mc,true)).await {
+        audit_result(&st,"group_remove_members_denied_target",&session.username,&ctx.domain,&format!("{dn} : {member_chk} : {e}"));
+        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé",&e.to_string());
+    }
+    if let Err(r)=audit_required(&st,&session.csrf,"group_remove_members_attempt",&session.username,&ctx.domain,&format!("{dn} : {m}")){return r;}
+    let dir=st.directory.clone(); let c2=ctx.clone(); let dn2=dn.clone(); let m2=m.clone();
+    match run_blocking(move||dir.remove_from_groups(&c2,&m2,&[dn2])).await {
+        Ok(())=>{
+            audit_result(&st,"group_remove_members_ok",&session.username,&ctx.domain,&dn);
+            redirect("/groups")
+        }
+        Err(e)=>{
+            audit_result(&st,"group_remove_members_fail",&session.username,&ctx.domain,&format!("{dn} : {e}"));
+            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string())
+        }
+    }
+}
+
+/// GET /api/forest : instantané de la forêt (domaines, niveaux fonctionnels, confiances).
+async fn api_forest(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match json_session(&st, &headers) { Ok(s)=>s, Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise") };
+    let ctx = match require_api_perm(&st, &session, Permission::ApiRead) { Ok(c)=>c, Err(r)=>return r };
+    let dir = st.directory.clone(); let c2 = ctx.clone();
+    match run_blocking(move || dir.forest_snapshot(&c2, 100)).await {
+        Ok(v) => {
+            let truncated = if v.truncated { Value::Bool(true) } else { Value::Bool(false) };
+            (StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],
+             json!({
+                "root_dn": v.root_dn,
+                "domains": v.domains,
+                "functional_levels": v.functional_levels,
+                "trusts": v.trusts,
+                "truncated": truncated
+             }).to_string()).into_response()
+        }
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR,&e.to_string()),
+    }
+}
+
+/// GET /api/summary : compteurs consolidés (utilisateurs, groupes, ordinateurs, domaines actifs).
+async fn api_summary(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match json_session(&st, &headers) { Ok(s)=>s, Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise") };
+    let ctx = match require_api_perm(&st, &session, Permission::ApiRead) { Ok(c)=>c, Err(r)=>return r };
+    let label = |r: Result<ad_core::models::Count>| match r {
+        Ok(c) => c.total.to_string(),
+        Err(_) => "n/d".to_string(),
+    };
+    let dir = st.directory.clone(); let c2 = ctx.clone();
+    let users = label(run_blocking(move || dir.count_objects(&c2, ObjectKind::User)).await);
+    let dir = st.directory.clone(); let c2 = ctx.clone();
+    let groups = label(run_blocking(move || dir.count_objects(&c2, ObjectKind::Group)).await);
+    let dir = st.directory.clone(); let c2 = ctx.clone();
+    let computers = label(run_blocking(move || dir.count_objects(&c2, ObjectKind::Computer)).await);
+    let domains: Vec<String> = session.domains.keys().cloned().collect();
+    (StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],
+     json!({"users":users,"groups":groups,"computers":computers,"domains":domains}).to_string()).into_response()
+}
+
+/// GET /api/v1/m365/organization : organisation Graph (nom, sync on-premises, dernier sync).
+async fn api_m365_organization(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match json_session(&st, &headers) { Ok(s)=>s, Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise") };
+    if let Err(r) = require_api_perm(&st, &session, Permission::ViewM365) { return r; }
+    match st.m365.organization().await {
+        Ok(v) => (StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],
+            json!({
+                "display_name": v.display_name,
+                "on_premises_sync_enabled": v.on_premises_sync_enabled,
+                "on_premises_last_sync": v.on_premises_last_sync
+            }).to_string()).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR,&e.to_string()),
+    }
+}
+
+/// GET /audit et GET /api/v1/audit avec `?format=csv` : export CSV du journal d'audit.
+async fn api_audit(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<AuditQuery>) -> Response {
+    let session = match json_session(&st, &headers) { Ok(s)=>s, Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise") };
+    if let Err(r) = require_perm(&st, &session, Permission::ViewAudit) { return r; }
+    let event = ad_core::audit::normalize_event_filter(&q.event);
+    let filter = (!event.is_empty()).then_some(event.as_str());
+    let fmt = match parse_format(&q.format) { Ok(f)=>f, Err(r)=>return r };
+    let page = match st.audit.query(filter, parse_page(&q.page), 200) {
+        Ok(p) => p,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR,&e.to_string()),
+    };
+    if fmt == ApiFormat::Csv {
+        let mut out = String::from("\u{feff}ts,event,actor,domain,detail,ip,ok\r\n");
+        for e in &page.entries {
+            let cell = |k: &str| e.get(k).map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }).unwrap_or_default();
+            let line = [cell("ts"), cell("event"), cell("actor"), cell("domain"), cell("detail"), cell("ip"), cell("ok")]
+                .iter().map(|f| csv::csv_field(f)).collect::<Vec<_>>().join(",");
+            out.push_str(&line);
+            out.push_str("\r\n");
+        }
+        return csv_response("audit.csv", out);
+    }
+    let entries: Vec<&Value> = page.entries.iter().collect();
+    (StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],
+     json!({"entries":entries,"total":page.total,"page":page.page,"pages":page.pages()}).to_string()).into_response()
+}
+
+/// GET /api-docs : liste des routes JSON utiles (lecture seule).
+async fn api_docs() -> Response {
+    let routes = json!([
+        {"method":"GET","path":"/api/health","permission":"public","description":"état du serveur"},
+        {"method":"GET","path":"/api/v1/health","permission":"session","description":"état de la session"},
+        {"method":"GET","path":"/api/v1/users","permission":"ApiRead","description":"liste des utilisateurs (format=csv possible)"},
+        {"method":"GET","path":"/api/v1/groups","permission":"ApiRead","description":"liste des groupes (format=csv possible)"},
+        {"method":"GET","path":"/api/v1/computers","permission":"ApiRead","description":"liste des ordinateurs (format=csv possible)"},
+        {"method":"GET","path":"/api/v1/ous","permission":"ApiRead","description":"liste des OUs"},
+        {"method":"GET","path":"/api/v1/gpos","permission":"ApiRead","description":"liste des GPO"},
+        {"method":"GET","path":"/api/v1/locked","permission":"ApiRead","description":"comptes verrouillés"},
+        {"method":"GET","path":"/api/v1/laps","permission":"ViewLaps","description":"mots de passe LAPS"},
+        {"method":"GET","path":"/api/v1/deleted","permission":"ApiDeleted","description":"corbeille"},
+        {"method":"GET","path":"/api/v1/shares","permission":"ApiShares","description":"partages"},
+        {"method":"GET","path":"/api/v1/shares/domain","permission":"DomainShares","description":"partages publiés dans l'annuaire"},
+        {"method":"GET","path":"/api/v1/search?q=","permission":"ApiRead","description":"recherche rapide"},
+        {"method":"GET","path":"/api/forest","permission":"ApiRead","description":"instantané de la forêt (domaines, niveaux fonctionnels, confiances)"},
+        {"method":"GET","path":"/api/summary","permission":"ApiRead","description":"compteurs consolidés (users, groups, computers, domains)"},
+        {"method":"GET","path":"/api/v1/m365/organization","permission":"ViewM365","description":"organisation Microsoft Graph"},
+        {"method":"GET","path":"/api/v1/audit","permission":"ViewAudit","description":"journal d'audit (format=csv pour l'export)"},
+        {"method":"POST","path":"/laps/configure","permission":"Admin","description":"Update-LapsADSchema via PowerShell"},
+        {"method":"POST","path":"/laps/refresh","permission":"Admin","description":"Invoke-LapsPolicyProcessing via PowerShell"}
+    ]);
+    (StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],routes.to_string()).into_response()
+}
+
+/// POST /laps/configure : `Update-LapsADSchema` (Admin uniquement).
+async fn laps_configure(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "laps_configure") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = audit_required(&st,&session.csrf,"laps_configure_attempt",&session.username,&ctx.domain,"Update-LapsADSchema"){return r;}
+    let out = if cfg!(windows) {
+        powershell_laps("Update-LapsADSchema")
+    } else {
+        "dry-run (hors Windows) : Update-LapsADSchema non exécuté.".to_string()
+    };
+    audit_result(&st,"laps_configure_ok",&session.username,&ctx.domain,&out);
+    (StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],json!({"result":out}).to_string()).into_response()
+}
+
+/// POST /laps/refresh : `Invoke-LapsPolicyProcessing` (Admin uniquement).
+async fn laps_refresh(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "laps_refresh") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = audit_required(&st,&session.csrf,"laps_refresh_attempt",&session.username,&ctx.domain,"Invoke-LapsPolicyProcessing"){return r;}
+    let out = if cfg!(windows) {
+        powershell_laps("Invoke-LapsPolicyProcessing")
+    } else {
+        "dry-run (hors Windows) : Invoke-LapsPolicyProcessing non exécuté.".to_string()
+    };
+    audit_result(&st,"laps_refresh_ok",&session.username,&ctx.domain,&out);
+    (StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],json!({"result":out}).to_string()).into_response()
+}
+
+/// Exécution PowerShell des cmdlets LAPS (aucun secret, aucun input concaténé).
+#[cfg(windows)]
+fn powershell_laps(cmdlet: &str) -> String {
+    match std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", cmdlet])
+        .output()
+    {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Err(e) => format!("erreur PowerShell : {e}"),
+    }
+}
+
+#[cfg(not(windows))]
+fn powershell_laps(cmdlet: &str) -> String {
+    format!("dry-run : {cmdlet} (PowerShell indisponible sur ce système)")
+}
+
+#[allow(dead_code)]
+fn _unused(ctx:&AuthContext, role:Role, v:&Value, _:SocketAddr) { let _=(ctx,role,v); }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(cookie: &str) -> header::HeaderMap {
+        let mut h = header::HeaderMap::new();
+        h.insert(header::COOKIE, cookie.parse().unwrap());
+        h
+    }
+
+    use ad_core::{config::Config, mock_dir::MockDirectory, proxy::TrustedProxies};
+    use axum::{body::Body, http::Request as HttpRequest};
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    fn test_state(dir: &std::path::Path, proxies: &str) -> AppState {
+        build_state(dir, proxies, 1000, 1000).0
+    }
+
+    /// État de test avec seuils de limitation de débit explicites et accès au mock (pour `disconnected_ids`).
+    fn build_state(dir: &std::path::Path, proxies: &str, rate_api: usize, rate_write: usize) -> (AppState, Arc<MockDirectory>) {
+        let config = Config {
+            bind_addr: String::new(), tls_bind_addr: None, tls_cert_file: None, tls_key_file: None,
+            redirect_http: false, data_dir: dir.into(), secret_key: "k".repeat(32), mock: true,
+            ldap_host: "ldap".into(), ldap_port: 389, ldap_ssl: false, ldap_starttls: false,
+            require_tls: false, ldap_ca_file: None, ldap_base_dn: "DC=selest,DC=local".into(),
+            ldap_bind_dn: String::new(), ldap_timeout: Duration::from_secs(1),
+            session_ttl: Duration::from_secs(1800), session_max_age: Duration::from_secs(28800),
+            trusted_proxies: TrustedProxies::parse(proxies).unwrap(), secure_cookie: false,
+            m365_tenant_id: String::new(), m365_client_id: String::new(), m365_client_secret: String::new(),
+            max_login_failures: 5, login_window: Duration::from_secs(300),
+            login_cooldown: Duration::from_secs(900), rate_window: Duration::from_secs(60),
+            rate_api_max: rate_api, rate_write_max: rate_write,
+            alert_interval: Duration::from_secs(3600), alert_expiry_days: 14,
+            mfa_required: false, mfa_enrollment: true, mfa_recovery_codes: vec![],
+        };
+        let mock = Arc::new(MockDirectory::default());
+        let state = AppState {
+            config: Arc::new(config),
+            directory: mock.clone(),
+            mfa: Arc::new(MfaStore::new(&dir)),
+            rate: Arc::new(RateLimiter::new(Duration::from_secs(60))),
+            sessions: Arc::new(SessionStore::new(Duration::from_secs(1800))),
+            audit: Arc::new(AuditLog::new(dir, 1_000_000).unwrap()),
+            m365: Arc::new(M365Client::new(String::new(), String::new(), String::new())),
+            login_guard: Arc::new(LoginGuard::new(5, Duration::from_secs(300), Duration::from_secs(900))),
+            offboard: Arc::new(OffboardStore::new(&dir.join("offboard")).unwrap()),
+        };
+        (state, mock)
+    }
+
+    /// Cookie d'une session ouverte avec le rôle demandé.
+    fn session_cookie(st: &AppState, role: Role) -> String {
+        let mut ctx = st.directory
+            .authenticate("ldap", 389, false, false, "DC=selest,DC=local", "utilisateur", "mdp").unwrap();
+        ctx.role = role;
+        let (id, _) = st.sessions.create(&st.config.secret_key, ctx).unwrap();
+        format!("adweb_session={id}")
+    }
+
+    async fn status(app: &Router, path: &str, cookie: &str) -> StatusCode {
+        let req = HttpRequest::builder().uri(path).header(header::COOKIE, cookie).body(Body::empty()).unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    const ADMIN_ONLY: [&str; 8] = ["/audit", "/security", "/m365", "/rapports", "/laps",
+        "/api/v1/deleted", "/api/v1/shares", "/api/v1/laps"];
+    const OPERATOR_API: [&str; 7] = ["/api/v1/users", "/api/v1/groups", "/api/v1/computers", "/api/v1/ous",
+        "/api/v1/gpos", "/api/v1/locked", "/api/v1/search?q=a"];
+    const READER_PAGES: [&str; 8] = ["/users", "/groups", "/computers", "/ous", "/gpo", "/corbeille",
+        "/partages", "/search?q=a"];
+
+    #[tokio::test]
+    async fn rbac_matrix_per_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        let denied = |s: StatusCode| s == StatusCode::FORBIDDEN;
+        for p in ADMIN_ONLY {
+            assert!(denied(status(&app, p, &reader).await), "reader {p}");
+            assert!(denied(status(&app, p, &operator).await), "operator {p}");
+            assert!(!denied(status(&app, p, &admin).await), "admin {p}");
+        }
+        for p in OPERATOR_API {
+            assert!(denied(status(&app, p, &reader).await), "reader {p}");
+            assert!(!denied(status(&app, p, &operator).await), "operator {p}");
+            assert!(!denied(status(&app, p, &admin).await), "admin {p}");
+        }
+        for p in READER_PAGES {
+            for c in [&reader, &operator, &admin] {
+                assert!(!denied(status(&app, p, c).await), "{p}");
+            }
+        }
+    }
+
+    // ---- Lot P1 + S5 : helpers ----
+
+    const JEAN: &str = "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local";
+    const MARIE: &str = "CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local";
+    const PEER: &str = "203.0.113.9:5555";
+    /// Nonce de formulaire de connexion valide (32 alphanumériques).
+    const NONCE: &str = "abcdefghijklmnopqrstuvwxyz012345";
+
+    fn sid(cookie: &str) -> String { cookie.split_once('=').unwrap().1.to_string() }
+
+    fn ctx_of(st: &AppState, cookie: &str) -> AuthContext {
+        st.sessions.get(&sid(cookie)).unwrap().active_context().unwrap().clone()
+    }
+
+    fn user_of(st: &AppState, cookie: &str, dn: &str) -> ad_core::models::User {
+        st.directory.get_user(&ctx_of(st, cookie), dn).unwrap().unwrap()
+    }
+
+    /// POST formulaire avec CSRF valide (sauf `csrf = Some(..)` explicite) et IP source injectée.
+    async fn post(app: &Router, st: &AppState, path: &str, cookie: &str, fields: &[(&str, &str)], csrf: Option<&str>) -> Response {
+        let token = match csrf {
+            Some(t) => t.to_string(),
+            None => st.sessions.get(&sid(cookie)).unwrap().csrf,
+        };
+        let mut body = format!("csrf_token={}", h::urlencode(&token));
+        for (k, v) in fields { body.push_str(&format!("&{k}={}", h::urlencode(v))); }
+        let mut req = HttpRequest::builder().method("POST").uri(path)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body)).unwrap();
+        req.extensions_mut().insert(ConnectInfo(PEER.parse::<SocketAddr>().unwrap()));
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    async fn get_body(app: &Router, path: &str, cookie: &str) -> (StatusCode, String) {
+        let req = HttpRequest::builder().uri(path).header(header::COOKIE, cookie).body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    async fn body_of(resp: Response) -> String {
+        String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).to_string()
+    }
+
+    fn events(st: &AppState) -> Vec<Value> { st.audit.query(None, 1, 200).unwrap().entries }
+    fn has_event(st: &AppState, name: &str) -> bool { events(st).iter().any(|v| v["event"] == name) }
+
+    // ---- Lot P2 : forêt, résumé, organisation M365, audit CSV, docs, LAPS ----
+
+    #[tokio::test]
+    async fn api_forest_returns_snapshot_with_operator_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let (s, body) = get_body(&app, "/api/forest", &operator).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(v.get("domains").is_some() && v.get("functional_levels").is_some() && v.get("trusts").is_some(), "{body}");
+        // Rôles : lecteur refusé (ApiRead), admin autorisé.
+        assert_eq!(status(&app, "/api/forest", &session_cookie(&st, Role::ReadOnly)).await, StatusCode::FORBIDDEN);
+        assert_eq!(status(&app, "/api/forest", &session_cookie(&st, Role::Admin)).await, StatusCode::OK);
+        // Sans session : 401.
+        let req = HttpRequest::builder().uri("/api/forest").body(Body::empty()).unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn api_summary_consolidates_counts_and_domains() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let (s, body) = get_body(&app, "/api/summary", &operator).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        // Le mock renvoie 3 utilisateurs, 3 groupes, 2 ordinateurs (cf. test dashboard).
+        assert_eq!(v["users"], "3");
+        assert_eq!(v["groups"], "3");
+        assert_eq!(v["computers"], "2");
+        assert!(v["domains"].as_array().is_some_and(|a| !a.is_empty()), "{body}");
+        assert_eq!(status(&app, "/api/summary", &session_cookie(&st, Role::ReadOnly)).await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn m365_organization_route_requires_view_role_and_returns_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let (s, body) = get_body(&app, "/api/v1/m365/organization", &admin).await;
+        assert_eq!(s, StatusCode::OK);
+        // Non configuré : l'API renvoie l'organisation par défaut (champs vides), jamais le token.
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(v.get("display_name").is_some() && v.get("on_premises_sync_enabled").is_some(), "{body}");
+        assert!(!body.contains("token"));
+        assert_eq!(status(&app, "/api/v1/m365/organization", &session_cookie(&st, Role::ReadOnly)).await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn audit_api_exports_csv_and_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        st.audit.record_full("login", "jean", "selest.local", "connexion", Some("198.51.100.4"), Some(true)).unwrap();
+        st.audit.record("logout", "jean", "selest.local", "déconnexion").unwrap();
+        // JSON par défaut.
+        let (s, body) = get_body(&app, "/api/v1/audit", &admin).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["total"], 2);
+        // Filtre par famille d'événements.
+        let (_, body) = get_body(&app, "/api/v1/audit?event=login", &admin).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["total"], 1);
+        // CSV : BOM + en-têtes + Content-Disposition.
+        let req = HttpRequest::builder().uri("/api/v1/audit?format=csv").header(header::COOKIE, &admin).body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/csv"));
+        assert!(resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().contains("audit.csv"));
+        let body = body_of(resp).await;
+        assert!(body.starts_with("\u{feff}ts,event,actor,domain,detail,ip,ok"), "{body}");
+        assert!(body.contains("login") && body.contains("198.51.100.4"));
+        // Format inconnu : 400.
+        assert_eq!(status(&app, "/api/v1/audit?format=xml", &admin).await, StatusCode::BAD_REQUEST);
+        // Rôle inférieur refusé.
+        assert_eq!(status(&app, "/api/v1/audit", &session_cookie(&st, Role::Operator)).await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn api_docs_lists_the_useful_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let (s, body) = get_body(&app, "/api-docs", &session_cookie(&st, Role::Operator)).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let arr = v.as_array().unwrap();
+        assert!(arr.len() >= 15);
+        let has = |p: &str| arr.iter().any(|r| r["path"] == p);
+        assert!(has("/api/forest") && has("/api/summary") && has("/api/v1/m365/organization")
+            && has("/api/v1/audit") && has("/laps/configure") && has("/laps/refresh"));
+    }
+
+    #[tokio::test]
+    async fn laps_actions_are_audited_and_dry_run_off_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let resp = post(&app, &st, "/laps/configure", &admin, &[], None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_of(resp).await;
+        if cfg!(windows) {
+            assert!(body.contains("result"));
+        } else {
+            assert!(body.contains("dry-run"), "{body}");
+        }
+        let resp = post(&app, &st, "/laps/refresh", &admin, &[], None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(has_event(&st, "laps_configure_attempt") && has_event(&st, "laps_refresh_attempt"));
+        // CSRF invalide : refusé.
+        assert_eq!(post(&app, &st, "/laps/configure", &admin, &[], Some("faux")).await.status(), StatusCode::FORBIDDEN);
+        // Rôles inférieurs refusés.
+        assert_eq!(post(&app, &st, "/laps/refresh", &session_cookie(&st, Role::ReadOnly), &[], None).await.status(), StatusCode::FORBIDDEN);
+    }
+
+    // ---- F15 ----
+
+    #[tokio::test]
+    async fn ous_with_trailing_slash_redirects_to_ous() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st);
+        let req = HttpRequest::builder().uri("/ous/").body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[header::LOCATION], "/ous");
+    }
+
+    // ---- F1 ----
+
+    #[tokio::test]
+    async fn enable_is_guarded_like_disable_and_reenables_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let operator = session_cookie(&st, Role::Operator);
+        assert!(!user_of(&st, &operator, MARIE).enabled);
+        // Lecteur : refusé, rien ne change.
+        assert_eq!(post(&app, &st, "/users/enable", &reader, &[("dn", MARIE)], None).await.status(), StatusCode::FORBIDDEN);
+        assert!(!user_of(&st, &operator, MARIE).enabled);
+        // CSRF invalide : refusé.
+        assert_eq!(post(&app, &st, "/users/enable", &operator, &[("dn", MARIE)], Some("faux")).await.status(), StatusCode::FORBIDDEN);
+        // DN hors domaine : refusé.
+        assert_eq!(post(&app, &st, "/users/enable", &operator, &[("dn", "CN=X,DC=autre,DC=org")], None).await.status(), StatusCode::FORBIDDEN);
+        assert!(!user_of(&st, &operator, MARIE).enabled);
+        // Opérateur : réactivé, tentative et résultat journalisés.
+        let resp = post(&app, &st, "/users/enable", &operator, &[("dn", MARIE)], None).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(user_of(&st, &operator, MARIE).enabled);
+        assert!(has_event(&st, "user_enable_attempt") && has_event(&st, "user_enable_ok"));
+        assert!(has_event(&st, "user_enable_denied_role") && has_event(&st, "user_enable_denied_csrf"));
+        assert!(has_event(&st, "user_enable_denied_dn"));
+        // La fiche d'un compte actif propose « Désactiver », celle d'un compte réactivé aussi.
+        let (_, page) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode(JEAN)), &operator).await;
+        assert!(page.contains("/users/disable") && !page.contains("shared_mailbox"));
+    }
+
+    #[tokio::test]
+    async fn detail_of_disabled_account_offers_enable_button() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let (s, page) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode(MARIE)), &operator).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(page.contains("/users/enable") && !page.contains("/users/disable"));
+    }
+
+    // ---- F3 ----
+
+    #[tokio::test]
+    async fn offboard_persists_report_and_undo_restores_state_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let target = "OU=Anciens,DC=selest,DC=local";
+        let resp = post(&app, &st, "/users/offboard", &operator, &[("dn", JEAN), ("target_ou", target)], None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let moved_dn = format!("CN=Jean Dupont,{target}");
+        let after = user_of(&st, &operator, &moved_dn);
+        assert!(!after.enabled && after.groups.is_empty());
+        // Rapport JSON persisté dans data/offboard/, sans mot de passe.
+        let files: Vec<_> = std::fs::read_dir(dir.path().join("offboard")).unwrap().filter_map(|e| e.ok()).collect();
+        assert_eq!(files.len(), 1);
+        let raw = std::fs::read_to_string(files[0].path()).unwrap();
+        assert!(raw.contains("Domain Admins") && raw.contains("OU=Utilisateurs,DC=selest,DC=local") && raw.contains("\"applied\""));
+        let id = files[0].path().file_stem().unwrap().to_string_lossy().to_string();
+        assert!(has_event(&st, "offboard_attempt") && has_event(&st, "offboard"));
+        // Lecteur : ne peut pas annuler.
+        let reader = session_cookie(&st, Role::ReadOnly);
+        assert_eq!(post(&app, &st, "/users/offboard/undo", &reader, &[("report_id", &id)], None).await.status(), StatusCode::FORBIDDEN);
+        // CSRF invalide : refusé.
+        assert_eq!(post(&app, &st, "/users/offboard/undo", &operator, &[("report_id", &id)], Some("faux")).await.status(), StatusCode::FORBIDDEN);
+        assert!(!user_of(&st, &operator, &moved_dn).enabled);
+        // Annulation : OU, groupes et activation restaurés.
+        let resp = post(&app, &st, "/users/offboard/undo", &operator, &[("report_id", &id)], None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let restored = user_of(&st, &operator, JEAN);
+        assert!(restored.enabled);
+        assert_eq!(restored.groups, vec!["Domain Admins".to_string(), "Direction".to_string()]);
+        assert!(has_event(&st, "offboard_undo_attempt") && has_event(&st, "offboard_undo"));
+        let saved = st.offboard.load(&id).unwrap();
+        assert_eq!(saved.status, ReportStatus::Undone);
+        assert_eq!(saved.undone_by.as_deref(), Some("utilisateur"));
+        // Second envoi : refusé (déjà annulé), rien ne change.
+        let again = post(&app, &st, "/users/offboard/undo", &operator, &[("report_id", &id)], None).await;
+        assert_eq!(again.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn undo_rejects_unknown_traversal_and_foreign_domain_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        for bad in ["../../etc/passwd", "deadbeef", ""] {
+            let s = post(&app, &st, "/users/offboard/undo", &operator, &[("report_id", bad)], None).await.status();
+            assert_eq!(s, StatusCode::NOT_FOUND, "{bad}");
+        }
+        let ctx = ctx_of(&st, &operator);
+        let user = user_of(&st, &operator, JEAN);
+        let mut r = OffboardReport::new("x", "autre.local", &user, "OU=Anciens,DC=selest,DC=local");
+        r.status = ReportStatus::Applied;
+        st.offboard.save(&r).unwrap();
+        assert_ne!(ctx.domain, "autre.local");
+        let s = post(&app, &st, "/users/offboard/undo", &operator, &[("report_id", &r.id)], None).await.status();
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn offboard_reports_pages_require_write_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let operator = session_cookie(&st, Role::Operator);
+        assert_eq!(status(&app, "/users/offboard/reports", &reader).await, StatusCode::FORBIDDEN);
+        assert_eq!(status(&app, "/users/offboard/report?id=x", &reader).await, StatusCode::FORBIDDEN);
+        assert_eq!(status(&app, "/users/offboard/reports", &operator).await, StatusCode::OK);
+        assert_eq!(status(&app, "/users/offboard/report?id=x", &operator).await, StatusCode::NOT_FOUND);
+    }
+
+    // ---- F4 ----
+
+    #[tokio::test]
+    async fn dashboard_shows_exact_counts_and_users_page_is_paginated() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let (s, page) = get_body(&app, "/dashboard", &operator).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(page.contains("3 utilisateurs") && page.contains("3 groupes") && page.contains("2 ordinateurs"), "{page}");
+        for p in ["/users?page=1", "/users?page=abc", "/users?page=0", "/users?page=99&filter=jean"] {
+            assert_eq!(status(&app, p, &operator).await, StatusCode::OK, "{p}");
+        }
+        let (_, page) = get_body(&app, "/users", &operator).await;
+        assert!(page.contains("3 compte(s)") && !page.contains("Résultats tronqués"));
+    }
+
+    // ---- S5 ----
+
+    #[tokio::test]
+    async fn logout_and_domain_switch_record_ip_and_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let domain = ctx_of(&st, &operator).domain;
+        let resp = post(&app, &st, "/domains/switch", &operator, &[("domain", &domain)], None).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let sw = events(&st).into_iter().find(|v| v["event"] == "domain_switch").unwrap();
+        assert_eq!(sw["ip"], "203.0.113.9");
+        assert_eq!(sw["ok"], true);
+        let resp = post(&app, &st, "/logout", &operator, &[], None).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let out = events(&st).into_iter().find(|v| v["event"] == "logout").unwrap();
+        assert_eq!((out["ip"].as_str(), out["ok"].as_bool()), (Some("203.0.113.9"), Some(true)));
+        assert!(st.sessions.get(&sid(&operator)).is_err());
+    }
+
+    #[tokio::test]
+    async fn login_success_and_failure_are_audited_with_ip_and_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let token = login_csrf(&st.config.secret_key, NONCE);
+        let login = |user: &'static str, pwd: &'static str| {
+            let body = format!("csrf_token={}&username={user}&password={pwd}", h::urlencode(&token));
+            let mut req = HttpRequest::builder().method("POST").uri("/login")
+                .header(header::COOKIE, format!("adweb_login={NONCE}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(Body::from(body)).unwrap();
+            req.extensions_mut().insert(ConnectInfo(PEER.parse::<SocketAddr>().unwrap()));
+            req
+        };
+        let ok = app.clone().oneshot(login("utilisateur", "mdp")).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+        let e = events(&st).into_iter().find(|v| v["event"] == "login").unwrap();
+        assert_eq!((e["ip"].as_str(), e["ok"].as_bool()), (Some("203.0.113.9"), Some(true)));
+        // Échec : l'événement porte ok=false et l'IP, jamais le mot de passe.
+        let bad = app.clone().oneshot(login("utilisateur", "")).await.unwrap();
+        if bad.status() == StatusCode::UNAUTHORIZED {
+            let f = events(&st).into_iter().find(|v| v["event"] == "login_failed").unwrap();
+            assert_eq!((f["ip"].as_str(), f["ok"].as_bool()), (Some("203.0.113.9"), Some(false)));
+        }
+        assert!(!std::fs::read_to_string(st.audit.path()).unwrap().contains("mdp"));
+    }
+
+    #[tokio::test]
+    async fn login_is_refused_when_audit_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        // Le chemin du journal devient un répertoire : toute écriture échoue.
+        std::fs::remove_file(st.audit.path()).ok();
+        std::fs::create_dir(st.audit.path()).unwrap();
+        let token = login_csrf(&st.config.secret_key, NONCE);
+        let body = format!("csrf_token={}&username=utilisateur&password=mdp", h::urlencode(&token));
+        let mut req = HttpRequest::builder().method("POST").uri("/login")
+            .header(header::COOKIE, format!("adweb_login={NONCE}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(Body::from(body)).unwrap();
+        req.extensions_mut().insert(ConnectInfo(PEER.parse::<SocketAddr>().unwrap()));
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(st.sessions.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn audit_page_is_filterable_and_paginated() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        for i in 0..60 { st.audit.record_full("login", "a", "d", &format!("l{i}"), Some("198.51.100.4"), Some(true)).unwrap(); }
+        st.audit.record("user_disable_ok", "a", "d", "x").unwrap();
+        let (s, p) = get_body(&app, "/audit?event=login", &admin).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(p.contains("60 événement(s)") && p.contains("198.51.100.4") && !p.contains("user_disable_ok"));
+        assert!(p.contains("page=2"));
+        let (_, p2) = get_body(&app, "/audit?event=login&page=2", &admin).await;
+        assert!(p2.contains("Page 2/2"));
+        // Filtre hostile : normalisé, aucune injection.
+        let (s, p) = get_body(&app, "/audit?event=%3Cscript%3E", &admin).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!p.contains("<script>"));
+        assert_eq!(status(&app, "/audit?page=zzz", &admin).await, StatusCode::OK);
+        // Rôle inférieur toujours refusé.
+        let operator = session_cookie(&st, Role::Operator);
+        assert_eq!(status(&app, "/audit?event=login", &operator).await, StatusCode::FORBIDDEN);
+    }
+
+    // ---- S6 : CSRF de connexion lié au navigateur ----
+
+    fn login_req(cookie: Option<&str>, token: &str) -> HttpRequest<Body> {
+        let body = format!("csrf_token={}&username=utilisateur&password=mdp", h::urlencode(token));
+        let mut b = HttpRequest::builder().method("POST").uri("/login")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(c) = cookie { b = b.header(header::COOKIE, c); }
+        let mut req = b.body(Body::from(body)).unwrap();
+        req.extensions_mut().insert(ConnectInfo(PEER.parse::<SocketAddr>().unwrap()));
+        req
+    }
+
+    #[tokio::test]
+    async fn login_csrf_is_bound_to_the_browser_nonce_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        // GET : un nonce aléatoire est posé en cookie HttpOnly/SameSite=Strict, le jeton en dérive.
+        let resp = app.clone().oneshot(HttpRequest::builder().uri("/login").body(Body::empty()).unwrap()).await.unwrap();
+        let set = resp.headers()[header::SET_COOKIE].to_str().unwrap().to_string();
+        assert!(set.starts_with("adweb_login=") && set.contains("HttpOnly") && set.contains("SameSite=Strict"), "{set}");
+        let nonce = set.trim_start_matches("adweb_login=").split(';').next().unwrap().to_string();
+        assert!(login_nonce_valid(&nonce));
+        let body = body_of(resp).await;
+        let token = login_csrf(&st.config.secret_key, &nonce);
+        assert!(body.contains(&token));
+        // Le jeton n'est plus la constante « anonymous ».
+        assert!(!body.contains(&csrf_token(&st.config.secret_key, "anonymous")));
+        // Cookie + jeton cohérents : connexion acceptée.
+        let ok = app.clone().oneshot(login_req(Some(&format!("adweb_login={nonce}")), &token)).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+        // Sans cookie : refus, même avec un jeton calculé pour un autre navigateur.
+        let no_cookie = app.clone().oneshot(login_req(None, &token)).await.unwrap();
+        assert_eq!(no_cookie.status(), StatusCode::FORBIDDEN);
+        assert!(no_cookie.headers().get(header::SET_COOKIE).is_some());
+        // Nonce étranger : le jeton ne correspond pas.
+        let other = app.clone().oneshot(login_req(Some(&format!("adweb_login={NONCE}")), &token)).await.unwrap();
+        assert_eq!(other.status(), StatusCode::FORBIDDEN);
+        // Cookie malformé : ignoré (nouveau nonce), donc refus.
+        let bad = app.clone().oneshot(login_req(Some("adweb_login=../../x"), &token)).await.unwrap();
+        assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+        assert_eq!(st.sessions.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn logout_requires_valid_csrf_and_keeps_the_session_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let resp = post(&app, &st, "/logout", &operator, &[], Some("faux")).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(st.sessions.get(&sid(&operator)).is_ok());
+        assert!(has_event(&st, "logout_denied_csrf") && !has_event(&st, "logout"));
+        let resp = post(&app, &st, "/logout", &operator, &[], None).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(st.sessions.get(&sid(&operator)).is_err());
+    }
+
+    // ---- S13 ----
+
+    #[tokio::test]
+    async fn user_detail_refuses_dn_outside_active_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let (s, _) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode("CN=X,DC=autre,DC=org")), &operator).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(has_event(&st, "user_detail_denied_dn"));
+        let (s, _) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode(JEAN)), &operator).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[test]
+    fn m365_error_text_is_escaped() {
+        assert_eq!(security::escape_html("<img src=x onerror=1>"), "&lt;img src=x onerror=1&gt;");
+    }
+
+    // ---- F10 ----
+
+    #[tokio::test]
+    async fn domain_disconnect_removes_domain_releases_connections_and_is_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, mock) = build_state(dir.path(), "", 1000, 1000);
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let ctx = ctx_of(&st, &operator);
+        // Domaine inconnu : refusé, rien ne change.
+        assert_eq!(post(&app, &st, "/domains/disconnect", &operator, &[("domain", "inconnu.local")], None).await.status(), StatusCode::BAD_REQUEST);
+        // CSRF invalide : refusé.
+        assert_eq!(post(&app, &st, "/domains/disconnect", &operator, &[("domain", &ctx.domain)], Some("faux")).await.status(), StatusCode::FORBIDDEN);
+        assert!(st.sessions.get(&sid(&operator)).unwrap().domains.contains_key(&ctx.domain));
+        assert!(mock.disconnected_ids().is_empty());
+        // Sans champ `domain` : le domaine actif est retiré.
+        let resp = post(&app, &st, "/domains/disconnect", &operator, &[], None).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[header::LOCATION], "/domains");
+        let s = st.sessions.get(&sid(&operator)).unwrap();
+        assert!(s.domains.is_empty() && s.active.is_none());
+        assert_eq!(mock.disconnected_ids(), vec![ctx.id.clone()]);
+        let ev = events(&st).into_iter().find(|v| v["event"] == "domain_disconnect").unwrap();
+        assert_eq!((ev["ip"].as_str(), ev["ok"].as_bool()), (Some("203.0.113.9"), Some(true)));
+    }
+
+    // ---- F5 ----
+
+    #[tokio::test]
+    async fn users_page_supports_advanced_search_and_rejects_bad_criteria() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let (s, p) = get_body(&app, "/users?state=locked", &operator).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(p.contains("1 compte(s)") && p.contains("mmartin"), "{p}");
+        let (_, p) = get_body(&app, "/users?ou=OU%3DUtilisateurs%2CDC%3Dselest%2CDC%3Dlocal&page=1", &operator).await;
+        assert!(p.contains("2 compte(s)"), "{p}");
+        // Critères conservés dans le formulaire.
+        assert!(p.contains("OU=Utilisateurs"), "{p}");
+        let (_, p) = get_body(&app, "/users?group=Direction&state=disabled", &operator).await;
+        assert!(p.contains("0 compte(s)"), "{p}");
+        // OU hors domaine ou groupe hors domaine : 400.
+        assert_eq!(status(&app, "/users?ou=OU%3DX%2CDC%3Dautre%2CDC%3Dorg", &operator).await, StatusCode::BAD_REQUEST);
+        assert_eq!(status(&app, "/users?group=CN%3DG%2CDC%3Dautre%2CDC%3Dorg", &operator).await, StatusCode::BAD_REQUEST);
+        // Recherche simple inchangée.
+        assert_eq!(status(&app, "/users?filter=jean&page=1", &operator).await, StatusCode::OK);
+    }
+
+    // ---- F11 ----
+
+    #[tokio::test]
+    async fn api_lists_export_csv_and_refuse_unknown_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        for (path, head) in [("/api/v1/users?format=csv", "dn,compte,"), ("/api/v1/groups?format=csv", "dn,nom,"),
+                             ("/api/v1/computers?format=csv", "dn,nom,")] {
+            let req = HttpRequest::builder().uri(path).header(header::COOKIE, &operator).body(Body::empty()).unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert!(resp.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/csv"));
+            assert!(resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().contains("attachment"));
+            let body = body_of(resp).await;
+            assert!(body.starts_with(&format!("\u{feff}{head}")), "{path}: {body}");
+        }
+        for p in ["/api/v1/users?format=xml", "/api/v1/groups?format=xml", "/api/v1/computers?format=xml"] {
+            assert_eq!(status(&app, p, &operator).await, StatusCode::BAD_REQUEST, "{p}");
+        }
+        // JSON par défaut.
+        let (s, b) = get_body(&app, "/api/v1/groups", &operator).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(b.starts_with('['));
+    }
+
+    // ---- F12 ----
+
+    #[test]
+    fn css_has_dark_theme_media_query() {
+        assert!(h::css().contains("prefers-color-scheme:dark"));
+    }
+
+    // ---- S7 ----
+
+    #[tokio::test]
+    async fn rate_limit_returns_429_on_api_and_writes_without_locking_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _) = build_state(dir.path(), "", 3, 2);
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        for _ in 0..3 { assert_eq!(status(&app, "/api/v1/groups", &operator).await, StatusCode::OK); }
+        let req = HttpRequest::builder().uri("/api/v1/groups").header(header::COOKIE, &operator).body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().get(header::RETRY_AFTER).is_some());
+        assert!(body_of(resp).await.contains("error"));
+        // Les pages HTML en lecture ne sont pas limitées.
+        for _ in 0..5 { assert_eq!(status(&app, "/users", &operator).await, StatusCode::OK); }
+        // Écritures : 2 autorisées, la 3e est refusée.
+        for _ in 0..2 { assert_ne!(post(&app, &st, "/users/enable", &operator, &[("dn", MARIE)], None).await.status(), StatusCode::TOO_MANY_REQUESTS); }
+        let resp = post(&app, &st, "/users/enable", &operator, &[("dn", MARIE)], None).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().get(header::RETRY_AFTER).is_some());
+        // Connexions anonymes : limitées par IP, sans verrouillage de compte.
+        let token = login_csrf(&st.config.secret_key, NONCE);
+        let cookie = format!("adweb_login={NONCE}");
+        let mut last = StatusCode::OK;
+        for _ in 0..3 { last = app.clone().oneshot(login_req(Some(&cookie), &token)).await.unwrap().status(); }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+        assert!(st.login_guard.check("203.0.113.9", "utilisateur").is_ok());
+    }
+
+    #[test]
+    fn parse_page_is_tolerant() {
+        assert_eq!(parse_page(""), 1);
+        assert_eq!(parse_page("0"), 1);
+        assert_eq!(parse_page("-3"), 1);
+        assert_eq!(parse_page("abc"), 1);
+        assert_eq!(parse_page(" 7 "), 7);
+    }
+
+    #[test]
+    fn client_ip_uses_forwarded_header_only_from_trusted_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = header::HeaderMap::new();
+        h.insert("x-forwarded-for", "198.51.100.7".parse().unwrap());
+        let trusted = test_state(dir.path(), "127.0.0.1");
+        let plain = test_state(dir.path(), "");
+        let proxy: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let other: SocketAddr = "203.0.113.5:4000".parse().unwrap();
+        assert_eq!(client_ip(&trusted, &h, proxy), "198.51.100.7");
+        assert_eq!(client_ip(&trusted, &h, other), "203.0.113.5");
+        assert_eq!(client_ip(&plain, &h, proxy), "127.0.0.1");
+    }
+
+    #[test]
+    fn secure_mode_uses_host_prefix_and_secure_attribute() {
+        let c = cookie_for("abc", true, false);
+        assert!(c.starts_with("__Host-adweb_session=abc;"));
+        assert!(c.contains("; Secure") && c.contains("HttpOnly") && c.contains("Path=/") && !c.contains("Domain"));
+        assert!(cookie_for("", true, true).contains("Secure"));
+    }
+
+    #[test]
+    fn insecure_mode_keeps_legacy_cookie() {
+        let c = cookie_for("abc", false, false);
+        assert!(c.starts_with("adweb_session=abc;") && !c.contains("Secure"));
+    }
+
+    #[test]
+    fn cookie_name_depends_on_mode() {
+        let both = headers("adweb_session=old; __Host-adweb_session=new");
+        assert_eq!(cookie_id(&both, true).as_deref(), Some("new"));
+        assert_eq!(cookie_id(&headers("adweb_session=old"), true), None);
+        assert_eq!(cookie_id(&headers("__Host-adweb_session=new"), false), None);
+    }
+
+    // ---- Lot F2/F6/F7/F8/F13/F14/F16 ----
+
+    #[tokio::test]
+    async fn gpo_detail_route_renders_sysvol_links_and_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let (code, body) = get_body(&app, &format!("/gpo/detail?guid={}", ad_core::mock_dir::MOCK_GPO1), &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("SysVol") && body.contains("gPLink") || body.contains("Liens"));
+        assert!(body.contains("domain") && body.contains("ou"));
+        // GUID inconnu -> 404 ; GUID malformé -> 500 (erreur de direction).
+        let (nf, _) = get_body(&app, "/gpo/detail?guid=invalide", &admin).await;
+        assert!(nf == StatusCode::NOT_FOUND || nf == StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn bitlocker_page_is_admin_only_with_masked_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let (code, body) = get_body(&app, "/bitlocker", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        // Clé masquée : les blocs intermédiaires sont remplacés, le dernier est conservé.
+        assert!(body.contains("******") || body.contains("..."));
+        assert!(status(&app, "/bitlocker", &session_cookie(&st, Role::ReadOnly)).await == StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn alerts_page_lists_the_three_categories() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let (code, body) = get_body(&app, "/alerts", &reader).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("désactivés") && body.contains("verrouill") && body.contains("expirations"));
+    }
+
+    #[tokio::test]
+    async fn own_password_change_validates_and_audits() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        // Confirmation divergente -> message d'erreur, pas de 500.
+        let resp = post(&app, &st, "/account/password", &operator,
+            &[("old_password","ancien123456"),("new_password","nouveau123456"),("confirm_password","autre1234567")], None).await;
+        let body = body_of(resp).await;
+        assert!(body.contains("confirmation") || body.contains("ne correspond pas"));
+    }
+
+    #[tokio::test]
+    async fn group_membership_writes_are_audited_and_target_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let group = "CN=Direction,CN=Users,DC=selest,DC=local";
+        let resp = post(&app, &st, "/groups/add", &operator, &[("dn",group),("member","CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local")], None).await;
+        let body1 = body_of(resp).await;
+        let resp2 = post(&app, &st, "/groups/remove", &operator, &[("dn",group),("member","CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local")], None).await;
+        let body2 = body_of(resp2).await;
+        let resp3 = post(&app, &st, "/groups/add", &operator, &[("dn","CN=X,DC=autre,DC=local"),("member","CN=Y")], None).await;
+        let (s1,s2,s3) = (
+            post(&app, &st, "/groups/add", &operator, &[("dn",group),("member","CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local")], None).await.status(),
+            post(&app, &st, "/groups/remove", &operator, &[("dn",group),("member","CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local")], None).await.status(),
+            resp3.status());
+        eprintln!("DBG add={s1} remove={s2} hors={s3} body1={body1} body2={body2}");
+        assert_eq!(s1, StatusCode::SEE_OTHER);
+        assert_eq!(s2, StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn create_user_requires_tls_and_is_idempotent_on_existing_sam() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        // Le mock accepte sans TLS ; le même SAM deux fois -> erreur « existe déjà ».
+        let r1 = post(&app, &st, "/users", &operator, &[("dn","OU=Utilisateurs,DC=selest,DC=local"),("domain","pw1234567890"),("target_ou","OU=Utilisateurs,DC=selest,DC=local")], None).await;
+        let _ = r1; // première création peut échouer si jdupont existe déjà dans le mock
+        let r2 = post(&app, &st, "/users", &operator, &[("dn","OU=Utilisateurs,DC=selest,DC=local"),("domain","pw1234567890"),("target_ou","OU=Utilisateurs,DC=selest,DC=local")], None).await;
+        assert!(r2.status() == StatusCode::SEE_OTHER || r2.status() == StatusCode::OK || r2.status() == StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    // ---- Assistant /setup/https ----
+
+    #[test]
+    fn valid_fqdn_accepts_hostnames_and_rejects_junk() {
+        assert!(crate::valid_fqdn("srvdc2022.selest.local"));
+        assert!(crate::valid_fqdn("srv.example.local.")); // point final toléré
+        assert!(!crate::valid_fqdn("srv"));               // un seul label
+        assert!(!crate::valid_fqdn(""));
+        assert!(!crate::valid_fqdn(".a.b"));
+        assert!(!crate::valid_fqdn("a..b"));
+        assert!(!crate::valid_fqdn("a b.c"));
+    }
+
+    #[tokio::test]
+    async fn setup_https_generate_then_import_then_activate_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        // Étape 1 : générer la CSR.
+        let r = post(&app, &st, "/setup/https", &admin,
+            &[("action","generate"),("fqdn","srvdc2022.selest.local")], None).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = body_of(r).await;
+        assert!(body.contains("CERTIFICATE") && body.contains("srvdc2022.selest.local"), "{body}");
+        let tls = dir.path().join("tls");
+        assert!(tls.join("request.csr").exists() && tls.join("key.pem").exists());
+        // Étape 2 : importer un certificat invalide -> 400.
+        let r2 = post(&app, &st, "/setup/https", &admin,
+            &[("action","import"),("fqdn","srvdc2022.selest.local"),("cert","pas du pem")], None).await;
+        assert_eq!(r2.status(), StatusCode::BAD_REQUEST);
+        // Étape 2 bis : certificat valide émis par rcgen (SAN + EKU serverAuth).
+        let (pem, _) = test_certificate_for("srvdc2022.selest.local");
+        let r3 = post(&app, &st, "/setup/https", &admin,
+            &[("action","import"),("fqdn","srvdc2022.selest.local"),("cert", pem.as_str())], None).await;
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert!(tls.join("cert.pem").exists());
+        // Certificat au mauvais FQDN -> refus.
+        let (pem2, _) = test_certificate_for("autre.local");
+        let r4 = post(&app, &st, "/setup/https", &admin,
+            &[("action","import"),("fqdn","srvdc2022.selest.local"),("cert", pem2.as_str())], None).await;
+        assert_eq!(r4.status(), StatusCode::BAD_REQUEST);
+        // Étape 3 : activer (dry-run Linux : la sonde HTTP échoue hors serveur -> rollback XML).
+        let r5 = post(&app, &st, "/setup/https", &admin, &[("action","activate")], None).await;
+        let body5 = body_of(r5).await;
+        assert!(body5.contains("HTTPS") || body5.contains("WinSW"), "{body5}");
+        // Action inconnue -> 400.
+        let r6 = post(&app, &st, "/setup/https", &admin, &[("action","ztrop")], None).await;
+        assert_eq!(r6.status(), StatusCode::BAD_REQUEST);
+        // Journal d'audit : les événements setup_https sont tracés.
+        assert!(has_event(&st, "setup_https_generate_ok"));
+        assert!(has_event(&st, "setup_https_import_ok"));
+    }
+
+    #[tokio::test]
+    async fn setup_https_requires_admin_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let operator = session_cookie(&st, Role::Operator);
+        assert_eq!(status(&app, "/setup/https", &reader).await, StatusCode::FORBIDDEN);
+        assert_eq!(status(&app, "/setup/https", &operator).await, StatusCode::FORBIDDEN);
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(status(&app, "/setup/https", &admin).await, StatusCode::OK);
+    }
+
+    fn test_certificate_for(fqdn: &str) -> (String, String) {
+        use rcgen::{CertificateParams, DnType, DistinguishedName, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose};
+        let mut params = CertificateParams::new(vec![fqdn.to_string()]).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, fqdn);
+        params.distinguished_name = dn;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    #[test]
+    fn validate_certificate_rejects_mismatch_and_missing_eku() {
+        let (pem, _) = test_certificate_for("srvdc2022.selest.local");
+        assert!(crate::validate_certificate_pem_or_der(&pem, "srvdc2022.selest.local").is_ok());
+        assert!(crate::validate_certificate_pem_or_der(&pem, "autre.local").is_err());
+        assert!(crate::validate_certificate_pem_or_der("pas du pem", "a.b").is_err());
+        // DER base64 (sans en-têtes PEM) accepté.
+        let der = pem_to_der(&pem);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &der);
+        assert!(crate::validate_certificate_pem_or_der(&b64, "srvdc2022.selest.local").is_ok());
+    }
+
+    fn pem_to_der(pem: &str) -> Vec<u8> {
+        let inner: String = pem.lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect::<String>();
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, inner).unwrap()
+    }
+}

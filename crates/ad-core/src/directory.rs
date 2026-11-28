@@ -1,0 +1,88 @@
+//! Abstraction de l'annuaire : l'implémentation LDAP réelle et le backend de
+//! démonstration partagent exactement la même interface.
+
+use crate::{
+    models::{AccountAlerts, AuthContext, BitlockerKey, Computer, Count, DeletedObject, Gpo, GpoDetail, Group, GroupDetail, LapsEntry, NewUser, ObjectKind, OrganizationalUnit, Page, SearchHit, SecuritySnapshot, Share, UpnList, User, UserEdit, UserSearch},
+    AdError, Result,
+};
+
+pub trait Directory: Send + Sync {
+    fn authenticate(
+        &self,
+        server: &str,
+        port: u16,
+        ssl: bool,
+        start_tls: bool,
+        base_dn: &str,
+        bind_dn: &str,
+        password: &str,
+    ) -> Result<AuthContext>;
+
+    fn list_users(&self, ctx: &AuthContext, filter: Option<&str>, limit: usize) -> Result<Vec<User>>;
+    fn get_user(&self, ctx: &AuthContext, dn: &str) -> Result<Option<User>>;
+    fn list_groups(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Group>>;
+    fn list_computers(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Computer>>;
+    fn quick_search(&self, ctx: &AuthContext, query: &str, limit: usize) -> Result<Vec<SearchHit>>;
+    fn list_laps(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<LapsEntry>>;
+    fn list_deleted(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<DeletedObject>>;
+    /// Restaure un objet supprimé et renvoie le DN de destination.
+    fn restore_deleted(&self, ctx: &AuthContext, dn: &str) -> Result<String>;
+    /// Libère la connexion liée à un contexte (fin de session, remplacement de contexte).
+    fn disconnect(&self, _ctx_id: &str) {}
+    /// Garde-fou avant écriture : la cible doit être un utilisateur (pas un ordinateur),
+    /// non privilégiée sauf pour un Admin, et différente de l'acteur si `forbid_self`.
+    fn check_write_target(&self, _ctx: &AuthContext, _dn: &str, _forbid_self: bool) -> Result<()> { Ok(()) }
+    fn list_shares(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Share>>;
+    fn list_ous(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<OrganizationalUnit>>;
+    fn list_gpos(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Gpo>>;
+    fn list_locked_users(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<User>>;
+    fn unlock_user(&self, ctx: &AuthContext, dn: &str) -> Result<()>;
+    fn disable_user(&self, ctx: &AuthContext, dn: &str) -> Result<()>;
+    /// Inverse de `disable_user` : mêmes garde-fous de cible, seul le bit ACCOUNTDISABLE est effacé.
+    fn enable_user(&self, ctx: &AuthContext, dn: &str) -> Result<()>;
+    /// Page de comptes (`page` 1-indexée) avec total exact (plafonné à `MAX_SCAN`, alors `truncated`).
+    fn list_users_page(&self, ctx: &AuthContext, filter: Option<&str>, page: usize, per_page: usize) -> Result<Page<User>>;
+    /// Recherche avancée (état, OU, groupe en plus du texte), même pagination que `list_users_page`.
+    fn search_users_page(&self, ctx: &AuthContext, q: &UserSearch, page: usize, per_page: usize) -> Result<Page<User>>;
+    /// Compteur exact d'objets (sans charger leurs attributs).
+    fn count_objects(&self, ctx: &AuthContext, kind: ObjectKind) -> Result<Count>;
+    /// Ré-ajoute un compte à des groupes (annulation d'un départ) ; déjà membre = sans effet.
+    fn add_to_groups(&self, ctx: &AuthContext, dn: &str, groups: &[String]) -> Result<()>;
+    fn reset_password(&self, ctx: &AuthContext, dn: &str, new_password: &str) -> Result<()>;
+    fn remove_from_groups(&self, ctx: &AuthContext, dn: &str, groups: &[String]) -> Result<()>;
+    fn move_user(&self, ctx: &AuthContext, dn: &str, target_ou: &str) -> Result<()>;
+    fn security_snapshot(&self, ctx: &AuthContext) -> Result<SecuritySnapshot>;
+
+    /// Garde-fou avant modification d'un groupe : un non-Admin ne touche pas aux groupes privilégiés.
+    fn check_group_target(&self, _ctx: &AuthContext, _group_dn: &str) -> Result<()> { Ok(()) }
+    /// Vue forêt (domaines crossRef, niveaux fonctionnels, approbations). Lecture seule.
+    fn forest_snapshot(&self, _ctx: &AuthContext, _limit: usize) -> Result<crate::forest::ForestSnapshot> {
+        Ok(crate::forest::ForestSnapshot::default())
+    }
+    /// Groupe et ses membres directs (au plus `limit`), `None` si absent.
+    fn get_group(&self, ctx: &AuthContext, dn: &str, limit: usize) -> Result<Option<GroupDetail>>;
+    /// Crée un compte **désactivé**, pose `password` (TLS requis) puis l'active avec changement
+    /// obligatoire à la première connexion. Renvoie le DN. Rollback (suppression) si le mot de passe échoue.
+    fn create_user(&self, ctx: &AuthContext, user: &NewUser, ou: &str, password: &str) -> Result<String>;
+    /// Met à jour les attributs principaux non vides.
+    fn update_user(&self, ctx: &AuthContext, dn: &str, edit: &UserEdit) -> Result<()>;
+    /// Exige le changement de mot de passe à la prochaine ouverture de session (pwdLastSet=0).
+    fn force_password_change(&self, ctx: &AuthContext, dn: &str) -> Result<()>;
+    /// Changement par l'utilisateur lui-même (ancien mot de passe requis, TLS requis).
+    fn change_own_password(&self, ctx: &AuthContext, old_password: &str, new_password: &str) -> Result<()>;
+    /// Détail d'une GPO (GUID normalisé) : chemin SYSVOL, liens gPLink, état. Lecture seule.
+    fn get_gpo(&self, ctx: &AuthContext, guid: &str) -> Result<Option<GpoDetail>>;
+    /// Clés de récupération BitLocker, **déjà masquées**. Lecture seule.
+    fn list_bitlocker(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<BitlockerKey>>;
+    /// UPN des comptes personnes (au plus `limit`, `truncated` si davantage).
+    fn list_upns(&self, ctx: &AuthContext, limit: usize) -> Result<UpnList>;
+    /// Comptes désactivés, verrouillés et expirant dans `soon_days` jours (au plus `limit` chacun).
+    fn account_alerts(&self, ctx: &AuthContext, soon_days: u32, limit: usize) -> Result<AccountAlerts>;
+    /// F9 : partages déclarés dans l'annuaire (`objectClass=volume`), dédupliqués. Lecture seule.
+    fn list_domain_shares(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Share>>;
+}
+
+/// Erreur homogène pour une opération non prise en charge par un backend.
+pub fn unsupported(what: &str) -> AdError {
+    AdError::Directory(format!("{what} : non pris en charge"))
+}
