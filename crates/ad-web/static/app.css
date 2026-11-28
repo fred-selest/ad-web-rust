@@ -155,3 +155,4 @@ button.danger{background:#a3261b;color:#fff}
 .pager a{background:var(--card);color:var(--primary)}
 }
 code.secret{display:inline-block;font-size:1.25rem;padding:.4rem .6rem;user-select:all;word-break:break-all}
+pre.notes{white-space:pre-wrap;max-height:24rem;overflow:auto}

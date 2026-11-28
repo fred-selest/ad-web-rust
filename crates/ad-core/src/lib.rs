@@ -25,6 +25,7 @@ pub mod jsonstore;
 pub mod templates;
 pub mod password_audit;
 pub mod history;
+pub mod update;
 
 use thiserror::Error;
 

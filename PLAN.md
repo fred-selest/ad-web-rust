@@ -72,6 +72,19 @@ Porté de `core/domain_history.py` + `routes/history/` :
 Différences avec le Python : pas de suivi des droits NTFS des partages (pas d'accès SMB), pas d'alerte mail
 (pas de SMTP), restauration de GPO et état des GPO non annulables (renvoi vers GPMC).
 
+## Phase 7 (v1.4.0) — mise à jour signée et CI
+
+1. Page `/update` (Admin) : dernière release GitHub, téléchargement, vérification (signature Ed25519 du manifeste
+   avec `AD_UPDATE_PUBKEY`, SHA-256, taille, cible, version strictement supérieure), auto-test du nouveau binaire
+   (`ad-web self-test`), remplacement avec conservation de `.old`, redémarrage via WinSW, retour arrière.
+   Sans clé publique : consultation seule. Procédure complète : `docs/mise-a-jour.md`.
+2. Workflows GitHub : `ci.yml` (tests Linux + build Windows sur chaque PR) et `release.yml` (tag `vX.Y.Z` →
+   binaire Windows, manifeste signé, release).
+3. `install.ps1 -UpdatePublicKey` : écrit `AD_UPDATE_PUBKEY` et ajoute `onfailure restart` à un XML existant.
+
+L'ancien updater Python téléchargeait le zip de la branche sans vérification d'intégrité ni signature ; il n'est
+pas repris tel quel.
+
 ### Reste à porter (par priorité)
 
 - P2 : M365 / boîtes partagées en écriture et envoi des identifiants ou d'alertes par mail : nécessitent Exchange
@@ -83,7 +96,8 @@ Différences avec le Python : pas de suivi des droits NTFS des partages (pas d'a
 
 ## Hors périmètre assumé
 
-- Exécution de scripts PowerShell distants et auto-update (refusés pour raison de sécurité).
+- Exécution de scripts PowerShell distants (refusée pour raison de sécurité). L'auto-update non signé du Python
+  est remplacé par la mise à jour signée de la phase 7.
 - Génération PDF ([NON_VÉRIFIÉ]), non portée ; exports CSV disponibles.
 
 ## Décisions techniques

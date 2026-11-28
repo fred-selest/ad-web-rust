@@ -1246,7 +1246,7 @@ impl Directory for LdapDirectory {
     fn snapshot(&self, ctx: &AuthContext) -> Result<crate::history::SnapshotData> {
         use crate::history::{SnapComputer, SnapGpo, SnapGroup, SnapOu, SnapUser, SnapshotData};
         let mut d = SnapshotData { base_dn: ctx.base_dn.clone(), ..Default::default() };
-        let mut note_trunc = |what: &str, t: bool, notes: &mut Vec<String>| if t {
+        let note_trunc = |what: &str, t: bool, notes: &mut Vec<String>| if t {
             notes.push(format!("{what} : lecture interrompue à {MAX_SCAN} objets, photo incomplète."));
         };
         let mut users = Vec::new();

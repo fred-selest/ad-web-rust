@@ -297,6 +297,8 @@ pub enum Permission {
     ViewHistory,
     /// Annulation d'un changement depuis le journal : Admin.
     RevertChanges,
+    /// Mise à jour du binaire (téléchargement vérifié, installation, retour arrière) : Admin.
+    ManageUpdates,
 }
 
 impl Permission {
@@ -307,7 +309,7 @@ impl Permission {
             Permission::ViewAudit | Permission::ViewSecurity | Permission::ViewM365
             | Permission::ViewReports | Permission::ApiDeleted | Permission::ApiShares
             | Permission::ViewLaps | Permission::ViewBitlocker | Permission::DirectoryDelete | Permission::ManageOu
-            | Permission::ViewHistory | Permission::RevertChanges => Role::Admin,
+            | Permission::ViewHistory | Permission::RevertChanges | Permission::ManageUpdates => Role::Admin,
         }
     }
 }

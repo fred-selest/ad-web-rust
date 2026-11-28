@@ -1,0 +1,76 @@
+# Release signée : déclenchée par un tag vX.Y.Z identique à la version du Cargo.toml.
+# Publie ad-web.exe, le manifeste ad-web-update.json (version, cible, SHA-256, taille) et sa
+# signature Ed25519 ad-web-update.json.sig (base64), vérifiés par la page /update des serveurs.
+# Secret requis : UPDATE_SIGNING_KEY = clé privée Ed25519 au format PEM (voir docs/mise-a-jour.md).
+name: release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag et version du Cargo.toml identiques
+        shell: bash
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then echo "::error::tag $GITHUB_REF_NAME différent de la version $v"; exit 1; fi
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace --locked --release
+      - run: cargo build --release --locked -p ad-web
+      - name: Auto-test du binaire publié
+        shell: bash
+        env: { AD_MOCK: '1', AD_DATA_DIR: '${{ runner.temp }}/selftest' }
+        run: |
+          out=$(./target/release/ad-web.exe self-test)
+          echo "$out"
+          [ "$out" = "ad-web ${GITHUB_REF_NAME#v} OK" ]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ad-web-windows
+          path: target/release/ad-web.exe
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ad-web-windows
+      - name: Manifeste signé (Ed25519)
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then echo "::error::secret UPDATE_SIGNING_KEY absent"; exit 1; fi
+          v="${GITHUB_REF_NAME#v}"
+          sha=$(sha256sum ad-web.exe | cut -d' ' -f1)
+          size=$(stat -c%s ad-web.exe)
+          printf '{"version":"%s","target":"windows-x86_64","file":"ad-web.exe","sha256":"%s","size":%s,"created":"%s"}' \
+            "$v" "$sha" "$size" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > ad-web-update.json
+          umask 077
+          key="$RUNNER_TEMP/update-key.pem"
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key"
+          openssl pkeyutl -sign -inkey "$key" -rawin -in ad-web-update.json -out "$RUNNER_TEMP/sig.bin"
+          # Contrôle : la signature se vérifie avec la clé publique dérivée.
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/pub.pem"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in ad-web-update.json -sigfile "$RUNNER_TEMP/sig.bin"
+          echo "Clé publique (AD_UPDATE_PUBKEY) : $(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | base64 -w0)"
+          rm -f "$key"
+          base64 -w0 "$RUNNER_TEMP/sig.bin" > ad-web-update.json.sig
+          sha256sum ad-web.exe ad-web-update.json
+      - name: Publier la release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" ad-web.exe ad-web-update.json ad-web-update.json.sig \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

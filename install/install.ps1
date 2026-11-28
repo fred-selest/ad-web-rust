@@ -21,6 +21,9 @@ param(
   [string]$CaConfig,
   [string]$Template = 'WebServer',
   [string]$LdapCaFile,
+  # Clé publique Ed25519 (base64) des releases signées : active l'installation des mises à jour depuis /update.
+  [string]$UpdatePublicKey,
+  [string]$UpdateRepo = 'fred-selest/ad-web-rust',
   [string]$FirewallRuleName = 'AD Web Interface',
   [pscredential]$Credential
 )
@@ -122,6 +125,11 @@ $envVars = [ordered]@{
   AD_HTTP_REDIRECT = 'true'
 }
 if ($LdapCaFile) { $envVars['AD_LDAP_CA_FILE'] = $LdapCaFile }
+if ($UpdatePublicKey) {
+  Assert-Ok ([Convert]::FromBase64String($UpdatePublicKey).Length -eq 32) 'UpdatePublicKey : 32 octets en base64 attendus'
+  $envVars['AD_UPDATE_PUBKEY'] = $UpdatePublicKey
+  $envVars['AD_UPDATE_REPO'] = $UpdateRepo
+}
 
 if (-not (Test-Path -LiteralPath $WinSwXml)) {
   $envLines = ($envVars.GetEnumerator() | ForEach-Object { "  <env name=`"$($_.Key)`" value=`"$($_.Value)`" />" }) -join "`n"
@@ -150,9 +158,13 @@ if (-not (Test-Path -LiteralPath $WinSwXml)) {
     }
     $out += $line
   }
-  $add = ($envVars.GetEnumerator() | Where-Object { $_.Key -like 'AD_TLS_*' -or $_.Key -eq 'AD_HTTP_REDIRECT' } | ForEach-Object {
+  # Variables absentes de l'ancien XML (TLS, redirection, mise à jour) : ajoutées avant </service>.
+  $present = @($out | ForEach-Object { if ($_ -match '<env name="([^"]+)"') { $Matches[1] } })
+  $add = ($envVars.GetEnumerator() | Where-Object { $_.Key -notin $present } | ForEach-Object {
     "  <env name=`"$($_.Key)`" value=`"$($_.Value)`" />"
   }) -join "`n"
+  # La mise à jour depuis l'interface arrête le processus (code 75) : WinSW doit le relancer.
+  if (-not ($out -match '<onfailure ')) { $add = ('  <onfailure action="restart" delay="5000" />' + "`n" + $add).TrimEnd() }
   $idx = [Array]::IndexOf($out, '</service>')
   if ($idx -ge 0) { $out = $out[0..($idx - 1)] + $add + $out[$idx..($out.Count - 1)] } else { $out += $add }
   $out | Set-Content -LiteralPath $WinSwXml -Encoding UTF8

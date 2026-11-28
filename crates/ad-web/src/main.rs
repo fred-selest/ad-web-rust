@@ -1,6 +1,7 @@
 use ad_core::mfa::MfaStore;
 mod app;
 mod html;
+mod updater;
 
 use ad_core::{audit::AuditLog, config::Config, directory::Directory, ldap_dir::LdapDirectory,
               login_guard::LoginGuard, m365::M365Client, mock_dir::MockDirectory, offboarding::OffboardStore,
@@ -179,6 +180,11 @@ async fn main() -> anyhow::Result<()> {
     if args.get(1).map(String::as_str) == Some("cert-request") {
         return cert_request(&args[2..]);
     }
+    match args.get(1).map(String::as_str) {
+        Some("--version") | Some("version") => { println!("ad-web {}", env!("CARGO_PKG_VERSION")); return Ok(()); }
+        Some("self-test") => return updater::self_test_command(),
+        _ => {}
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| "info".into()))
@@ -217,7 +223,12 @@ async fn main() -> anyhow::Result<()> {
         pw_audit: Arc::new(ad_core::password_audit::AuditStore::new(&config.data_dir)?),
         history: Arc::new(ad_core::history::HistoryStore::new(&config.data_dir)?),
         snapshot_busy: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        updates: Arc::new(ad_core::update::UpdateStore::new(&config.data_dir)?),
+        fetcher: Arc::new(updater::GitHubFetcher::new(&config.update_token).map_err(|e| anyhow::anyhow!(e))?),
+        hooks: Arc::new(updater::RealHooks),
+        release_cache: Arc::new(std::sync::Mutex::new(None)),
     };
+    app::finish_pending_update(&state);
     // Purge périodique : retire les sessions expirées et ferme leurs connexions LDAP.
     {
         let sessions = state.sessions.clone();

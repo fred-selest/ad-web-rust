@@ -24,7 +24,7 @@ const NAV_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ]),
     ("Configuration", &[
         ("/domains", "Domaines"), ("/security", "Sécurité"), ("/password-policy", "Stratégie mdp"), ("/password-audit", "Audit mdp"), ("/m365", "M365"),
-        ("/setup/https", "Configuration HTTPS"),
+        ("/setup/https", "Configuration HTTPS"), ("/update", "Mise à jour"),
     ]),
 ];
 
@@ -654,6 +654,62 @@ pub fn history_diff_page(csrf:&str, v:&DiffView) -> String {
 <p><a href="/history">← Chronologie</a></p>"#,
         picker=picker, oc=e(&fmt_date(&v.old.created)), ob=e(&v.old.by), nc=e(&fmt_date(&v.new.created)), nb=e(&v.new.by), summary=summary,
         nr=if v.events.iter().any(|x| x.revert.is_some()) && v.can_revert { note_revert } else { "" }, notes=notes, rows=rows))
+}
+
+pub struct UpdateView<'a> {
+    pub current: &'a str,
+    pub target: &'a str,
+    pub repo: &'a str,
+    pub signing_ready: bool,
+    pub pubkey_set: bool,
+    pub release: &'a Result<ad_core::update::ReleaseInfo, String>,
+    pub newer: bool,
+    pub state: &'a ad_core::update::UpdateState,
+    pub has_previous: bool,
+    pub exe: Option<&'a std::path::Path>,
+}
+
+pub fn update_page(csrf:&str, v:&UpdateView) -> String {
+    let form = |action: &str, label: &str, danger: bool, confirm: bool| format!(
+        r#"<form method="post" action="{a}" class="inline"><input type="hidden" name="csrf_token" value="{c}">{cf}<button{cls}>{l}</button></form>"#,
+        a=e(action), c=e(csrf), l=e(label), cls=if danger { " class=\"danger\"" } else { "" },
+        cf=if confirm { "<label><input type=\"checkbox\" name=\"confirm\" value=\"1\" required> confirmer</label> " } else { "" });
+    let key = if v.signing_ready { "<span class=\"badge ok\">configurée ✓</span>".to_string() }
+        else if v.pubkey_set { "<span class=\"badge bad\">invalide ✘</span> (32 octets en base64 attendus)".to_string() }
+        else { "<span class=\"badge bad\">absente ✘</span> — consultation seule, installation impossible".to_string() };
+    let release = match v.release {
+        Err(m) => format!("<p class=\"alert\" role=\"status\">Dernière release illisible : {}</p>", e(m)),
+        Ok(r) => {
+            let status = if v.newer { "<span class=\"badge warn\">nouvelle version disponible</span>" } else { "<span class=\"badge ok\">à jour ✓</span>" };
+            let missing: Vec<&str> = [(r.binary_url.is_none(), r.binary_name.as_str()), (r.manifest_url.is_none(), ad_core::update::MANIFEST_ASSET),
+                (r.signature_url.is_none(), ad_core::update::SIGNATURE_ASSET)].into_iter().filter(|(m, _)| *m).map(|(_, n)| n).collect();
+            let assets = if missing.is_empty() { String::new() } else { format!("<p class=\"alert\">Fichiers absents de la release : {}</p>", e(&missing.join(", "))) };
+            let notes = if r.notes.trim().is_empty() { String::new() } else { format!("<details><summary>Notes de version</summary><pre class=\"notes\">{}</pre></details>", e(&r.notes)) };
+            let dl = if v.newer && v.signing_ready && missing.is_empty() { form("/update/download", "Télécharger et vérifier", false, false) } else { String::new() };
+            format!(r#"<dl class="props"><dt>Dernière release</dt><dd><a href="{url}" rel="noreferrer">{tag}</a> {status}</dd><dt>Publiée</dt><dd>{date}</dd></dl>{assets}{notes}{dl}"#,
+                url=e(&r.html_url), tag=e(&r.tag), status=status, date=e(&r.published_at), assets=assets, notes=notes, dl=dl)
+        }
+    };
+    let staged = match &v.state.staged {
+        Some(m) => format!(r#"<div class="card"><h2>Prête à installer : {ver}</h2><p>Signature Ed25519 et SHA-256 vérifiés (<code>{sha}</code>), téléchargée par {by}.</p>
+<p class="muted">L'installation relance une vérification, exécute un auto-test du nouveau binaire, remplace l'exécutable (l'actuel est gardé en <code>.old</code>) puis redémarre le service. Les sessions ouvertes sont fermées.</p>{f}</div>"#,
+            ver=e(&m.version), sha=e(&m.sha256), by=e(&v.state.staged_by), f=form("/update/apply", "Installer et redémarrer", true, true)),
+        None => String::new(),
+    };
+    let pending = v.state.pending.as_ref().map(|p| format!("<p class=\"alert\" role=\"status\">Opération en attente de redémarrage ({} par {}).</p>", e(&p.kind), e(&p.by))).unwrap_or_default();
+    let last = if v.state.last_result.is_empty() { String::new() } else { format!("<p><strong>Dernier résultat :</strong> {}</p>", e(&v.state.last_result)) };
+    let rollback = if v.has_previous { format!(r#"<div class="card"><h2>Retour arrière</h2><p>La version précédente est conservée à côté de l'exécutable.</p>{}</div>"#,
+        form("/update/rollback", "Revenir à la version précédente", true, true)) } else { String::new() };
+    layout_at("/update", "Mise à jour", csrf, &format!(r#"<div class="card"><dl class="props">
+<dt>Version installée</dt><dd>{cur} ({target})</dd><dt>Exécutable</dt><dd><code>{exe}</code></dd><dt>Dépôt</dt><dd><code>{repo}</code></dd><dt>Clé de signature</dt><dd>{key}</dd></dl>
+{pending}{last}</div><div class="card"><h2>Release GitHub</h2>{release}<p><a href="/update?refresh=1">Vérifier maintenant</a></p></div>{staged}{rollback}
+<div class="card"><h2>Fonctionnement</h2><ul>
+<li>Seul un binaire dont le manifeste est signé par la clé de release (AD_UPDATE_PUBKEY) et dont l'empreinte SHA-256 correspond est installé.</li>
+<li>Une version inférieure ou égale à la version installée est refusée.</li>
+<li>Le redémarrage repose sur le gestionnaire de service (WinSW <code>&lt;onfailure action="restart"/&gt;</code>).</li>
+<li>Accès sortant requis : api.github.com et l'hôte de téléchargement des fichiers de release GitHub.</li></ul></div>"#,
+        cur=e(v.current), target=e(v.target), exe=e(&v.exe.map(|p| p.display().to_string()).unwrap_or_else(|| "inconnu".into())),
+        repo=e(v.repo), key=key, pending=pending, last=last, release=release, staged=staged, rollback=rollback))
 }
 
 pub fn bitlocker_page(csrf:&str, rows:&[ad_core::models::BitlockerKey]) -> String {
