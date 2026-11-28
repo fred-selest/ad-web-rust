@@ -21,6 +21,9 @@ pub mod mfa;
 pub mod audit;
 pub mod login_guard;
 pub mod proxy;
+pub mod jsonstore;
+pub mod templates;
+pub mod password_audit;
 
 use thiserror::Error;
 

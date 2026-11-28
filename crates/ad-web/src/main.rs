@@ -213,6 +213,8 @@ async fn main() -> anyhow::Result<()> {
         m365: Arc::new(M365Client::new(config.m365_tenant_id.clone(),
             config.m365_client_id.clone(), config.m365_client_secret.clone())),
         mfa: Arc::new(MfaStore::new(&config.data_dir)),
+        templates: Arc::new(ad_core::templates::TemplateStore::new(&config.data_dir)?),
+        pw_audit: Arc::new(ad_core::password_audit::AuditStore::new(&config.data_dir)?),
     };
     // Purge périodique : retire les sessions expirées et ferme leurs connexions LDAP.
     {

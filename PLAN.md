@@ -37,15 +37,31 @@ Portées depuis `fred-selest/microsoft-active-directory` :
 7. Correctif sécurité : `/groups/add` et `/groups/remove` contrôlent désormais le groupe cible
    (`check_group_target`). Avant, un Operator pouvait ajouter un compte à un groupe privilégié.
 
+## Phase 5 (v1.2.0) — lot 2 de parité
+
+1. Audit des mots de passe `/password-audit` (Admin) : 16 contrôles LDAP en lecture seule (mot de passe non requis,
+   chiffrement réversible, Kerberoasting, AS-REP roasting, délégation sans contrainte, DES, ancienneté, krbtgt,
+   Protected Users, Schema/Enterprise Admins), note, historique par domaine, comparaison avec l'audit précédent
+   (comptes apparus/corrigés), export CSV/JSON.
+2. Modèles de création `/templates` : OU, service, fonction, description, groupes ; utilisables à la création
+   de compte. Les groupes sont contrôlés avant création (un groupe privilégié bloque tout pour un Operator).
+3. Réinitialisation de mot de passe : saisie ou génération (affichée une seule fois, jamais journalisée),
+   option « changer à la prochaine connexion ».
+4. Groupes : description modifiable, « membre de » et groupes imbriqués sur la fiche. OU : description modifiable.
+5. Export CSV des alertes de comptes (désactivés, verrouillés, expirations proches).
+6. Correctifs : validation du changement de son propre mot de passe (arguments inversés) ; constat
+   « mot de passe non expirable » de la page Sécurité (bit 65536 au lieu de 524288) ; création de compte
+   passée par `validate_new_user`.
+
 ### Reste à porter (par priorité)
 
-- P2 : modification d'un groupe ou d'une OU (renommer, description), groupes imbriqués, export PDF des comptes expirants.
-- P2 : M365 / boîtes partagées en écriture (grant/revoke/create), modèles de création de comptes, envoi des identifiants par mail (SMTP).
-- P2 : audit des mots de passe (historique, comparaison, export), journal des changements avec snapshot/revert.
-- P3 : GPO en écriture (lien, état, héritage, sauvegarde/restauration), favoris, clés API, sauvegardes, page d'administration
-  (aujourd'hui la configuration se fait par variables d'environnement), diagnostic et analyse des journaux.
-- P3 : partages SMB (droits NTFS, dossiers personnels) et résilience ransomware : nécessitent des appels PowerShell/SMB
-  distants, à cadrer avant tout portage (voir hors périmètre).
+- P2 : M365 / boîtes partagées en écriture et envoi des identifiants par mail : nécessitent Exchange Online
+  (PowerShell, hors Graph) et un relais SMTP à configurer, à cadrer.
+- P2 : journal des changements avec snapshot/revert.
+- P3 : GPO en écriture (lien, état, héritage, sauvegarde/restauration), favoris, clés API, sauvegardes, page
+  d'administration (configuration actuelle par variables d'environnement), diagnostic et analyse des journaux.
+- P3 : partages SMB (droits NTFS, dossiers personnels) et résilience ransomware : appels PowerShell/SMB distants,
+  à cadrer avant tout portage (voir hors périmètre).
 
 ## Hors périmètre assumé
 

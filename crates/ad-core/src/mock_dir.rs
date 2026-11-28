@@ -381,7 +381,10 @@ impl Directory for MockDirectory {
         let cn = group_cn(&g.dn);
         let all: Vec<String> = st.users.get(&ctx.domain).into_iter().flatten()
             .filter(|u| u.groups.iter().any(|ug| group_cn(ug) == cn)).map(|u| u.dn.clone()).collect();
-        Ok(Some(GroupDetail {
+        // Démo d'imbrication : « Direction » est membre de « Utilisateurs du Domaine ».
+        let member_of = if cn == "DIRECTION" { vec![format!("CN=Utilisateurs du Domaine,CN=Users,{}", ctx.base_dn)] } else { Vec::new() };
+        let nested_groups = if cn == "UTILISATEURS DU DOMAINE" { vec![format!("CN=Direction,CN=Users,{}", ctx.base_dn)] } else { Vec::new() };
+        Ok(Some(GroupDetail { member_of, nested_groups,
             dn: g.dn.clone(), name: g.name.clone(), description: g.description.clone(),
             truncated: all.len() > limit, members: all.into_iter().take(limit).collect(),
             privileged: group_is_privileged(&g.dn, false),
@@ -567,6 +570,44 @@ impl Directory for MockDirectory {
             lockout_threshold: 5, lockout_duration_min: Some(30), lockout_window_min: 30,
             fine_grained: vec![("PSO-Administrateurs".into(), 10, 16)],
         })
+    }
+
+    fn update_group_description(&self, ctx: &AuthContext, dn: &str, description: &str) -> Result<()> {
+        self.check_group_target(ctx, dn)?;
+        let mut st = self.state()?;
+        let g = st.groups.get_mut(&ctx.domain).ok_or(AdError::Session)?
+            .iter_mut().find(|g| g.dn.eq_ignore_ascii_case(dn)).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        g.description = description.to_string();
+        Ok(())
+    }
+
+    fn update_ou_description(&self, ctx: &AuthContext, dn: &str, description: &str) -> Result<()> {
+        let mut st = self.state()?;
+        let o = st.ous.get_mut(&ctx.domain).ok_or(AdError::Session)?
+            .iter_mut().find(|o| o.dn.eq_ignore_ascii_case(dn)).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        o.description = description.to_string();
+        Ok(())
+    }
+
+    fn password_audit(&self, ctx: &AuthContext, max_age_days: u32) -> Result<Vec<crate::password_audit::AuditFinding>> {
+        use crate::password_audit::{AuditFinding, FILTER_CHECKS};
+        let st = self.state()?;
+        let users = st.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        let pick = |f: &dyn Fn(&User) -> bool| -> Vec<String> {
+            users.iter().filter(|u| u.enabled && f(u)).map(|u| u.sam_account_name.clone()).collect()
+        };
+        let mut out: Vec<AuditFinding> = FILTER_CHECKS.iter().map(|c| {
+            let names = match c.id {
+                "never_expires" => pick(&|u| u.password_never_expires),
+                "admin_never_expires" => pick(&|u| u.password_never_expires && u.groups.iter().any(|g| group_is_privileged(g, false))),
+                _ => Vec::new(),
+            };
+            let n = names.len();
+            AuditFinding::new(c.id, c.title, c.severity, names, n, c.remediation)
+        }).collect();
+        out.push(AuditFinding::new("old_password", &format!("Mot de passe inchangé depuis plus de {max_age_days} jours"),
+            Severity::Medium, vec!["jdupont".into()], 1, "Forcer le changement à la prochaine ouverture de session (pwdLastSet=0)."));
+        Ok(out)
     }
 
     fn move_user(&self, ctx: &AuthContext, dn: &str, target_ou: &str) -> Result<()> {

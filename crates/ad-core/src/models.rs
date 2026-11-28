@@ -377,6 +377,12 @@ pub struct GroupDetail {
     pub members: Vec<String>,
     pub privileged: bool,
     pub truncated: bool,
+    /// Groupes dont ce groupe est membre (`memberOf`).
+    #[serde(default)]
+    pub member_of: Vec<String>,
+    /// Membres directs qui sont eux-mêmes des groupes (imbrication).
+    #[serde(default)]
+    pub nested_groups: Vec<String>,
 }
 
 /// Champs d'un nouveau compte (validés par `validate_new_user`).
@@ -387,6 +393,10 @@ pub struct NewUser {
     pub surname: String,
     pub display_name: String,
     pub email: String,
+    /// Attributs issus d'un modèle de création (vides = non posés).
+    pub department: String,
+    pub title: String,
+    pub description: String,
 }
 
 /// Édition des attributs principaux ; une valeur vide = attribut inchangé (jamais d'effacement).
@@ -434,6 +444,9 @@ pub fn validate_new_user(mut u: NewUser) -> Result<NewUser, String> {
     }
     if u.display_name.is_empty() { return Err("nom affiché, prénom ou nom requis".into()); }
     u.email = clean_email(&u.email)?;
+    u.department = clean_text("service", &u.department, 64)?;
+    u.title = clean_text("fonction", &u.title, 64)?;
+    u.description = clean_text("description", &u.description, 256)?;
     Ok(u)
 }
 

@@ -10,6 +10,7 @@ use crate::{
              GroupDetail, HitKind, LapsEntry, NewGroup, NewUser, PasswordPolicy, ObjectKind, OrganizationalUnit, Page, Role, SearchHit, SecuritySnapshot,
              Severity, Share, UpnList, User, UserEdit, UserSearch, UserState, MAX_SCAN},
     offboarding::{parent_dn, rdn_of},
+    password_audit::{AuditFinding, FILTER_CHECKS},
     search::rank_hits,
     security::{dn_within, domain_key, escape_dn_value, escape_ldap_filter, unicode_pwd},
 };
@@ -206,6 +207,19 @@ impl LdapDirectory {
         let filter = format!("(&(objectClass=group)(cn={}))", escape_ldap_filter(group));
         Ok(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree, &filter, &["1.1"], 1)?
             .into_iter().next().map(|e| e.dn))
+    }
+
+    /// `sAMAccountName` des objets du filtre (au plus `MAX_ACCOUNTS`) et total exact (au plus `MAX_SCAN`).
+    fn audit_names(&self, ctx: &AuthContext, filter: &str) -> Result<(Vec<String>, usize)> {
+        let mut names = Vec::new();
+        let (count, _) = self.scan_paged(ctx, &ctx.base_dn, Scope::Subtree, filter, &["sAMAccountName"], MAX_SCAN, |i, e| {
+            if i < crate::password_audit::MAX_ACCOUNTS {
+                let e = SearchEntry::construct(e);
+                let n = attr(&e, "sAMAccountName");
+                names.push(if n.is_empty() { e.dn } else { n });
+            }
+        })?;
+        Ok((names, count))
     }
 
     /// Charge un ordinateur cible et applique `check_computer_entry`.
@@ -852,7 +866,7 @@ impl Directory for LdapDirectory {
             return Err(AdError::Directory("groupe hors du domaine actif".into()));
         }
         let Some(e) = self.search_entries(ctx, dn, Scope::Base, "(objectClass=group)",
-            &["cn", "description", "member", "adminCount"], 1)?.into_iter().next() else {
+            &["cn", "description", "member", "adminCount", "memberOf"], 1)?.into_iter().next() else {
             return Ok(None);
         };
         // AD découpe les grands groupes (`member;range=0-1499`) : on lit ce qui est renvoyé et on signale.
@@ -867,7 +881,12 @@ impl Directory for LdapDirectory {
         members.sort_by_key(|m| m.to_ascii_lowercase());
         let truncated = ranged || members.len() > limit;
         members.truncate(limit);
-        Ok(Some(GroupDetail {
+        let mut member_of = e.attrs.get("memberOf").cloned().unwrap_or_default();
+        member_of.sort_by_key(|m| m.to_ascii_lowercase());
+        let nested_groups: Vec<String> = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            &format!("(&(objectClass=group)(memberOf={}))", escape_ldap_filter(&e.dn)), &["1.1"], limit)?
+            .into_iter().map(|g| g.dn).collect();
+        Ok(Some(GroupDetail { member_of, nested_groups,
             dn: e.dn.clone(), name: attr(&e, "cn"), description: attr(&e, "description"), members,
             privileged: group_is_privileged(&e.dn, attr(&e, "adminCount").trim() == "1"), truncated,
         }))
@@ -899,6 +918,9 @@ impl Directory for LdapDirectory {
         if !user.given_name.is_empty() { attrs.push(("givenName", HashSet::from([user.given_name.as_str()]))); }
         if !user.surname.is_empty() { attrs.push(("sn", HashSet::from([user.surname.as_str()]))); }
         if !user.email.is_empty() { attrs.push(("mail", HashSet::from([user.email.as_str()]))); }
+        if !user.department.is_empty() { attrs.push(("department", HashSet::from([user.department.as_str()]))); }
+        if !user.title.is_empty() { attrs.push(("title", HashSet::from([user.title.as_str()]))); }
+        if !user.description.is_empty() { attrs.push(("description", HashSet::from([user.description.as_str()]))); }
         let shared = self.conn(&ctx.id)?;
         let mut conn = Self::lock_conn(&shared)?;
         conn.with_timeout(self.op_timeout).add(&dn, attrs)?.success()?;
@@ -1056,7 +1078,7 @@ impl Directory for LdapDirectory {
 
     fn security_snapshot(&self, ctx: &AuthContext) -> Result<SecuritySnapshot> {
         let never = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
-            "(&(objectClass=user)(userAccountControl:1.2.840.113556.1.4.803:=524288))",
+            "(&(objectCategory=person)(objectClass=user)(userAccountControl:1.2.840.113556.1.4.803:=65536))",
             &["sAMAccountName"], 500)?;
         let admins = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
             "(&(objectClass=user)(adminCount=1))", &["sAMAccountName"], 500)?;
@@ -1220,6 +1242,71 @@ impl Directory for LdapDirectory {
         }
         Ok(policy)
     }
+
+    fn update_group_description(&self, ctx: &AuthContext, dn: &str, description: &str) -> Result<()> {
+        self.check_group_target(ctx, dn)?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let values: HashSet<&str> = if description.is_empty() { HashSet::new() } else { HashSet::from([description]) };
+        conn.with_timeout(self.op_timeout).modify(dn, vec![Mod::Replace("description", values)])?.success()?;
+        Ok(())
+    }
+
+    fn update_ou_description(&self, ctx: &AuthContext, dn: &str, description: &str) -> Result<()> {
+        if !dn_within(dn, &ctx.base_dn) {
+            return Err(AdError::Directory("OU hors du domaine actif".into()));
+        }
+        self.search_entries(ctx, dn, Scope::Base, "(objectClass=organizationalUnit)", &["1.1"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound(dn.into()))?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let values: HashSet<&str> = if description.is_empty() { HashSet::new() } else { HashSet::from([description]) };
+        conn.with_timeout(self.op_timeout).modify(dn, vec![Mod::Replace("description", values)])?.success()?;
+        Ok(())
+    }
+
+    fn password_audit(&self, ctx: &AuthContext, max_age_days: u32) -> Result<Vec<AuditFinding>> {
+        let mut out = Vec::new();
+        for c in FILTER_CHECKS {
+            let (names, count) = self.audit_names(ctx, c.filter)?;
+            out.push(AuditFinding::new(c.id, c.title, c.severity, names, count, c.remediation));
+        }
+        let now = chrono::Utc::now().timestamp();
+        let (names, count) = self.audit_names(ctx, &old_password_filter(now, max_age_days))?;
+        out.push(AuditFinding::new("old_password", &format!("Mot de passe inchangé depuis plus de {max_age_days} jours"),
+            Severity::Medium, names, count, "Forcer le changement à la prochaine ouverture de session (pwdLastSet=0)."));
+        let (names, count) = self.audit_names(ctx, &format!("(&(sAMAccountName=krbtgt)(pwdLastSet<={}))",
+            unix_to_filetime(now - 180 * 86_400)))?;
+        out.push(AuditFinding::new("krbtgt_age", "Mot de passe krbtgt de plus de 180 jours", Severity::High, names, count,
+            "Renouveler le mot de passe krbtgt deux fois (script New-KrbtgtKeys), à 10 h d'intervalle au moins."));
+        // Groupes : Protected Users vide, groupes d'administration de forêt peuplés en permanence.
+        let group_members = |cn: &str| -> Result<Option<Vec<String>>> {
+            let f = format!("(&(objectClass=group)(cn={}))", escape_ldap_filter(cn));
+            Ok(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree, &f, &["member"], 1)?.into_iter().next()
+                .map(|g| g.attrs.get("member").cloned().unwrap_or_default()))
+        };
+        if let Some(m) = group_members("Protected Users")? {
+            let names = if m.is_empty() { vec!["Protected Users".to_string()] } else { Vec::new() };
+            let n = names.len();
+            out.push(AuditFinding::new("protected_users_empty", "Groupe Protected Users vide", Severity::High, names, n,
+                "Ajouter les comptes d'administration (après test : plus de NTLM ni de délégation pour eux)."));
+        }
+        for (id, cn) in [("schema_admins", "Schema Admins"), ("enterprise_admins", "Enterprise Admins")] {
+            if let Some(m) = group_members(cn)? {
+                let names: Vec<String> = m.iter().map(|d| crate::models::group_cn(d)).collect();
+                let n = names.len();
+                out.push(AuditFinding::new(id, &format!("Membres permanents de {cn}"), Severity::Low, names, n,
+                    "Laisser ce groupe vide hors intervention planifiée (accès juste-à-temps)."));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Comptes actifs dont le mot de passe est plus ancien que `days` (hors « n'expire jamais » et hors pwdLastSet=0).
+fn old_password_filter(now_unix: i64, days: u32) -> String {
+    let limit = unix_to_filetime(now_unix - i64::from(days) * 86_400);
+    format!("(&{USERS_BASE_FILTER}(!(userAccountControl:1.2.840.113556.1.4.803:=2))(!(userAccountControl:1.2.840.113556.1.4.803:=65536))(pwdLastSet>=1)(pwdLastSet<={limit}))")
 }
 
 /// Contrôle LDAP « Tree Delete » (suppression d'un objet et de ses enfants).
@@ -1312,6 +1399,13 @@ mod tests {
         assert!(check_computer_entry(&user).is_err());
         assert!(ou_is_protected_name("OU=Domain Controllers,DC=selest,DC=local"));
         assert!(!ou_is_protected_name("OU=Postes,DC=selest,DC=local"));
+    }
+
+    #[test]
+    fn old_password_filter_excludes_disabled_never_expiring_and_must_change() {
+        let f = old_password_filter(1_800_000_000, 90);
+        assert!(f.contains(&format!("(pwdLastSet<={})", unix_to_filetime(1_800_000_000 - 90 * 86_400))));
+        assert!(f.contains("(pwdLastSet>=1)") && f.contains(":=65536))") && f.contains(":=2))"));
     }
 
     #[test]

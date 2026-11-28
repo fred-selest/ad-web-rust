@@ -102,6 +102,14 @@ pub trait Directory: Send + Sync {
     fn delete_ou(&self, _ctx: &AuthContext, _dn: &str) -> Result<()> { Err(unsupported("suppression d'OU")) }
     /// Stratégie de mot de passe et de verrouillage du domaine. Lecture seule.
     fn password_policy(&self, _ctx: &AuthContext) -> Result<PasswordPolicy> { Err(unsupported("stratégie de mot de passe")) }
+    /// Modifie la description d'un groupe (mêmes garde-fous que `check_group_target`).
+    fn update_group_description(&self, _ctx: &AuthContext, _dn: &str, _description: &str) -> Result<()> { Err(unsupported("modification de groupe")) }
+    /// Modifie la description d'une OU.
+    fn update_ou_description(&self, _ctx: &AuthContext, _dn: &str, _description: &str) -> Result<()> { Err(unsupported("modification d'OU")) }
+    /// Audit des mots de passe et comptes à risque (lecture seule). `max_age_days` : seuil d'ancienneté.
+    fn password_audit(&self, _ctx: &AuthContext, _max_age_days: u32) -> Result<Vec<crate::password_audit::AuditFinding>> {
+        Err(unsupported("audit des mots de passe"))
+    }
 }
 
 /// Erreur homogène pour une opération non prise en charge par un backend.

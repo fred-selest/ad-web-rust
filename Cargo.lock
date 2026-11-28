@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ad-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "ad-web"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "ad-core",
  "anyhow",

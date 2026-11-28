@@ -154,3 +154,4 @@ button.danger{background:#a3261b;color:#fff}
 .card,.kpi,.table-wrap,.empty-state{box-shadow:none}
 .pager a{background:var(--card);color:var(--primary)}
 }
+code.secret{display:inline-block;font-size:1.25rem;padding:.4rem .6rem;user-select:all;word-break:break-all}
