@@ -20,7 +20,7 @@ const NAV_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ("Comptes & journal", &[
         ("/verrouilles", "Verrouillés"), ("/laps", "LAPS"), ("/corbeille", "Corbeille"),
         ("/partages", "Partages"), ("/partages/domaine", "Partages AD"), ("/rapports", "Rapports"), ("/search", "Recherche"),
-        ("/audit", "Audit"),
+        ("/audit", "Audit"), ("/history", "Changements"),
     ]),
     ("Configuration", &[
         ("/domains", "Domaines"), ("/security", "Sécurité"), ("/password-policy", "Stratégie mdp"), ("/password-audit", "Audit mdp"), ("/m365", "M365"),
@@ -551,7 +551,7 @@ pub fn password_audit_page(csrf:&str, history:&[ad_core::password_audit::AuditRe
 <button>Lancer</button></form><p class="muted">Lecture seule : filtres LDAP sur les attributs des comptes, aucun mot de passe ni hash n'est lu.</p></div>"#, c=e(csrf)) } else { String::new() };
     let rows: String = history.iter().map(|r| format!(
         r#"<tr><td data-label="Date"><a href="/password-audit/report?id={id}">{d}</a></td><td data-label="Note">{s} / 100</td><td data-label="Constats">{n}</td><td data-label="Par">{a}</td></tr>"#,
-        id=e(&r.id), d=e(&r.created), s=r.score, n=r.open_findings(), a=e(&r.actor))).collect();
+        id=e(&r.id), d=e(&fmt_date(&r.created)), s=r.score, n=r.open_findings(), a=e(&r.actor))).collect();
     let empty = if history.is_empty() { r#"<div class="empty-state"><p>Aucun audit enregistré pour ce domaine.</p></div>"# } else { "" };
     layout_at("/password-audit", "Audit des mots de passe", csrf, &format!(r#"{run}<div class="card"><h2>Historique</h2><div class="table-wrap"><table><thead><tr><th scope="col">Date</th><th scope="col">Note</th><th scope="col">Constats ouverts</th><th scope="col">Par</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>"#,
         run=run, rows=rows, empty=empty))
@@ -569,12 +569,12 @@ pub fn audit_report_page(csrf:&str, r:&ad_core::password_audit::AuditReport, pre
     }).collect();
     let cmp = match previous {
         None => "<p class=\"muted\">Premier audit : aucune comparaison possible.</p>".to_string(),
-        Some((p, deltas)) if deltas.is_empty() => format!("<p class=\"muted\">Aucune évolution depuis l'audit du {} (note {} → {}).</p>", e(&p.created), p.score, r.score),
+        Some((p, deltas)) if deltas.is_empty() => format!("<p class=\"muted\">Aucune évolution depuis l'audit du {} (note {} → {}).</p>", e(&fmt_date(&p.created)), p.score, r.score),
         Some((p, deltas)) => {
             let rows: String = deltas.iter().map(|d| format!("<tr><td data-label=\"Contrôle\">{}</td><td data-label=\"Avant\">{}</td><td data-label=\"Après\">{}</td><td data-label=\"Nouveaux\">{}</td><td data-label=\"Corrigés\">{}</td></tr>",
                 e(&d.title), d.before, d.after, e(&d.new_accounts.join(", ")), e(&d.fixed_accounts.join(", ")))).collect();
             format!(r#"<p class="muted">Depuis l'audit du {} : note {} → {}.</p><div class="table-wrap"><table><thead><tr><th scope="col">Contrôle</th><th scope="col">Avant</th><th scope="col">Après</th><th scope="col">Nouveaux</th><th scope="col">Corrigés</th></tr></thead><tbody>{rows}</tbody></table></div>"#,
-                e(&p.created), p.score, r.score)
+                e(&fmt_date(&p.created)), p.score, r.score)
         }
     };
     let del = if can_delete { format!(r#"<form method="post" action="/password-audit/delete"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="id" value="{id}"><label><input type="checkbox" name="confirm" value="1" required> confirmer</label><button class="danger">Supprimer cet audit</button></form>"#, c=e(csrf), id=e(&r.id)) } else { String::new() };
@@ -582,8 +582,78 @@ pub fn audit_report_page(csrf:&str, r:&ad_core::password_audit::AuditReport, pre
     layout_at("/password-audit", "Rapport d'audit des mots de passe", csrf, &format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Note {score} / 100</h2><span class="badge {cls}">{open} constat(s) ouvert(s)</span></div>
 <p class="muted">{date} · {domain} · par {actor} · seuil d'ancienneté {days} j · <a href="/password-audit/export?id={id}&amp;format=csv">CSV</a> · <a href="/password-audit/export?id={id}&amp;format=json">JSON</a></p></div>
 <div class="card"><h2>Évolution</h2>{cmp}</div>{findings}{del}<p><a href="/password-audit">← Historique</a></p>"#,
-        score=r.score, cls=cls, open=r.open_findings(), date=e(&r.created), domain=e(&r.domain), actor=e(&r.actor), days=r.max_age_days,
+        score=r.score, cls=cls, open=r.open_findings(), date=e(&fmt_date(&r.created)), domain=e(&r.domain), actor=e(&r.actor), days=r.max_age_days,
         id=e(&r.id), cmp=cmp, findings=findings, del=del))
+}
+
+/// Date RFC 3339 lisible (`28/11/2026 21:54 UTC`) ; valeur brute si illisible.
+fn fmt_date(raw: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(raw).map(|d| d.with_timezone(&chrono::Utc).format("%d/%m/%Y %H:%M UTC").to_string())
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+/// `AAAAMMJJ-HHMMSS` -> `JJ/MM/AAAA HH:MM:SS` (nom brut si format inattendu).
+fn snapshot_label(n: &str) -> String {
+    match (n.get(0..4), n.get(4..6), n.get(6..8), n.get(9..11), n.get(11..13), n.get(13..15)) {
+        (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(se)) => format!("{d}/{mo}/{y} {h}:{mi}:{se}"),
+        _ => n.to_string(),
+    }
+}
+
+/// Chronologie des photos du domaine.
+pub fn history_page(csrf:&str, snaps:&[ad_core::history::SnapshotInfo], busy:bool, auto_daily:bool) -> String {
+    let rows: String = snaps.iter().enumerate().map(|(i, s)| {
+        let cmp = if i + 1 < snaps.len() { format!(r#"<a href="/history/diff?new={n}">changements depuis la précédente</a>"#, n=e(&s.name)) } else { "<span class=\"muted\">première photo</span>".to_string() };
+        let notes = if s.notes > 0 { format!(" <span class=\"badge warn\">{} note(s)</span>", s.notes) } else { String::new() };
+        format!(r#"<tr><td data-label="Photo">{c}{notes}</td><td data-label="Par">{by}</td><td data-label="Objets">{u} comptes · {g} groupes · {p} ordinateurs</td><td data-label="Comparer">{cmp}</td></tr>"#,
+            c=e(&fmt_date(&s.created)), notes=notes, by=e(&s.by), u=s.users, g=s.groups, p=s.computers, cmp=cmp)
+    }).collect();
+    let empty = if snaps.is_empty() { r#"<div class="empty-state"><p>Aucune photo du domaine.</p><p class="muted">Prenez une première photo : les suivantes seront comparées à elle.</p></div>"# } else { "" };
+    let action = if busy { "<p class=\"alert\" role=\"status\">Photo en cours… rechargez la page dans quelques instants.</p>".to_string() } else {
+        format!(r#"<form method="post" action="/history/snapshot"><input type="hidden" name="csrf_token" value="{c}"><button>Prendre une photo maintenant</button></form>"#, c=e(csrf)) };
+    let auto = if auto_daily { "Une photo est prise automatiquement à la première visite du jour d'un administrateur." } else { "Photo quotidienne automatique désactivée (AD_HISTORY_AUTO=false)." };
+    layout_at("/history", "Journal des changements", csrf, &format!(r#"<div class="card"><p>Une photo enregistre comptes, groupes et membres, ordinateurs, OU, liens et état des GPO. Deux photos comparées montrent ce qui a changé entre elles, y compris hors de cette interface (ADUC, PowerShell…).</p>
+<p class="muted">{auto} {max} photos conservées par domaine.</p>{action}</div>
+<div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">Photo</th><th scope="col">Par</th><th scope="col">Contenu</th><th scope="col">Comparer</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>"#,
+        auto=e(auto), max=ad_core::history::MAX_SNAPSHOTS, action=action, rows=rows, empty=empty))
+}
+
+pub struct DiffView<'a> {
+    pub old: &'a ad_core::history::Snapshot,
+    pub new: &'a ad_core::history::Snapshot,
+    pub names: &'a [String],
+    pub events: &'a [ad_core::history::ChangeEvent],
+    pub reverts: &'a std::collections::BTreeMap<String, ad_core::history::RevertRecord>,
+    pub can_revert: bool,
+}
+
+pub fn history_diff_page(csrf:&str, v:&DiffView) -> String {
+    let opt = |sel: &str| v.names.iter().map(|n| format!("<option value=\"{n}\"{s}>{l}</option>",
+        n=e(n), l=e(&snapshot_label(n)), s=if n == sel { " selected" } else { "" })).collect::<String>();
+    let picker = format!(r#"<form method="get" action="/history/diff" class="search adv"><label>De<select name="old">{o}</select></label><label>À<select name="new">{n}</select></label><button>Comparer</button></form>"#,
+        o=opt(&v.old.name), n=opt(&v.new.name));
+    let rows: String = v.events.iter().map(|ev| {
+        let key = ad_core::history::revert_key(&v.old.name, &v.new.name, &ev.id);
+        let action = match (&ev.revert, v.reverts.get(&key)) {
+            (_, Some(r)) => format!("<span class=\"badge ok\">annulé par {} le {}</span>", e(&r.by), e(&fmt_date(&r.at))),
+            (Some(rv), None) if v.can_revert => format!(r#"<form method="post" action="/history/revert" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="old" value="{o}"><input type="hidden" name="new" value="{n}"><input type="hidden" name="event" value="{id}"><button class="danger">{l}</button></form>"#,
+                c=e(csrf), o=e(&v.old.name), n=e(&v.new.name), id=e(&ev.id), l=e(rv.label())),
+            _ => String::new(),
+        };
+        format!(r#"<tr><td data-label="Gravité">{sev}</td><td data-label="Domaine">{sec}</td><td data-label="Changement"><strong>{t}</strong><br><span class="muted">{d}</span></td><td data-label="Action">{a}</td></tr>"#,
+            sev=sev_badge(ev.severity), sec=e(ad_core::history::section_label(&ev.section)), t=e(&ev.title), d=e(&ev.detail), a=action)
+    }).collect();
+    let crit = v.events.iter().filter(|x| x.severity == ad_core::models::Severity::Critical).count();
+    let summary = if v.events.is_empty() { "<div class=\"empty-state\"><p>Aucun changement entre ces deux photos.</p></div>".to_string() }
+        else { format!("<p>{} changement(s), dont <strong>{crit}</strong> critique(s).</p>", v.events.len()) };
+    let notes: String = v.old.data.notes.iter().chain(v.new.data.notes.iter()).map(|n| format!("<li>{}</li>", e(n))).collect();
+    let notes = if notes.is_empty() { String::new() } else { format!("<div class=\"card\"><h2>Photos incomplètes</h2><ul>{notes}</ul><p class=\"muted\">Les objets non lus peuvent apparaître à tort comme créés ou supprimés.</p></div>") };
+    let note_revert = "<p class=\"muted\">L'annulation est recalculée côté serveur à partir des deux photos et journalisée. Elle applique l'état de la photo de départ ; vérifiez qu'aucun changement plus récent n'a eu lieu.</p>";
+    layout_at("/history", "Changements du domaine", csrf, &format!(r#"<div class="card">{picker}<p class="muted">Du {oc} (par {ob}) au {nc} (par {nb}).</p>{summary}{nr}</div>{notes}
+<div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">Gravité</th><th scope="col">Domaine</th><th scope="col">Changement</th><th scope="col">Action</th></tr></thead><tbody>{rows}</tbody></table></div></div>
+<p><a href="/history">← Chronologie</a></p>"#,
+        picker=picker, oc=e(&fmt_date(&v.old.created)), ob=e(&v.old.by), nc=e(&fmt_date(&v.new.created)), nb=e(&v.new.by), summary=summary,
+        nr=if v.events.iter().any(|x| x.revert.is_some()) && v.can_revert { note_revert } else { "" }, notes=notes, rows=rows))
 }
 
 pub fn bitlocker_page(csrf:&str, rows:&[ad_core::models::BitlockerKey]) -> String {

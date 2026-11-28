@@ -26,6 +26,8 @@ struct State {
     computers: HashMap<String, Vec<Computer>>,
     ous: HashMap<String, Vec<OrganizationalUnit>>,
     gpos: HashMap<String, Vec<Gpo>>,
+    /// gPLink et blocage d'héritage par DN de conteneur (minuscules), pour le journal des changements.
+    gp_links: HashMap<String, (String, bool)>,
 }
 
 pub struct MockDirectory {
@@ -45,6 +47,7 @@ impl Default for MockDirectory {
                 computers: HashMap::new(),
                 ous: HashMap::new(),
                 gpos: HashMap::new(),
+                gp_links: HashMap::new(),
             }),
         }
     }
@@ -570,6 +573,52 @@ impl Directory for MockDirectory {
             lockout_threshold: 5, lockout_duration_min: Some(30), lockout_window_min: 30,
             fine_grained: vec![("PSO-Administrateurs".into(), 10, 16)],
         })
+    }
+
+    fn snapshot(&self, ctx: &AuthContext) -> Result<crate::history::SnapshotData> {
+        use crate::history::{SnapComputer, SnapGpo, SnapGroup, SnapOu, SnapUser, SnapshotData};
+        let st = self.state()?;
+        let users = st.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        let mut d = SnapshotData { base_dn: ctx.base_dn.clone(), ..Default::default() };
+        // Clés stables du mock (pas d'objectGUID) : identifiant, insensible aux déplacements.
+        for u in users {
+            d.users.insert(format!("u:{}", u.sam_account_name.to_ascii_lowercase()), SnapUser { dn: u.dn.clone(), name: u.sam_account_name.clone(),
+                upn: format!("{}@{}", u.sam_account_name, ctx.domain), mail: u.email.clone(), enabled: u.enabled,
+                pwd_never_expires: u.password_never_expires, admin: u.groups.iter().any(|g| group_is_privileged(g, false)) });
+        }
+        for g in st.groups.get(&ctx.domain).into_iter().flatten() {
+            let cn = group_cn(&g.dn);
+            let mut members: Vec<String> = users.iter().filter(|u| u.groups.iter().any(|ug| group_cn(ug) == cn)).map(|u| u.dn.clone()).collect();
+            members.sort_by_key(|m| m.to_ascii_lowercase());
+            d.groups.insert(format!("g:{}", g.name.to_ascii_lowercase()), SnapGroup { dn: g.dn.clone(), name: g.name.clone(),
+                privileged: group_is_privileged(&g.dn, false), members });
+        }
+        for c in st.computers.get(&ctx.domain).into_iter().flatten() {
+            d.computers.insert(format!("c:{}", c.name.to_ascii_lowercase()), SnapComputer { dn: c.dn.clone(), name: c.name.clone(), os: c.os.clone(), enabled: c.enabled });
+        }
+        for o in st.ous.get(&ctx.domain).into_iter().flatten() {
+            let (gplink, block) = st.gp_links.get(&o.dn.to_ascii_lowercase()).cloned().unwrap_or_default();
+            d.ous.insert(format!("o:{}", o.dn.to_ascii_lowercase()), SnapOu { dn: o.dn.clone(), name: o.name.clone(), gplink, block });
+        }
+        for g in st.gpos.get(&ctx.domain).into_iter().flatten() {
+            d.gpos.insert(g.guid.to_ascii_uppercase(), SnapGpo { name: g.name.clone(), flags: g.flags,
+                user_version: g.user_version.clone(), computer_version: g.computer_version.clone() });
+        }
+        Ok(d)
+    }
+
+    fn set_gplink(&self, ctx: &AuthContext, dn: &str, value: &str) -> Result<()> {
+        if !dn_within(dn, &ctx.base_dn) { return Err(AdError::Directory("conteneur hors du domaine actif".into())); }
+        let mut st = self.state()?;
+        st.gp_links.entry(dn.to_ascii_lowercase()).or_default().0 = value.to_string();
+        Ok(())
+    }
+
+    fn set_gpo_block(&self, ctx: &AuthContext, dn: &str, block: bool) -> Result<()> {
+        if !dn_within(dn, &ctx.base_dn) { return Err(AdError::Directory("OU hors du domaine actif".into())); }
+        let mut st = self.state()?;
+        st.gp_links.entry(dn.to_ascii_lowercase()).or_default().1 = block;
+        Ok(())
     }
 
     fn update_group_description(&self, ctx: &AuthContext, dn: &str, description: &str) -> Result<()> {

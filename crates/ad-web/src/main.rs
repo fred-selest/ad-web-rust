@@ -215,6 +215,8 @@ async fn main() -> anyhow::Result<()> {
         mfa: Arc::new(MfaStore::new(&config.data_dir)),
         templates: Arc::new(ad_core::templates::TemplateStore::new(&config.data_dir)?),
         pw_audit: Arc::new(ad_core::password_audit::AuditStore::new(&config.data_dir)?),
+        history: Arc::new(ad_core::history::HistoryStore::new(&config.data_dir)?),
+        snapshot_busy: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
     };
     // Purge périodique : retire les sessions expirées et ferme leurs connexions LDAP.
     {

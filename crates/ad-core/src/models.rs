@@ -293,6 +293,10 @@ pub enum Permission {
     DirectoryDelete,
     /// Création/suppression d'unités d'organisation (structure de l'annuaire) : Admin.
     ManageOu,
+    /// Journal des changements (photos du domaine, comparaison) : Admin.
+    ViewHistory,
+    /// Annulation d'un changement depuis le journal : Admin.
+    RevertChanges,
 }
 
 impl Permission {
@@ -302,7 +306,8 @@ impl Permission {
             Permission::DirectoryWrite | Permission::ApiRead | Permission::DomainShares => Role::Operator,
             Permission::ViewAudit | Permission::ViewSecurity | Permission::ViewM365
             | Permission::ViewReports | Permission::ApiDeleted | Permission::ApiShares
-            | Permission::ViewLaps | Permission::ViewBitlocker | Permission::DirectoryDelete | Permission::ManageOu => Role::Admin,
+            | Permission::ViewLaps | Permission::ViewBitlocker | Permission::DirectoryDelete | Permission::ManageOu
+            | Permission::ViewHistory | Permission::RevertChanges => Role::Admin,
         }
     }
 }

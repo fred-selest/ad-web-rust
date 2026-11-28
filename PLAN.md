@@ -53,11 +53,29 @@ Portées depuis `fred-selest/microsoft-active-directory` :
    « mot de passe non expirable » de la page Sécurité (bit 65536 au lieu de 524288) ; création de compte
    passée par `validate_new_user`.
 
+## Phase 6 (v1.3.0) — journal des changements
+
+Porté de `core/domain_history.py` + `routes/history/` :
+
+1. Photos du domaine (`/history`, Admin) : comptes (état, UPN, mail, adminCount, « n'expire jamais »), groupes et membres,
+   ordinateurs, OU (gPLink, blocage d'héritage), GPO (versions, état). Objets suivis par `objectGUID` : un compte
+   déplacé n'apparaît pas comme supprimé puis recréé. 90 photos conservées par domaine, JSON 0600 dans `data/snapshots/`.
+2. Photo automatique à la première visite du jour d'un Admin (`AD_HISTORY_AUTO`, défaut true) et photo manuelle.
+   Pas de photo nocturne : le portage ne conserve aucun mot de passe de compte de service.
+3. Comparaison de deux photos (`/history/diff`) : événements classés par gravité (ajout à un groupe privilégié =
+   critique), photos incomplètes signalées.
+4. Annulation (`/history/revert`, Admin) : retrait/remise d'un membre, réactivation/désactivation d'un compte,
+   liens de GPO et héritage d'une OU. L'opération est recalculée côté serveur depuis les photos (le navigateur
+   n'envoie que l'identifiant), les DN sont revalidés contre le domaine, le garde-fou de groupe s'applique,
+   une annulation ne peut être faite qu'une fois et chaque étape est journalisée.
+
+Différences avec le Python : pas de suivi des droits NTFS des partages (pas d'accès SMB), pas d'alerte mail
+(pas de SMTP), restauration de GPO et état des GPO non annulables (renvoi vers GPMC).
+
 ### Reste à porter (par priorité)
 
-- P2 : M365 / boîtes partagées en écriture et envoi des identifiants par mail : nécessitent Exchange Online
-  (PowerShell, hors Graph) et un relais SMTP à configurer, à cadrer.
-- P2 : journal des changements avec snapshot/revert.
+- P2 : M365 / boîtes partagées en écriture et envoi des identifiants ou d'alertes par mail : nécessitent Exchange
+  Online (PowerShell, hors Graph) et un relais SMTP à configurer, à cadrer.
 - P3 : GPO en écriture (lien, état, héritage, sauvegarde/restauration), favoris, clés API, sauvegardes, page
   d'administration (configuration actuelle par variables d'environnement), diagnostic et analyse des journaux.
 - P3 : partages SMB (droits NTFS, dossiers personnels) et résilience ransomware : appels PowerShell/SMB distants,

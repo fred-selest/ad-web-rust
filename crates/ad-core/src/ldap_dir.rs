@@ -1243,6 +1243,88 @@ impl Directory for LdapDirectory {
         Ok(policy)
     }
 
+    fn snapshot(&self, ctx: &AuthContext) -> Result<crate::history::SnapshotData> {
+        use crate::history::{SnapComputer, SnapGpo, SnapGroup, SnapOu, SnapUser, SnapshotData};
+        let mut d = SnapshotData { base_dn: ctx.base_dn.clone(), ..Default::default() };
+        let mut note_trunc = |what: &str, t: bool, notes: &mut Vec<String>| if t {
+            notes.push(format!("{what} : lecture interrompue à {MAX_SCAN} objets, photo incomplète."));
+        };
+        let mut users = Vec::new();
+        let (_, t) = self.scan_paged(ctx, &ctx.base_dn, Scope::Subtree, USERS_BASE_FILTER,
+            &["objectGUID", "sAMAccountName", "userPrincipalName", "mail", "userAccountControl", "adminCount"], MAX_SCAN,
+            |_, e| users.push(SearchEntry::construct(e)))?;
+        note_trunc("Utilisateurs", t, &mut d.notes);
+        for e in &users {
+            let uac: u32 = attr(e, "userAccountControl").parse().unwrap_or(0);
+            d.users.insert(guid_key(e), SnapUser { dn: e.dn.clone(), name: attr(e, "sAMAccountName"), upn: attr(e, "userPrincipalName"),
+                mail: attr(e, "mail"), enabled: uac & 2 == 0, pwd_never_expires: uac & 0x1_0000 != 0, admin: attr(e, "adminCount").trim() == "1" });
+        }
+        let mut groups = Vec::new();
+        let (_, t) = self.scan_paged(ctx, &ctx.base_dn, Scope::Subtree, "(objectClass=group)",
+            &["objectGUID", "sAMAccountName", "cn", "member", "adminCount"], MAX_SCAN, |_, e| groups.push(SearchEntry::construct(e)))?;
+        note_trunc("Groupes", t, &mut d.notes);
+        let mut ranged = 0usize;
+        for e in &groups {
+            let mut members: Vec<String> = Vec::new();
+            for (k, v) in &e.attrs {
+                if k.eq_ignore_ascii_case("member") || k.to_ascii_lowercase().starts_with("member;range=") {
+                    if k.contains(';') { ranged += 1; }
+                    members.extend(v.iter().cloned());
+                }
+            }
+            members.sort_by_key(|m| m.to_ascii_lowercase());
+            let name = { let s = attr(e, "sAMAccountName"); if s.is_empty() { attr(e, "cn") } else { s } };
+            d.groups.insert(guid_key(e), SnapGroup { dn: e.dn.clone(), privileged: group_is_privileged(&e.dn, attr(e, "adminCount").trim() == "1"),
+                name, members });
+        }
+        if ranged > 0 { d.notes.push(format!("{ranged} groupe(s) de plus de 1500 membres : membres partiellement lus.")); }
+        let mut computers = Vec::new();
+        let (_, t) = self.scan_paged(ctx, &ctx.base_dn, Scope::Subtree, "(objectCategory=computer)",
+            &["objectGUID", "cn", "operatingSystem", "userAccountControl"], MAX_SCAN, |_, e| computers.push(SearchEntry::construct(e)))?;
+        note_trunc("Ordinateurs", t, &mut d.notes);
+        for e in &computers {
+            let uac: u32 = attr(e, "userAccountControl").parse().unwrap_or(0);
+            d.computers.insert(guid_key(e), SnapComputer { dn: e.dn.clone(), name: attr(e, "cn"), os: attr(e, "operatingSystem"), enabled: uac & 2 == 0 });
+        }
+        let mut ous = Vec::new();
+        let (_, t) = self.scan_paged(ctx, &ctx.base_dn, Scope::Subtree, "(|(objectClass=organizationalUnit)(objectClass=domainDNS))",
+            &["objectGUID", "name", "gPLink", "gPOptions"], MAX_SCAN, |_, e| ous.push(SearchEntry::construct(e)))?;
+        note_trunc("Unités d'organisation", t, &mut d.notes);
+        for e in &ous {
+            d.ous.insert(guid_key(e), SnapOu { dn: e.dn.clone(), name: attr(e, "name"), gplink: attr(e, "gPLink").trim().to_string(),
+                block: attr(e, "gPOptions").trim().parse::<u32>().unwrap_or(0) & 1 == 1 });
+        }
+        match self.list_gpos(ctx, MAX_SCAN) {
+            Ok(gpos) => for g in gpos {
+                d.gpos.insert(g.guid.to_ascii_uppercase(), SnapGpo { name: g.name, flags: g.flags, user_version: g.user_version, computer_version: g.computer_version });
+            },
+            Err(e) => d.notes.push(format!("Stratégies de groupe illisibles : {e}")),
+        }
+        Ok(d)
+    }
+
+    fn set_gplink(&self, ctx: &AuthContext, dn: &str, value: &str) -> Result<()> {
+        if !dn_within(dn, &ctx.base_dn) { return Err(AdError::Directory("conteneur hors du domaine actif".into())); }
+        if value.len() > 8192 || value.contains(['\0', '\r', '\n']) { return Err(AdError::Directory("gPLink invalide".into())); }
+        self.search_entries(ctx, dn, Scope::Base, "(|(objectClass=organizationalUnit)(objectClass=domainDNS))", &["1.1"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound(dn.into()))?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let values: HashSet<&str> = if value.is_empty() { HashSet::new() } else { HashSet::from([value]) };
+        conn.with_timeout(self.op_timeout).modify(dn, vec![Mod::Replace("gPLink", values)])?.success()?;
+        Ok(())
+    }
+
+    fn set_gpo_block(&self, ctx: &AuthContext, dn: &str, block: bool) -> Result<()> {
+        if !dn_within(dn, &ctx.base_dn) { return Err(AdError::Directory("OU hors du domaine actif".into())); }
+        self.search_entries(ctx, dn, Scope::Base, "(objectClass=organizationalUnit)", &["1.1"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound(dn.into()))?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).modify(dn, vec![Mod::Replace("gPOptions", HashSet::from([if block { "1" } else { "0" }]))])?.success()?;
+        Ok(())
+    }
+
     fn update_group_description(&self, ctx: &AuthContext, dn: &str, description: &str) -> Result<()> {
         self.check_group_target(ctx, dn)?;
         let shared = self.conn(&ctx.id)?;
@@ -1300,6 +1382,16 @@ impl Directory for LdapDirectory {
             }
         }
         Ok(out)
+    }
+}
+
+/// objectGUID en hexadécimal (binaire, ou texte si ldap3 l'a jugé UTF-8 valide) ; DN minuscule à défaut.
+fn guid_key(e: &SearchEntry) -> String {
+    let bytes: Option<Vec<u8>> = e.bin_attrs.get("objectGUID").and_then(|v| v.first().cloned())
+        .or_else(|| e.attrs.get("objectGUID").and_then(|v| v.first()).map(|s| s.as_bytes().to_vec()));
+    match bytes {
+        Some(b) if !b.is_empty() => b.iter().map(|x| format!("{x:02x}")).collect(),
+        _ => format!("dn:{}", e.dn.to_ascii_lowercase()),
     }
 }
 

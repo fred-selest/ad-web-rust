@@ -24,6 +24,7 @@ pub mod proxy;
 pub mod jsonstore;
 pub mod templates;
 pub mod password_audit;
+pub mod history;
 
 use thiserror::Error;
 

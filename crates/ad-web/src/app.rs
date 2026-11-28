@@ -41,6 +41,9 @@ pub struct AppState {
     pub mfa: Arc<MfaStore>,
     pub templates: Arc<ad_core::templates::TemplateStore>,
     pub pw_audit: Arc<ad_core::password_audit::AuditStore>,
+    pub history: Arc<ad_core::history::HistoryStore>,
+    /// Domaines dont une photo est en cours (une seule à la fois par domaine).
+    pub snapshot_busy: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,6 +100,20 @@ pub struct OuCreateForm {
     #[serde(default)] pub name: String,
     #[serde(default)] pub description: String,
     #[serde(default)] pub parent: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct DiffQuery {
+    #[serde(default)] pub old: String,
+    #[serde(default)] pub new: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RevertForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub old: String,
+    #[serde(default)] pub new: String,
+    #[serde(default)] pub event: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -645,6 +662,10 @@ pub fn router(state: AppState) -> Router {
         .route("/password-audit/report", get(password_audit_report))
         .route("/password-audit/export", get(password_audit_export))
         .route("/password-audit/delete", post(password_audit_delete))
+        .route("/history", get(history_list))
+        .route("/history/snapshot", post(history_snapshot))
+        .route("/history/diff", get(history_diff))
+        .route("/history/revert", post(history_revert))
         .route("/gpo", get(gpo_list))
         .route("/gpo/detail", get(gpo_detail))
         .route("/alerts", get(alerts_list))
@@ -914,6 +935,10 @@ async fn dashboard(State(st): State<AppState>, headers: header::HeaderMap) -> Re
     let c2 = ctx.clone();
     let score = run_blocking(move || dir.security_snapshot(&c2)).await.map(|s| s.score).unwrap_or(0);
     let audit = st.audit.tail(6).unwrap_or_default();
+    if st.config.history_auto_daily && ctx.role.allows(Permission::ViewHistory)
+        && !st.history.taken_today(&ctx.domain).unwrap_or(true) {
+        spawn_snapshot(&st, &ctx, &format!("{} (photo quotidienne)", session.username));
+    }
     html(StatusCode::OK, h::dashboard_page(&session.csrf, &ctx.domain, &format!("{:?}", ctx.role), &users, &groups, &computers, score, &audit))
 }
 
@@ -2451,6 +2476,119 @@ async fn password_audit_delete(State(st): State<AppState>, headers: header::Head
     }
 }
 
+// ---- Journal des changements (photos du domaine, comparaison, annulation) ----
+
+/// Lance une photo en arrière-plan ; `false` si une photo de ce domaine est déjà en cours.
+fn spawn_snapshot(st: &AppState, ctx: &AuthContext, by: &str) -> bool {
+    let key = ctx.domain.to_ascii_lowercase();
+    match st.snapshot_busy.lock() {
+        Ok(mut busy) => { if !busy.insert(key.clone()) { return false; } }
+        Err(_) => return false,
+    }
+    let (st2, c2, by) = (st.clone(), ctx.clone(), by.to_string());
+    tokio::spawn(async move {
+        let (dir, c3) = (st2.directory.clone(), c2.clone());
+        match run_blocking(move || dir.snapshot(&c3)).await {
+            Ok(data) => match st2.history.save(&c2.domain, &by, data) {
+                Ok(s) => audit_result(&st2, "history_snapshot_ok", &by, &c2.domain, &s.name),
+                Err(e) => { tracing::error!(error = %e, "photo du domaine non enregistrée");
+                    audit_result(&st2, "history_snapshot_fail", &by, &c2.domain, &e.to_string()) }
+            },
+            Err(e) => audit_result(&st2, "history_snapshot_fail", &by, &c2.domain, &e.to_string()),
+        }
+        if let Ok(mut busy) = st2.snapshot_busy.lock() { busy.remove(&key); }
+    });
+    true
+}
+
+fn snapshot_running(st: &AppState, domain: &str) -> bool {
+    st.snapshot_busy.lock().map(|b| b.contains(&domain.to_ascii_lowercase())).unwrap_or(false)
+}
+
+async fn history_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewHistory) { Ok(c) => c, Err(r) => return r };
+    match st.history.list(&ctx.domain, ad_core::history::MAX_SNAPSHOTS) {
+        Ok(v) => html(StatusCode::OK, h::history_page(&session.csrf, &v, snapshot_running(&st, &ctx.domain), st.config.history_auto_daily)),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+async fn history_snapshot(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "history_snapshot") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "history_snapshot", Permission::ViewHistory) { return r; }
+    if let Err(r) = audit_required(&st, &w.session.csrf, "history_snapshot_attempt", &w.session.username, &w.ctx.domain, "photo manuelle") { return r; }
+    spawn_snapshot(&st, &w.ctx, &w.session.username);
+    redirect("/history")
+}
+
+/// Charge deux photos (par défaut : `new` = la plus récente, `old` = celle qui la précède).
+fn load_pair(st: &AppState, domain: &str, old: &str, new: &str)
+    -> std::result::Result<(ad_core::history::Snapshot, ad_core::history::Snapshot, Vec<String>), String> {
+    let names = st.history.names(domain).map_err(|e| e.to_string())?;
+    let new = if new.is_empty() { names.first().cloned().ok_or("aucune photo")? } else { new.to_string() };
+    let old = if old.is_empty() { st.history.previous(domain, &new).map_err(|e| e.to_string())?.ok_or("aucune photo antérieure à comparer")? } else { old.to_string() };
+    let (a, b) = (st.history.load(domain, &old).map_err(|e| e.to_string())?, st.history.load(domain, &new).map_err(|e| e.to_string())?);
+    // Toujours de la plus ancienne vers la plus récente : le sens des annulations en dépend.
+    if a.name > b.name { return Err("la photo de départ doit précéder la photo d'arrivée".into()); }
+    Ok((a, b, names))
+}
+
+async fn history_diff(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<DiffQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewHistory) { Ok(c) => c, Err(r) => return r };
+    let (old, new, names) = match load_pair(&st, &ctx.domain, q.old.trim(), q.new.trim()) {
+        Ok(p) => p, Err(m) => return page(StatusCode::NOT_FOUND, &session.csrf, "Comparaison impossible", &m),
+    };
+    let events = ad_core::history::diff(&old.data, &new.data);
+    let reverts = st.history.reverts(&ctx.domain).unwrap_or_default();
+    html(StatusCode::OK, h::history_diff_page(&session.csrf, &h::DiffView { old: &old, new: &new, names: &names, events: &events,
+        reverts: &reverts, can_revert: ctx.role.allows(Permission::RevertChanges) }))
+}
+
+async fn history_revert(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<RevertForm>) -> Response {
+    use ad_core::history::Revert;
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "history_revert") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "history_revert", Permission::RevertChanges) { return r; }
+    let (old, new, _) = match load_pair(&st, &w.ctx.domain, f.old.trim(), f.new.trim()) {
+        Ok(p) => p, Err(m) => return page(StatusCode::NOT_FOUND, &w.session.csrf, "Introuvable", &m),
+    };
+    // L'opération est recalculée depuis les photos : le formulaire ne transmet que l'identifiant.
+    let events = ad_core::history::diff(&old.data, &new.data);
+    let Some(ev) = events.into_iter().find(|e| e.id == f.event) else {
+        return page(StatusCode::NOT_FOUND, &w.session.csrf, "Introuvable", "Changement introuvable entre ces photos.");
+    };
+    let Some(rv) = ev.revert.clone() else {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Ce changement ne peut pas être annulé automatiquement.");
+    };
+    if !rv.within(&w.ctx.base_dn) {
+        audit_result(&st, "history_revert_denied_dn", &w.session.username, &w.ctx.domain, &ev.title);
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", "Objet hors du domaine actif.");
+    }
+    let back = format!("/history/diff?old={}&new={}", old.name, new.name);
+    let key = ad_core::history::revert_key(&old.name, &new.name, &ev.id);
+    if let Err(e) = st.history.mark_reverted(&w.ctx.domain, &key, &w.session.username) {
+        return page(StatusCode::CONFLICT, &w.session.csrf, "Refusé", &e.to_string());
+    }
+    let (dir, c2, op) = (st.directory.clone(), w.ctx.clone(), rv.clone());
+    let detail = format!("{} [{}]", ev.title, rv.label());
+    let res = audited(&st, &w, "history_revert", &detail, move || match &op {
+        Revert::RemoveMember { group, member } => { dir.check_group_target(&c2, group)?; dir.remove_from_groups(&c2, member, std::slice::from_ref(group)) }
+        Revert::AddMember { group, member } => { dir.check_group_target(&c2, group)?; dir.add_to_groups(&c2, member, std::slice::from_ref(group)) }
+        Revert::SetEnabled { dn, enabled: true } => dir.enable_user(&c2, dn),
+        Revert::SetEnabled { dn, enabled: false } => dir.disable_user(&c2, dn),
+        Revert::SetGplink { dn, value } => dir.set_gplink(&c2, dn, value),
+        Revert::SetBlock { dn, block } => dir.set_gpo_block(&c2, dn, *block),
+    }).await;
+    match res {
+        Ok(()) => redirect(&back),
+        Err(r) => {
+            if let Err(e) = st.history.unmark_reverted(&w.ctx.domain, &key) { tracing::error!(error = %e, "réservation d'annulation non libérée"); }
+            r
+        }
+    }
+}
+
 /// GET /api/forest : instantané de la forêt (domaines, niveaux fonctionnels, confiances).
 async fn api_forest(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
     let session = match json_session(&st, &headers) { Ok(s)=>s, Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise") };
@@ -2642,7 +2780,7 @@ mod tests {
             login_cooldown: Duration::from_secs(900), rate_window: Duration::from_secs(60),
             rate_api_max: rate_api, rate_write_max: rate_write,
             alert_interval: Duration::from_secs(3600), alert_expiry_days: 14,
-            mfa_required: false, mfa_enrollment: true, mfa_recovery_codes: vec![],
+            mfa_required: false, mfa_enrollment: true, mfa_recovery_codes: vec![], history_auto_daily: false,
         };
         let mock = Arc::new(MockDirectory::default());
         let state = AppState {
@@ -2657,6 +2795,8 @@ mod tests {
             offboard: Arc::new(OffboardStore::new(&dir.join("offboard")).unwrap()),
             templates: Arc::new(ad_core::templates::TemplateStore::new(dir).unwrap()),
             pw_audit: Arc::new(ad_core::password_audit::AuditStore::new(dir).unwrap()),
+            history: Arc::new(ad_core::history::HistoryStore::new(dir).unwrap()),
+            snapshot_busy: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         };
         (state, mock)
     }
@@ -3655,6 +3795,82 @@ mod tests {
         let (code, csv) = get_body(&app, "/alerts/export?format=csv", &operator).await;
         assert_eq!(code, StatusCode::OK);
         assert!(csv.trim_start_matches('\u{feff}').starts_with("categorie,compte") && csv.contains("verrouille,mmartin"));
+    }
+
+    /// Prend une photo via la route et attend son enregistrement (tâche de fond).
+    async fn take_snapshot(app: &Router, st: &AppState, cookie: &str) -> String {
+        let before = st.history.names("selest.local").unwrap().len();
+        assert_eq!(post(app, st, "/history/snapshot", cookie, &[], None).await.status(), StatusCode::SEE_OTHER);
+        for _ in 0..200 {
+            let names = st.history.names("selest.local").unwrap();
+            if names.len() > before && !snapshot_running(st, "selest.local") { return names[0].clone(); }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("photo non enregistrée");
+    }
+
+    #[tokio::test]
+    async fn history_detects_out_of_band_changes_and_reverts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(status(&app, "/history", &operator).await, StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/history/snapshot", &operator, &[], None).await.status(), StatusCode::FORBIDDEN);
+        let first = take_snapshot(&app, &st, &admin).await;
+        // Changements faits hors de l'interface (ADUC, PowerShell…) : seul le journal les révèle.
+        let ctx = ctx_of(&st, &admin);
+        let admins = "CN=Domain Admins,CN=Users,DC=selest,DC=local";
+        st.directory.add_to_groups(&ctx, MARIE, &[admins.to_string()]).unwrap();
+        st.directory.set_gpo_block(&ctx, "OU=Serveurs,DC=selest,DC=local", true).unwrap();
+        let second = take_snapshot(&app, &st, &admin).await;
+        assert!(second > first);
+        let (code, body) = get_body(&app, "/history/diff", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("mmartin ajouté à Domain Admins") && body.contains("critique"), "{body}");
+        assert!(body.contains("Héritage des stratégies bloqué sur Serveurs"));
+        let id = |title: &str| {
+            let old = st.history.load("selest.local", &first).unwrap();
+            let new = st.history.load("selest.local", &second).unwrap();
+            ad_core::history::diff(&old.data, &new.data).into_iter().find(|e| e.title.starts_with(title)).unwrap().id
+        };
+        let ev = id("mmartin ajouté");
+        let fields = [("old", first.as_str()), ("new", second.as_str()), ("event", ev.as_str())];
+        assert_eq!(post(&app, &st, "/history/revert", &operator, &fields, None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/history/revert", &admin, &fields, None).await.status(), StatusCode::SEE_OTHER);
+        assert!(!user_of(&st, &admin, MARIE).groups.iter().any(|g| g.contains("Domain Admins")));
+        assert_eq!(post(&app, &st, "/history/revert", &admin, &fields, None).await.status(), StatusCode::CONFLICT, "pas de double annulation");
+        let (_, body) = get_body(&app, &format!("/history/diff?old={first}&new={second}"), &admin).await;
+        assert!(body.contains("annulé par"));
+        let blk = id("Héritage");
+        assert_eq!(post(&app, &st, "/history/revert", &admin, &[("old", &first), ("new", &second), ("event", &blk)], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(!st.directory.snapshot(&ctx).unwrap().ous.values().find(|o| o.name == "Serveurs").unwrap().block);
+        // Identifiant forgé, sens inversé : refus.
+        assert_eq!(post(&app, &st, "/history/revert", &admin, &[("old", &first), ("new", &second), ("event", "0000")], None).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(status(&app, &format!("/history/diff?old={second}&new={first}"), &admin).await, StatusCode::NOT_FOUND);
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(log.contains("history_revert_ok") && log.contains("history_snapshot_ok"));
+    }
+
+    #[tokio::test]
+    async fn history_revert_revalidates_tampered_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let first = take_snapshot(&app, &st, &admin).await;
+        let second = take_snapshot(&app, &st, &admin).await;
+        // Photo modifiée sur disque : un membre ajouté hors du domaine ne doit jamais être touché.
+        let path = dir.path().join("snapshots/selest.local").join(format!("{second}.json"));
+        let mut snap: ad_core::history::Snapshot = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        snap.data.groups.values_mut().next().unwrap().members.push("CN=Victime,DC=autre,DC=local".into());
+        std::fs::write(&path, serde_json::to_string(&snap).unwrap()).unwrap();
+        let old = st.history.load("selest.local", &first).unwrap();
+        let ev = ad_core::history::diff(&old.data, &snap.data).into_iter().find(|e| e.title.contains("Victime")).unwrap();
+        let r = post(&app, &st, "/history/revert", &admin, &[("old", &first), ("new", &second), ("event", &ev.id)], None).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(st.history.reverts("selest.local").unwrap().is_empty());
     }
 
     #[tokio::test]

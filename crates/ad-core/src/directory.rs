@@ -110,6 +110,12 @@ pub trait Directory: Send + Sync {
     fn password_audit(&self, _ctx: &AuthContext, _max_age_days: u32) -> Result<Vec<crate::password_audit::AuditFinding>> {
         Err(unsupported("audit des mots de passe"))
     }
+    /// Photo de l'état du domaine pour le journal des changements (lecture seule).
+    fn snapshot(&self, _ctx: &AuthContext) -> Result<crate::history::SnapshotData> { Err(unsupported("photo du domaine")) }
+    /// Remplace le gPLink d'une OU ou du domaine (annulation d'un changement de liens). Vide = aucun lien.
+    fn set_gplink(&self, _ctx: &AuthContext, _dn: &str, _value: &str) -> Result<()> { Err(unsupported("liens de GPO")) }
+    /// Bloque (`true`) ou rétablit l'héritage des stratégies sur une OU (gPOptions).
+    fn set_gpo_block(&self, _ctx: &AuthContext, _dn: &str, _block: bool) -> Result<()> { Err(unsupported("héritage des GPO")) }
 }
 
 /// Erreur homogène pour une opération non prise en charge par un backend.
