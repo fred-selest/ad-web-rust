@@ -7,7 +7,7 @@ use crate::{
     directory::Directory,
     models::{group_is_privileged, mask_recovery_key, normalize_guid, page_window, parse_gplink, unix_to_filetime,
              AccountAlerts, AuthContext, BitlockerKey, Computer, Count, DeletedObject, Finding, Gpo, GpoDetail, GpoLink, Group,
-             GroupDetail, HitKind, LapsEntry, NewUser, ObjectKind, OrganizationalUnit, Page, Role, SearchHit, SecuritySnapshot,
+             GroupDetail, HitKind, LapsEntry, NewGroup, NewUser, PasswordPolicy, ObjectKind, OrganizationalUnit, Page, Role, SearchHit, SecuritySnapshot,
              Severity, Share, UpnList, User, UserEdit, UserSearch, UserState, MAX_SCAN},
     offboarding::{parent_dn, rdn_of},
     search::rank_hits,
@@ -206,6 +206,18 @@ impl LdapDirectory {
         let filter = format!("(&(objectClass=group)(cn={}))", escape_ldap_filter(group));
         Ok(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree, &filter, &["1.1"], 1)?
             .into_iter().next().map(|e| e.dn))
+    }
+
+    /// Charge un ordinateur cible et applique `check_computer_entry`.
+    fn load_computer(&self, ctx: &AuthContext, dn: &str) -> Result<SearchEntry> {
+        if !dn_within(dn, &ctx.base_dn) {
+            return Err(AdError::Directory("ordinateur hors du domaine actif".into()));
+        }
+        let e = self.search_entries(ctx, dn, Scope::Base, "(objectClass=*)",
+            &["objectClass", "userAccountControl", "isCriticalSystemObject"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound(dn.into()))?;
+        check_computer_entry(&e)?;
+        Ok(e)
     }
 
     /// Charge la cible d'une écriture et applique les garde-fous (voir `Directory::check_write_target`).
@@ -1066,6 +1078,189 @@ impl Directory for LdapDirectory {
         }).sum();
         Ok(SecuritySnapshot { score: (100u16.saturating_sub(penalty)) as u8, findings })
     }
+
+    fn delete_user(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        self.load_target(ctx, dn, true)?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        // Tree Delete : un compte peut porter des objets enfants (périphériques ActiveSync, etc.).
+        conn.with_timeout(self.op_timeout).with_controls(vec![tree_delete()]).delete(dn)?.success()?;
+        Ok(())
+    }
+
+    fn create_group(&self, ctx: &AuthContext, group: &NewGroup, ou: &str) -> Result<String> {
+        if !dn_within(ou, &ctx.base_dn) {
+            return Err(AdError::Directory("OU hors du domaine actif".into()));
+        }
+        let taken = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            &format!("(sAMAccountName={})", escape_ldap_filter(&group.name)), &["1.1"], 1)?;
+        if !taken.is_empty() {
+            return Err(AdError::Directory("ce nom est déjà utilisé dans le domaine".into()));
+        }
+        let dn = format!("CN={},{ou}", escape_dn_value(&group.name));
+        let gt = group.group_type().to_string();
+        let mut attrs: Vec<(&str, HashSet<&str>)> = vec![
+            ("objectClass", HashSet::from(["top", "group"])),
+            ("sAMAccountName", HashSet::from([group.name.as_str()])),
+            ("groupType", HashSet::from([gt.as_str()])),
+        ];
+        if !group.description.is_empty() { attrs.push(("description", HashSet::from([group.description.as_str()]))); }
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).add(&dn, attrs)?.success()?;
+        Ok(dn)
+    }
+
+    fn delete_group(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        if !dn_within(dn, &ctx.base_dn) {
+            return Err(AdError::Directory("groupe hors du domaine actif".into()));
+        }
+        let e = self.search_entries(ctx, dn, Scope::Base, "(objectClass=group)",
+            &["adminCount", "isCriticalSystemObject"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound(dn.into()))?;
+        if group_is_privileged(&e.dn, attr(&e, "adminCount").trim() == "1")
+            || attr(&e, "isCriticalSystemObject").eq_ignore_ascii_case("TRUE") {
+            return Err(AdError::Directory("cible refusée : groupe système ou privilégié, suppression interdite".into()));
+        }
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).delete(dn)?.success()?;
+        Ok(())
+    }
+
+    fn set_computer_enabled(&self, ctx: &AuthContext, dn: &str, enabled: bool) -> Result<()> {
+        let e = self.load_computer(ctx, dn)?;
+        let uac: u32 = attr(&e, "userAccountControl").trim().parse()
+            .map_err(|_| AdError::Directory("userAccountControl illisible, abandon".into()))?;
+        let value = if enabled { uac & !2 } else { uac | 2 }.to_string();
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).modify(dn, vec![Mod::Replace("userAccountControl", HashSet::from([value.as_str()]))])?
+            .success()?;
+        Ok(())
+    }
+
+    fn move_computer(&self, ctx: &AuthContext, dn: &str, target_ou: &str) -> Result<()> {
+        self.load_computer(ctx, dn)?;
+        if !dn_within(target_ou, &ctx.base_dn) {
+            return Err(AdError::Directory("OU hors du domaine actif".into()));
+        }
+        let rdn = rdn_of(dn);
+        if rdn.is_empty() { return Err(AdError::Directory("DN invalide".into())); }
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).modifydn(dn, rdn, true, Some(target_ou))?.success()?;
+        Ok(())
+    }
+
+    fn delete_computer(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        self.load_computer(ctx, dn)?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        // Tree Delete : les objets BitLocker/LAPS/Hyper-V sont des enfants de l'ordinateur.
+        conn.with_timeout(self.op_timeout).with_controls(vec![tree_delete()]).delete(dn)?.success()?;
+        Ok(())
+    }
+
+    fn create_ou(&self, ctx: &AuthContext, name: &str, description: &str, parent: &str) -> Result<String> {
+        if !dn_within(parent, &ctx.base_dn) {
+            return Err(AdError::Directory("conteneur parent hors du domaine actif".into()));
+        }
+        let dn = format!("OU={},{parent}", escape_dn_value(name));
+        let mut attrs: Vec<(&str, HashSet<&str>)> = vec![
+            ("objectClass", HashSet::from(["top", "organizationalUnit"])),
+            ("ou", HashSet::from([name])),
+        ];
+        if !description.is_empty() { attrs.push(("description", HashSet::from([description]))); }
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).add(&dn, attrs)?.success()?;
+        Ok(dn)
+    }
+
+    fn delete_ou(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        if !dn_within(dn, &ctx.base_dn) || dn.trim().eq_ignore_ascii_case(ctx.base_dn.trim()) {
+            return Err(AdError::Directory("OU hors du domaine actif".into()));
+        }
+        let e = self.search_entries(ctx, dn, Scope::Base, "(objectClass=organizationalUnit)",
+            &["isCriticalSystemObject"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound(dn.into()))?;
+        if attr(&e, "isCriticalSystemObject").eq_ignore_ascii_case("TRUE") || ou_is_protected_name(dn) {
+            return Err(AdError::Directory("cible refusée : OU système".into()));
+        }
+        let children = self.search_entries(ctx, dn, Scope::OneLevel, "(objectClass=*)", &["1.1"], 1)?;
+        if !children.is_empty() {
+            return Err(AdError::Directory("OU non vide : déplacez ou supprimez d'abord son contenu".into()));
+        }
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let res = conn.with_timeout(self.op_timeout).delete(dn)?;
+        // 50 = insufficientAccessRights : cas typique d'une OU « protégée contre la suppression accidentelle ».
+        if res.rc == 50 {
+            return Err(AdError::Directory("suppression refusée par AD : OU protégée contre la suppression accidentelle (décocher la protection dans ADUC)".into()));
+        }
+        res.success()?;
+        Ok(())
+    }
+
+    fn password_policy(&self, ctx: &AuthContext) -> Result<PasswordPolicy> {
+        let e = self.search_entries(ctx, &ctx.base_dn, Scope::Base, "(objectClass=*)",
+            &["minPwdLength", "pwdHistoryLength", "maxPwdAge", "minPwdAge", "pwdProperties",
+              "lockoutThreshold", "lockoutDuration", "lockOutObservationWindow"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound(ctx.base_dn.clone()))?;
+        let mut policy = policy_from_entry(&e);
+        // PSO : lisibles seulement avec des droits suffisants ; un refus n'est pas une erreur.
+        let pso_base = format!("CN=Password Settings Container,CN=System,{}", ctx.base_dn);
+        if let Ok(psos) = self.search_entries(ctx, &pso_base, Scope::OneLevel, "(objectClass=msDS-PasswordSettings)",
+            &["cn", "msDS-PasswordSettingsPrecedence", "msDS-MinimumPasswordLength"], 50) {
+            policy.fine_grained = psos.iter().map(|p| (attr(p, "cn"),
+                attr(p, "msDS-PasswordSettingsPrecedence").parse().unwrap_or(0),
+                attr(p, "msDS-MinimumPasswordLength").parse().unwrap_or(0))).collect();
+            policy.fine_grained.sort_by_key(|p| p.1);
+        }
+        Ok(policy)
+    }
+}
+
+/// Contrôle LDAP « Tree Delete » (suppression d'un objet et de ses enfants).
+fn tree_delete() -> RawControl {
+    RawControl { ctype: "1.2.840.113556.1.4.805".into(), crit: true, val: None }
+}
+
+/// OU que l'outil refuse toujours de supprimer, quel que soit le rôle.
+fn ou_is_protected_name(dn: &str) -> bool {
+    rdn_of(dn).eq_ignore_ascii_case("OU=Domain Controllers")
+}
+
+/// Garde-fou ordinateur : objet `computer`, jamais un contrôleur de domaine (SERVER_TRUST_ACCOUNT
+/// 0x2000 ou PARTIAL_SECRETS_ACCOUNT 0x4000000 pour un RODC).
+fn check_computer_entry(e: &SearchEntry) -> Result<()> {
+    let is_computer = e.attrs.get("objectClass").is_some_and(|c| c.iter().any(|c| c.eq_ignore_ascii_case("computer")));
+    if !is_computer {
+        return Err(AdError::Directory("cible refusée : ce n'est pas un ordinateur".into()));
+    }
+    let uac: u32 = attr(e, "userAccountControl").trim().parse().unwrap_or(0);
+    if uac & 0x2000 != 0 || uac & 0x0400_0000 != 0 || attr(e, "isCriticalSystemObject").eq_ignore_ascii_case("TRUE") {
+        return Err(AdError::Directory("cible refusée : contrôleur de domaine".into()));
+    }
+    Ok(())
+}
+
+fn policy_from_entry(e: &SearchEntry) -> PasswordPolicy {
+    let num = |n: &str| attr(e, n).trim().parse::<u32>().unwrap_or(0);
+    let props = num("pwdProperties");
+    PasswordPolicy {
+        min_length: num("minPwdLength"),
+        history: num("pwdHistoryLength"),
+        max_age_days: PasswordPolicy::interval_minutes(&attr(e, "maxPwdAge")).map(|m| m / 1440),
+        min_age_days: PasswordPolicy::interval_minutes(&attr(e, "minPwdAge")).unwrap_or(0) / 1440,
+        complexity: props & 1 != 0,
+        reversible: props & 16 != 0,
+        lockout_threshold: num("lockoutThreshold"),
+        lockout_duration_min: PasswordPolicy::interval_minutes(&attr(e, "lockoutDuration")),
+        lockout_window_min: PasswordPolicy::interval_minutes(&attr(e, "lockOutObservationWindow")).unwrap_or(0),
+        fine_grained: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1103,6 +1298,35 @@ mod tests {
         AuthContext { id: "c".into(), server: "s".into(), port: 389, ssl: false, start_tls: false,
             base_dn: "DC=selest,DC=local".into(), bind_dn: "SELEST\\jean".into(), domain: "selest.local".into(),
             username: "jean".into(), role, groups: vec![] }
+    }
+
+    #[test]
+    fn computer_guard_rejects_domain_controllers_and_non_computers() {
+        let pc = entry(&[("objectClass", &["top", "user", "computer"]), ("userAccountControl", &["4096"])]);
+        assert!(check_computer_entry(&pc).is_ok());
+        let dc = entry(&[("objectClass", &["computer"]), ("userAccountControl", &["532480"])]);
+        assert!(check_computer_entry(&dc).is_err());
+        let rodc = entry(&[("objectClass", &["computer"]), ("userAccountControl", &["83890176"])]);
+        assert!(check_computer_entry(&rodc).is_err());
+        let user = entry(&[("objectClass", &["user"]), ("userAccountControl", &["512"])]);
+        assert!(check_computer_entry(&user).is_err());
+        assert!(ou_is_protected_name("OU=Domain Controllers,DC=selest,DC=local"));
+        assert!(!ou_is_protected_name("OU=Postes,DC=selest,DC=local"));
+    }
+
+    #[test]
+    fn password_policy_is_decoded_from_domain_root() {
+        let e = entry(&[("minPwdLength", &["7"]), ("pwdHistoryLength", &["24"]),
+            ("maxPwdAge", &["-36288000000000"]), ("minPwdAge", &["-864000000000"]), ("pwdProperties", &["1"]),
+            ("lockoutThreshold", &["0"]), ("lockoutDuration", &["-18000000000"]), ("lockOutObservationWindow", &["-18000000000"])]);
+        let p = policy_from_entry(&e);
+        assert_eq!((p.min_length, p.history, p.max_age_days, p.min_age_days), (7, 24, Some(42), 1));
+        assert!(p.complexity && !p.reversible);
+        assert_eq!((p.lockout_duration_min, p.lockout_window_min), (Some(30), 30));
+        let never = entry(&[("maxPwdAge", &["-9223372036854775808"])]);
+        assert_eq!(policy_from_entry(&never).max_age_days, None);
+        let f = p.findings();
+        assert!(f.iter().any(|x| x.contains("Longueur")) && f.iter().any(|x| x.contains("verrouillage")));
     }
 
     #[test]

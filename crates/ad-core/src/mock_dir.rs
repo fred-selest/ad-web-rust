@@ -5,7 +5,7 @@ use crate::{
     AdError, Result,
     directory::Directory,
     models::{group_cn, group_is_privileged, mask_recovery_key, normalize_guid, page_window, AccountAlerts, AuthContext, BitlockerKey,
-             Computer, Count, DeletedObject, Finding, Gpo, GpoDetail, GpoLink, Group, GroupDetail, HitKind, LapsEntry, NewUser,
+             Computer, Count, DeletedObject, Finding, Gpo, GpoDetail, GpoLink, Group, GroupDetail, HitKind, LapsEntry, NewGroup, NewUser, PasswordPolicy,
              ObjectKind, OrganizationalUnit, Page, Role, SearchHit, SecuritySnapshot, Severity, Share, UpnList, User, UserEdit,
              UserSearch, UserState},
     search::rank_hits,
@@ -466,6 +466,109 @@ impl Directory for MockDirectory {
     }
 
 
+    fn delete_user(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        let mut st = self.state()?;
+        let users = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        let before = users.len();
+        users.retain(|u| u.dn != dn);
+        if users.len() == before { return Err(AdError::NotFound(dn.into())); }
+        Ok(())
+    }
+
+    fn create_group(&self, ctx: &AuthContext, group: &NewGroup, ou: &str) -> Result<String> {
+        if !dn_within(ou, &ctx.base_dn) {
+            return Err(AdError::Directory("OU hors du domaine actif".into()));
+        }
+        let mut st = self.state()?;
+        let groups = st.groups.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        if groups.iter().any(|g| g.name.eq_ignore_ascii_case(&group.name)) {
+            return Err(AdError::Directory("ce nom est déjà utilisé dans le domaine".into()));
+        }
+        let dn = format!("CN={},{ou}", crate::security::escape_dn_value(&group.name));
+        groups.push(Group { dn: dn.clone(), name: group.name.clone(), description: group.description.clone(), member_count: 0 });
+        Ok(dn)
+    }
+
+    fn delete_group(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        let mut st = self.state()?;
+        let groups = st.groups.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        let g = groups.iter().find(|g| g.dn.eq_ignore_ascii_case(dn)).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        if group_is_privileged(&g.dn, false) {
+            return Err(AdError::Directory("cible refusée : groupe système ou privilégié, suppression interdite".into()));
+        }
+        groups.retain(|g| !g.dn.eq_ignore_ascii_case(dn));
+        Ok(())
+    }
+
+    fn set_computer_enabled(&self, ctx: &AuthContext, dn: &str, enabled: bool) -> Result<()> {
+        let mut st = self.state()?;
+        let c = st.computers.get_mut(&ctx.domain).ok_or(AdError::Session)?
+            .iter_mut().find(|c| c.dn == dn).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        c.enabled = enabled;
+        Ok(())
+    }
+
+    fn move_computer(&self, ctx: &AuthContext, dn: &str, target_ou: &str) -> Result<()> {
+        if !dn_within(target_ou, &ctx.base_dn) {
+            return Err(AdError::Directory("OU hors du domaine actif".into()));
+        }
+        let mut st = self.state()?;
+        let c = st.computers.get_mut(&ctx.domain).ok_or(AdError::Session)?
+            .iter_mut().find(|c| c.dn == dn).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        c.dn = format!("{},{target_ou}", crate::offboarding::rdn_of(&c.dn));
+        Ok(())
+    }
+
+    fn delete_computer(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        let mut st = self.state()?;
+        let computers = st.computers.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        let before = computers.len();
+        computers.retain(|c| c.dn != dn);
+        if computers.len() == before { return Err(AdError::NotFound(dn.into())); }
+        Ok(())
+    }
+
+    fn create_ou(&self, ctx: &AuthContext, name: &str, description: &str, parent: &str) -> Result<String> {
+        if !dn_within(parent, &ctx.base_dn) {
+            return Err(AdError::Directory("conteneur parent hors du domaine actif".into()));
+        }
+        let dn = format!("OU={},{parent}", crate::security::escape_dn_value(name));
+        let mut st = self.state()?;
+        let ous = st.ous.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        if ous.iter().any(|o| o.dn.eq_ignore_ascii_case(&dn)) {
+            return Err(AdError::Directory("cette OU existe déjà".into()));
+        }
+        ous.push(OrganizationalUnit { dn: dn.clone(), name: name.to_string(), description: description.to_string() });
+        Ok(dn)
+    }
+
+    fn delete_ou(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
+        let mut st = self.state()?;
+        let suffix = format!(",{}", dn.to_ascii_lowercase());
+        let inside = |d: &str| d.to_ascii_lowercase().ends_with(&suffix);
+        let non_empty = st.users.get(&ctx.domain).into_iter().flatten().any(|u| inside(&u.dn))
+            || st.groups.get(&ctx.domain).into_iter().flatten().any(|g| inside(&g.dn))
+            || st.computers.get(&ctx.domain).into_iter().flatten().any(|c| inside(&c.dn))
+            || st.ous.get(&ctx.domain).into_iter().flatten().any(|o| inside(&o.dn));
+        if non_empty {
+            return Err(AdError::Directory("OU non vide : déplacez ou supprimez d'abord son contenu".into()));
+        }
+        let ous = st.ous.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        let before = ous.len();
+        ous.retain(|o| !o.dn.eq_ignore_ascii_case(dn));
+        if ous.len() == before { return Err(AdError::NotFound(dn.into())); }
+        Ok(())
+    }
+
+    fn password_policy(&self, ctx: &AuthContext) -> Result<PasswordPolicy> {
+        self.context(&ctx.id)?;
+        Ok(PasswordPolicy {
+            min_length: 8, history: 24, max_age_days: Some(90), min_age_days: 1, complexity: true, reversible: false,
+            lockout_threshold: 5, lockout_duration_min: Some(30), lockout_window_min: 30,
+            fine_grained: vec![("PSO-Administrateurs".into(), 10, 16)],
+        })
+    }
+
     fn move_user(&self, ctx: &AuthContext, dn: &str, target_ou: &str) -> Result<()> {
         let mut st = self.state()?;
         let users = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?;
@@ -594,6 +697,30 @@ mod tests {
         assert_eq!((p.items.len(), p.total, p.page, p.pages()), (1, 2, 2, 2));
         // OU hors domaine : refusée.
         assert!(d.search_users_page(&c, &s(UserState::Any, "OU=X,DC=autre,DC=org", ""), 1, 50).is_err());
+    }
+
+    #[test]
+    fn group_computer_and_ou_writes() {
+        let d = MockDirectory::default();
+        let c = ctx(&d);
+        let ou = format!("OU=Projets,{}", c.base_dn);
+        assert_eq!(d.create_ou(&c, "Projets", "", &c.base_dn).unwrap(), ou);
+        let g = d.create_group(&c, &NewGroup { name: "Projet X".into(), ..Default::default() }, &ou).unwrap();
+        assert!(d.create_group(&c, &NewGroup { name: "projet x".into(), ..Default::default() }, &ou).is_err());
+        assert!(d.delete_ou(&c, &ou).is_err(), "OU non vide");
+        d.delete_group(&c, &g).unwrap();
+        d.delete_ou(&c, &ou).unwrap();
+        let admins = format!("CN=Domain Admins,CN=Users,{}", c.base_dn);
+        assert!(d.delete_group(&c, &admins).is_err());
+        let pc = format!("CN=POSTE-PC01,OU=Postes,{}", c.base_dn);
+        d.set_computer_enabled(&c, &pc, false).unwrap();
+        assert!(!d.list_computers(&c, 10).unwrap().iter().find(|x| x.dn == pc).unwrap().enabled);
+        let target = format!("OU=Anciens,{}", c.base_dn);
+        d.move_computer(&c, &pc, &target).unwrap();
+        let moved = format!("CN=POSTE-PC01,{target}");
+        d.delete_computer(&c, &moved).unwrap();
+        assert!(d.list_computers(&c, 10).unwrap().iter().all(|x| x.name != "POSTE-PC01"));
+        assert_eq!(d.password_policy(&c).unwrap().lockout_threshold, 5);
     }
 
     #[test]

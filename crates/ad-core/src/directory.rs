@@ -2,7 +2,7 @@
 //! démonstration partagent exactement la même interface.
 
 use crate::{
-    models::{AccountAlerts, AuthContext, BitlockerKey, Computer, Count, DeletedObject, Gpo, GpoDetail, Group, GroupDetail, LapsEntry, NewUser, ObjectKind, OrganizationalUnit, Page, SearchHit, SecuritySnapshot, Share, UpnList, User, UserEdit, UserSearch},
+    models::{AccountAlerts, AuthContext, BitlockerKey, Computer, Count, DeletedObject, Gpo, GpoDetail, Group, GroupDetail, LapsEntry, NewGroup, NewUser, PasswordPolicy, ObjectKind, OrganizationalUnit, Page, SearchHit, SecuritySnapshot, Share, UpnList, User, UserEdit, UserSearch},
     AdError, Result,
 };
 
@@ -80,6 +80,28 @@ pub trait Directory: Send + Sync {
     fn account_alerts(&self, ctx: &AuthContext, soon_days: u32, limit: usize) -> Result<AccountAlerts>;
     /// F9 : partages déclarés dans l'annuaire (`objectClass=volume`), dédupliqués. Lecture seule.
     fn list_domain_shares(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Share>>;
+
+    // ---- Écritures portées de l'interface Python (groupes, ordinateurs, OU, suppression) ----
+
+    /// Supprime un compte utilisateur (mêmes garde-fous que `check_write_target`, soi-même interdit).
+    /// L'objet reste restaurable depuis la corbeille AD si elle est activée.
+    fn delete_user(&self, _ctx: &AuthContext, _dn: &str) -> Result<()> { Err(unsupported("suppression de compte")) }
+    /// Crée un groupe dans `ou` et renvoie son DN.
+    fn create_group(&self, _ctx: &AuthContext, _group: &NewGroup, _ou: &str) -> Result<String> { Err(unsupported("création de groupe")) }
+    /// Supprime un groupe non critique (jamais un groupe privilégié ni `isCriticalSystemObject`).
+    fn delete_group(&self, _ctx: &AuthContext, _dn: &str) -> Result<()> { Err(unsupported("suppression de groupe")) }
+    /// Active/désactive un compte ordinateur (jamais un contrôleur de domaine).
+    fn set_computer_enabled(&self, _ctx: &AuthContext, _dn: &str, _enabled: bool) -> Result<()> { Err(unsupported("activation d'ordinateur")) }
+    /// Déplace un compte ordinateur vers `target_ou` (jamais un contrôleur de domaine).
+    fn move_computer(&self, _ctx: &AuthContext, _dn: &str, _target_ou: &str) -> Result<()> { Err(unsupported("déplacement d'ordinateur")) }
+    /// Supprime un compte ordinateur (jamais un contrôleur de domaine).
+    fn delete_computer(&self, _ctx: &AuthContext, _dn: &str) -> Result<()> { Err(unsupported("suppression d'ordinateur")) }
+    /// Crée une OU (protégée contre la suppression accidentelle côté AD si possible) et renvoie son DN.
+    fn create_ou(&self, _ctx: &AuthContext, _name: &str, _description: &str, _parent: &str) -> Result<String> { Err(unsupported("création d'OU")) }
+    /// Supprime une OU **vide** (refus si elle contient un objet).
+    fn delete_ou(&self, _ctx: &AuthContext, _dn: &str) -> Result<()> { Err(unsupported("suppression d'OU")) }
+    /// Stratégie de mot de passe et de verrouillage du domaine. Lecture seule.
+    fn password_policy(&self, _ctx: &AuthContext) -> Result<PasswordPolicy> { Err(unsupported("stratégie de mot de passe")) }
 }
 
 /// Erreur homogène pour une opération non prise en charge par un backend.

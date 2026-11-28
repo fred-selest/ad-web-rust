@@ -6,7 +6,7 @@ use ad_core::{
     audit::AuditLog,
     config::Config,
     directory::Directory,
-    models::{AuthContext, NewUser, ObjectKind, Permission, Role, SearchHit, UserEdit, UserSearch, UserState, PER_PAGE},
+    models::{AuthContext, GroupScope, NewGroup, NewUser, ObjectKind, Permission, Role, SearchHit, UserEdit, UserSearch, UserState, PER_PAGE},
     csv,
     rate_limit::RateLimiter,
     m365::M365Client,
@@ -60,6 +60,41 @@ pub struct ActionForm {
     #[serde(default)] pub dn: String,
     #[serde(default)] pub domain: String,
     #[serde(default)] pub target_ou: String,
+}
+
+/// Formulaire générique d'action sur un DN avec confirmation (suppressions).
+#[derive(Debug, Deserialize, Default)]
+pub struct ConfirmForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub confirm: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ComputerToggleForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+    /// `1` = activer, `0` = désactiver.
+    #[serde(default)] pub enable: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct GroupCreateForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub name: String,
+    #[serde(default)] pub description: String,
+    #[serde(default)] pub scope: String,
+    /// `security` (défaut) ou `distribution`.
+    #[serde(default)] pub kind: String,
+    #[serde(default)] pub ou: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct OuCreateForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub name: String,
+    #[serde(default)] pub description: String,
+    #[serde(default)] pub parent: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -416,6 +451,43 @@ where F: FnOnce() -> Result<T> + Send + 'static, T: Send + 'static {
     }
 }
 
+/// Écriture journalisée : intention fail-closed, exécution bloquante, résultat `_ok`/`_fail`.
+async fn audited<T, F>(st: &AppState, w: &WriteCall, event: &str, detail: &str, f: F) -> std::result::Result<T, Response>
+where F: FnOnce() -> Result<T> + Send + 'static, T: Send + 'static {
+    let (user, domain) = (&w.session.username, &w.ctx.domain);
+    audit_required(st, &w.session.csrf, &format!("{event}_attempt"), user, domain, detail)?;
+    match run_blocking(f).await {
+        Ok(v) => { audit_result(st, &format!("{event}_ok"), user, domain, detail); Ok(v) }
+        Err(e) => {
+            audit_result(st, &format!("{event}_fail"), user, domain, &format!("{detail} : {e}"));
+            let status = match e { AdError::NotFound(_) => StatusCode::NOT_FOUND, _ => StatusCode::INTERNAL_SERVER_ERROR };
+            Err(page(status, &w.session.csrf, "Erreur", &e.to_string()))
+        }
+    }
+}
+
+/// Permission supplémentaire après `write_prelude` (suppressions, structure) ; refus journalisé.
+fn require_write_perm(st: &AppState, w: &WriteCall, event: &str, perm: Permission) -> std::result::Result<(), Response> {
+    if w.ctx.role.allows(perm) { return Ok(()); }
+    audit_result(st, &format!("{event}_denied_role"), &w.session.username, &w.ctx.domain, &format!("{perm:?}"));
+    Err(page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", "Action réservée au rôle Admin."))
+}
+
+/// DN cible dans le domaine actif, sinon 403 journalisé.
+fn require_dn(st: &AppState, w: &WriteCall, event: &str, dn: &str) -> std::result::Result<(), Response> {
+    if dn.len() < 512 && dn_within(dn, &w.ctx.base_dn) { return Ok(()); }
+    audit_result(st, &format!("{event}_denied_dn"), &w.session.username, &w.ctx.domain, dn);
+    Err(page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", "DN hors du domaine actif."))
+}
+
+fn require_confirm(w: &WriteCall, confirm: &str) -> std::result::Result<(), Response> {
+    if confirm == "1" { Ok(()) }
+    else { Err(page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Cochez la case de confirmation pour supprimer.")) }
+}
+
+/// Chemin de retour vers le détail d'un groupe.
+fn group_url(dn: &str) -> String { format!("/groups/detail?dn={}", h::urlencode(dn)) }
+
 fn valid_ou(ou: &str, base_dn: &str) -> bool {
     let ou = ou.trim();
     !ou.is_empty() && ou.len() < 256
@@ -502,8 +574,20 @@ pub fn router(state: AppState) -> Router {
         .route("/users/offboard/reports", get(offboard_reports))
         .route("/users/offboard/report", get(offboard_report))
         .route("/groups", get(groups_list))
+        .route("/groups/detail", get(group_detail))
+        .route("/groups/create", post(group_create))
+        .route("/groups/delete", post(group_delete))
+        .route("/users/move", post(user_move))
+        .route("/users/delete", post(user_delete))
         .route("/computers", get(computers_list))
+        .route("/computers/toggle", post(computer_toggle))
+        .route("/computers/move", post(computer_move))
+        .route("/computers/delete", post(computer_delete))
         .route("/ous", get(ous_list))
+        .route("/ous/create", post(ou_create))
+        .route("/ous/delete", post(ou_delete))
+        .route("/verrouilles/unlock-all", post(locked_unlock_all))
+        .route("/password-policy", get(password_policy_page))
         .route("/gpo", get(gpo_list))
         .route("/gpo/detail", get(gpo_detail))
         .route("/alerts", get(alerts_list))
@@ -827,7 +911,7 @@ async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Que
     let plan: Vec<String> = offboarding::build_offboard_plan(&user, "OU=Anciens,DC=selest,DC=local")
         .into_iter().map(|s| s.detail).collect();
     let can_write = ctx.role.can_write();
-    html(StatusCode::OK, h::user_detail_page(&session.csrf, &user, &plan, can_write))
+    html(StatusCode::OK, h::user_detail_page(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete)))
 }
 
 async fn user_disable(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
@@ -1076,7 +1160,7 @@ async fn groups_list(State(st): State<AppState>, headers: header::HeaderMap) -> 
         Ok(mut groups)=>{
             let truncated = groups.len() > LIST_LIMIT;
             groups.truncate(LIST_LIMIT);
-            html(StatusCode::OK,h::groups_page(&session.csrf,&groups,truncated))
+            html(StatusCode::OK,h::groups_page(&session.csrf,&groups,truncated,ctx.role.can_write(),&format!("CN=Users,{}", ctx.base_dn)))
         }
         Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
     }
@@ -1090,7 +1174,7 @@ async fn computers_list(State(st): State<AppState>, headers: header::HeaderMap) 
         Ok(mut c)=>{
             let truncated = c.len() > LIST_LIMIT;
             c.truncate(LIST_LIMIT);
-            html(StatusCode::OK,h::computers_page(&session.csrf,&c,truncated))
+            html(StatusCode::OK,h::computers_page(&session.csrf,&c,truncated,ctx.role.can_write(),ctx.role.allows(Permission::DirectoryDelete)))
         }
         Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
     }
@@ -1514,7 +1598,7 @@ async fn ous_list(State(st): State<AppState>, headers: header::HeaderMap) -> Res
     let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
     let dir=st.directory.clone(); let c2=ctx.clone();
     match run_blocking(move||dir.list_ous(&c2,500)).await {
-        Ok(v)=>html(StatusCode::OK,h::ous_page(&session.csrf,&v)),
+        Ok(v)=>html(StatusCode::OK,h::ous_page(&session.csrf,&v,ctx.role.allows(Permission::ManageOu),&ctx.base_dn)),
         Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
     }
 }
@@ -1831,59 +1915,271 @@ async fn own_password_change(State(st): State<AppState>, headers: header::Header
 
 /// F6 : ajout de membres à un groupe (Operator, hors groupes privilégiés).
 async fn group_add_members(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GroupForm>) -> Response {
-    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "group_add_members") { Ok(w)=>w, Err(r)=>return r };
-    if !dn_within(&f.dn, &ctx.base_dn) {
-        audit_result(&st,"group_add_members_denied_dn",&session.username,&ctx.domain,&f.dn);
-        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","DN hors du domaine actif.");
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "group_add_members") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_dn(&st, &w, "group_add_members", &f.dn) { return r; }
+    // Garde-fou du GROUPE : un Operator ne modifie jamais un groupe privilégié (sinon auto-promotion possible).
+    let (dir, c2, g) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    if let Err(e) = run_blocking(move || dir.check_group_target(&c2, &g)).await {
+        audit_result(&st, "group_add_members_denied_group", &w.session.username, &w.ctx.domain, &format!("{} : {e}", f.dn));
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string());
     }
-    let dir=st.directory.clone(); let c2=ctx.clone();
-    let (dn,m)= (f.dn.clone(), f.member.clone());
-    let member_chk = m.clone();
-    let mc = member_chk.clone();
-    if let Err(e)=run_blocking(move||dir.check_write_target(&c2,&mc,true)).await {
-        audit_result(&st,"group_add_members_denied_target",&session.username,&ctx.domain,&format!("{dn} : {member_chk} : {e}"));
-        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé",&e.to_string());
+    let m = match resolve_member(&st, &w.ctx, &f.member).await {
+        Ok(m) => m, Err(msg) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &msg),
+    };
+    let dn = f.dn.clone();
+    let (dir, c2, mc) = (st.directory.clone(), w.ctx.clone(), m.clone());
+    if let Err(e) = run_blocking(move || dir.check_write_target(&c2, &mc, true)).await {
+        audit_result(&st, "group_add_members_denied_target", &w.session.username, &w.ctx.domain, &format!("{dn} : {m} : {e}"));
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string());
     }
-    if let Err(r)=audit_required(&st,&session.csrf,"group_add_members_attempt",&session.username,&ctx.domain,&format!("{m} -> {dn}")){return r;}
-    let dir=st.directory.clone(); let c2=ctx.clone(); let dn2=dn.clone(); let m2=m.clone();
-    match run_blocking(move||dir.add_to_groups(&c2,&m2,&[dn2])).await {
-        Ok(())=>{
-            audit_result(&st,"group_add_members_ok",&session.username,&ctx.domain,&dn);
-            redirect("/groups")
-        }
-        Err(e)=>{
-            audit_result(&st,"group_add_members_fail",&session.username,&ctx.domain,&format!("{dn} : {e}"));
-            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string())
-        }
+    let (dir, c2, dn2, m2) = (st.directory.clone(), w.ctx.clone(), dn.clone(), m.clone());
+    match audited(&st, &w, "group_add_members", &format!("{m} -> {dn}"), move || dir.add_to_groups(&c2, &m2, &[dn2])).await {
+        Ok(()) => redirect(&group_url(&dn)),
+        Err(r) => r,
     }
 }
 
 /// F6 : retrait de membres d'un groupe.
 async fn group_remove_members(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GroupForm>) -> Response {
-    let WriteCall { session, ctx } = match write_prelude(&st, &headers, &f.csrf_token, "group_remove_members") { Ok(w)=>w, Err(r)=>return r };
-    if !dn_within(&f.dn, &ctx.base_dn) {
-        audit_result(&st,"group_remove_members_denied_dn",&session.username,&ctx.domain,&f.dn);
-        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé","DN hors du domaine actif.");
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "group_remove_members") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_dn(&st, &w, "group_remove_members", &f.dn) { return r; }
+    // Garde-fou du GROUPE : un Operator ne modifie jamais un groupe privilégié (sinon auto-promotion possible).
+    let (dir, c2, g) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    if let Err(e) = run_blocking(move || dir.check_group_target(&c2, &g)).await {
+        audit_result(&st, "group_remove_members_denied_group", &w.session.username, &w.ctx.domain, &format!("{} : {e}", f.dn));
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string());
     }
-    let dir=st.directory.clone(); let c2=ctx.clone();
-    let (dn,m)= (f.dn.clone(), f.member.clone());
-    let member_chk = m.clone();
-    let mc = member_chk.clone();
-    if let Err(e)=run_blocking(move||dir.check_write_target(&c2,&mc,true)).await {
-        audit_result(&st,"group_remove_members_denied_target",&session.username,&ctx.domain,&format!("{dn} : {member_chk} : {e}"));
-        return page(StatusCode::FORBIDDEN,&session.csrf,"Refusé",&e.to_string());
+    let m = match resolve_member(&st, &w.ctx, &f.member).await {
+        Ok(m) => m, Err(msg) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &msg),
+    };
+    let dn = f.dn.clone();
+    let (dir, c2, mc) = (st.directory.clone(), w.ctx.clone(), m.clone());
+    if let Err(e) = run_blocking(move || dir.check_write_target(&c2, &mc, true)).await {
+        audit_result(&st, "group_remove_members_denied_target", &w.session.username, &w.ctx.domain, &format!("{dn} : {m} : {e}"));
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string());
     }
-    if let Err(r)=audit_required(&st,&session.csrf,"group_remove_members_attempt",&session.username,&ctx.domain,&format!("{dn} : {m}")){return r;}
-    let dir=st.directory.clone(); let c2=ctx.clone(); let dn2=dn.clone(); let m2=m.clone();
-    match run_blocking(move||dir.remove_from_groups(&c2,&m2,&[dn2])).await {
-        Ok(())=>{
-            audit_result(&st,"group_remove_members_ok",&session.username,&ctx.domain,&dn);
-            redirect("/groups")
+    let (dir, c2, dn2, m2) = (st.directory.clone(), w.ctx.clone(), dn.clone(), m.clone());
+    match audited(&st, &w, "group_remove_members", &format!("{dn} : {m}"), move || dir.remove_from_groups(&c2, &m2, &[dn2])).await {
+        Ok(()) => redirect(&group_url(&dn)),
+        Err(r) => r,
+    }
+}
+
+// ---- Lot de parité : groupes, comptes, ordinateurs, OU, stratégie ----
+
+async fn group_detail(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<ActionForm>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::DirectoryRead) { Ok(c) => c, Err(r) => return r };
+    if !dn_within(&q.dn, &ctx.base_dn) {
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "DN hors du domaine actif.");
+    }
+    let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), q.dn.clone());
+    match run_blocking(move || dir.get_group(&c2, &dn, LIST_LIMIT)).await {
+        Ok(Some(g)) => html(StatusCode::OK, h::group_detail_page(&session.csrf, &g, ctx.role.can_write(),
+            ctx.role.allows(Permission::DirectoryDelete))),
+        Ok(None) => page(StatusCode::NOT_FOUND, &session.csrf, "Introuvable", "Groupe introuvable."),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+async fn group_create(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GroupCreateForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "group_create") { Ok(w) => w, Err(r) => return r };
+    if !valid_ou(&f.ou, &w.ctx.base_dn) {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "OU de destination invalide ou hors domaine.");
+    }
+    let Some(scope) = GroupScope::parse(&f.scope) else {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Étendue de groupe inconnue.");
+    };
+    let security = match f.kind.trim() { "" | "security" => true, "distribution" => false,
+        _ => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Type de groupe inconnu.") };
+    let group = match ad_core::models::validate_new_group(NewGroup { name: f.name, description: f.description, scope, security }) {
+        Ok(g) => g, Err(m) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &m),
+    };
+    // Un nom de groupe privilégié créerait un groupe donnant un rôle applicatif : refusé à un non-Admin.
+    if w.ctx.role != Role::Admin && ad_core::models::group_is_privileged(&group.name, false) {
+        audit_result(&st, "group_create_denied_target", &w.session.username, &w.ctx.domain, &group.name);
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", "Nom de groupe réservé au rôle Admin.");
+    }
+    let (dir, c2, ou) = (st.directory.clone(), w.ctx.clone(), f.ou.trim().to_string());
+    let detail = format!("{} -> {ou}", group.name);
+    match audited(&st, &w, "group_create", &detail, move || dir.create_group(&c2, &group, &ou)).await {
+        Ok(dn) => redirect(&group_url(&dn)),
+        Err(r) => r,
+    }
+}
+
+async fn group_delete(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ConfirmForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "group_delete") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "group_delete", Permission::DirectoryDelete) { return r; }
+    if let Err(r) = require_dn(&st, &w, "group_delete", &f.dn) { return r; }
+    if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "group_delete", &f.dn, move || dir.delete_group(&c2, &dn)).await {
+        Ok(()) => redirect("/groups"),
+        Err(r) => r,
+    }
+}
+
+/// Membre saisi par identifiant (sAMAccountName exact) ou par DN.
+async fn resolve_member(st: &AppState, ctx: &AuthContext, raw: &str) -> std::result::Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 256 || raw.contains(['\0', '\r', '\n']) { return Err("membre invalide".into()); }
+    if raw.contains('=') {
+        return if dn_within(raw, &ctx.base_dn) { Ok(raw.to_string()) } else { Err("membre hors du domaine actif".into()) };
+    }
+    let (dir, c2, needle) = (st.directory.clone(), ctx.clone(), raw.to_string());
+    let users = run_blocking(move || dir.list_users(&c2, Some(&needle), 50)).await.map_err(|e| e.to_string())?;
+    users.into_iter().find(|u| u.sam_account_name.eq_ignore_ascii_case(raw)).map(|u| u.dn)
+        .ok_or_else(|| format!("aucun compte « {raw} »"))
+}
+
+async fn user_move(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "user_move") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_dn(&st, &w, "user_move", &f.dn) { return r; }
+    if !valid_ou(&f.target_ou, &w.ctx.base_dn) {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "OU de destination invalide ou hors domaine.");
+    }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    if let Err(e) = run_blocking(move || dir.check_write_target(&c2, &dn, true)).await {
+        audit_result(&st, "user_move_denied_target", &w.session.username, &w.ctx.domain, &format!("{} : {e}", f.dn));
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string());
+    }
+    let target = f.target_ou.trim().to_string();
+    let new_dn = format!("{},{target}", offboarding::rdn_of(&f.dn));
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "user_move", &format!("{} -> {target}", f.dn), move || dir.move_user(&c2, &dn, &target)).await {
+        Ok(()) => redirect(&format!("/users/detail?dn={}", h::urlencode(&new_dn))),
+        Err(r) => r,
+    }
+}
+
+async fn user_delete(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ConfirmForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "user_delete") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "user_delete", Permission::DirectoryDelete) { return r; }
+    if let Err(r) = require_dn(&st, &w, "user_delete", &f.dn) { return r; }
+    if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    if let Err(e) = run_blocking(move || dir.check_write_target(&c2, &dn, true)).await {
+        audit_result(&st, "user_delete_denied_target", &w.session.username, &w.ctx.domain, &format!("{} : {e}", f.dn));
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string());
+    }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "user_delete", &f.dn, move || dir.delete_user(&c2, &dn)).await {
+        Ok(()) => redirect("/users"),
+        Err(r) => r,
+    }
+}
+
+async fn computer_toggle(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ComputerToggleForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "computer_toggle") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_dn(&st, &w, "computer_toggle", &f.dn) { return r; }
+    let enable = match f.enable.as_str() { "1" => true, "0" => false,
+        _ => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Action inconnue.") };
+    let event = if enable { "computer_enable" } else { "computer_disable" };
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, event, &f.dn, move || dir.set_computer_enabled(&c2, &dn, enable)).await {
+        Ok(()) => redirect("/computers"),
+        Err(r) => r,
+    }
+}
+
+async fn computer_move(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "computer_move") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_dn(&st, &w, "computer_move", &f.dn) { return r; }
+    if !valid_ou(&f.target_ou, &w.ctx.base_dn) {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "OU de destination invalide ou hors domaine.");
+    }
+    let target = f.target_ou.trim().to_string();
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "computer_move", &format!("{} -> {target}", f.dn), move || dir.move_computer(&c2, &dn, &target)).await {
+        Ok(()) => redirect("/computers"),
+        Err(r) => r,
+    }
+}
+
+async fn computer_delete(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ConfirmForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "computer_delete") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "computer_delete", Permission::DirectoryDelete) { return r; }
+    if let Err(r) = require_dn(&st, &w, "computer_delete", &f.dn) { return r; }
+    if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "computer_delete", &f.dn, move || dir.delete_computer(&c2, &dn)).await {
+        Ok(()) => redirect("/computers"),
+        Err(r) => r,
+    }
+}
+
+async fn ou_create(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<OuCreateForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "ou_create") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "ou_create", Permission::ManageOu) { return r; }
+    let parent = f.parent.trim().to_string();
+    let parent_ok = parent.eq_ignore_ascii_case(w.ctx.base_dn.trim()) || valid_ou(&parent, &w.ctx.base_dn);
+    if !parent_ok {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Conteneur parent invalide ou hors domaine.");
+    }
+    let name = match ad_core::models::validate_object_name("nom de l'OU", &f.name) {
+        Ok(n) => n, Err(m) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &m),
+    };
+    let desc = f.description.trim().to_string();
+    if desc.chars().count() > 256 || desc.chars().any(char::is_control) {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Description invalide.");
+    }
+    let (dir, c2) = (st.directory.clone(), w.ctx.clone());
+    let detail = format!("{name} -> {parent}");
+    match audited(&st, &w, "ou_create", &detail, move || dir.create_ou(&c2, &name, &desc, &parent)).await {
+        Ok(_) => redirect("/ous"),
+        Err(r) => r,
+    }
+}
+
+async fn ou_delete(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ConfirmForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "ou_delete") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "ou_delete", Permission::ManageOu) { return r; }
+    if let Err(r) = require_dn(&st, &w, "ou_delete", &f.dn) { return r; }
+    if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+    if !f.dn.trim().to_ascii_uppercase().starts_with("OU=") {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Ce DN n'est pas une OU.");
+    }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "ou_delete", &f.dn, move || dir.delete_ou(&c2, &dn)).await {
+        Ok(()) => redirect("/ous"),
+        Err(r) => r,
+    }
+}
+
+/// Déverrouille tous les comptes verrouillés listés (au plus `LIST_LIMIT`), un journal par compte.
+async fn locked_unlock_all(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "unlock_all") { Ok(w) => w, Err(r) => return r };
+    let (dir, c2) = (st.directory.clone(), w.ctx.clone());
+    let locked = match run_blocking(move || dir.list_locked_users(&c2, LIST_LIMIT)).await {
+        Ok(v) => v, Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e.to_string()),
+    };
+    if let Err(r) = audit_required(&st, &w.session.csrf, "unlock_all_attempt", &w.session.username, &w.ctx.domain,
+        &format!("{} compte(s)", locked.len())) { return r; }
+    let (mut ok, mut failed) = (0usize, Vec::new());
+    for u in locked {
+        let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), u.dn.clone());
+        match run_blocking(move || dir.unlock_user(&c2, &dn)).await {
+            Ok(()) => { ok += 1; audit_result(&st, "unlock_user", &w.session.username, &w.ctx.domain, &u.dn); }
+            Err(e) => {
+                audit_result(&st, "unlock_user_fail", &w.session.username, &w.ctx.domain, &format!("{} : {e}", u.dn));
+                failed.push(format!("{} ({e})", u.sam_account_name));
+            }
         }
-        Err(e)=>{
-            audit_result(&st,"group_remove_members_fail",&session.username,&ctx.domain,&format!("{dn} : {e}"));
-            page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string())
-        }
+    }
+    if failed.is_empty() { return redirect("/verrouilles"); }
+    page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Déverrouillage partiel",
+        &format!("{ok} compte(s) déverrouillé(s) ; échecs : {}", failed.join(", ")))
+}
+
+/// Stratégie de mot de passe et de verrouillage (lecture, Admin comme la page Sécurité).
+async fn password_policy_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c) => c, Err(r) => return r };
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    match run_blocking(move || dir.password_policy(&c2)).await {
+        Ok(p) => html(StatusCode::OK, h::password_policy_page(&session.csrf, &p)),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
     }
 }
 
@@ -2863,6 +3159,121 @@ mod tests {
         eprintln!("DBG add={s1} remove={s2} hors={s3} body1={body1} body2={body2}");
         assert_eq!(s1, StatusCode::SEE_OTHER);
         assert_eq!(s2, StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn operator_cannot_add_members_to_privileged_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admins = "CN=Domain Admins,CN=Users,DC=selest,DC=local";
+        let r = post(&app, &st, "/groups/add", &operator, &[("dn", admins), ("member", "mmartin")], None).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(!user_of(&st, &operator, MARIE).groups.iter().any(|g| g == "Domain Admins"));
+        // Ajout par identifiant sur un groupe ordinaire : retour sur la fiche du groupe, membre visible.
+        let direction = "CN=Direction,CN=Users,DC=selest,DC=local";
+        let r = post(&app, &st, "/groups/add", &operator, &[("dn", direction), ("member", "mmartin")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert!(r.headers()[header::LOCATION].to_str().unwrap().starts_with("/groups/detail?dn="));
+        let (code, body) = get_body(&app, &format!("/groups/detail?dn={}", h::urlencode(direction)), &operator).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Marie Martin") && body.contains("/groups/remove"));
+        let r = post(&app, &st, "/groups/add", &operator, &[("dn", direction), ("member", "inconnu")], None).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn group_create_and_admin_only_delete_with_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        let ou = "CN=Users,DC=selest,DC=local";
+        let r = post(&app, &st, "/groups/create", &operator, &[("name", "Compta"), ("ou", ou), ("scope", "global"), ("kind", "security")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let dn = "CN=Compta,CN=Users,DC=selest,DC=local";
+        assert!(st.directory.list_groups(&ctx_of(&st, &operator), 50).unwrap().iter().any(|g| g.dn == dn));
+        for bad in [&[("name", "Domain Admins"), ("ou", ou)][..], &[("name", "a,b"), ("ou", ou)][..],
+                    &[("name", "X"), ("ou", "OU=Ailleurs,DC=autre,DC=local")][..], &[("name", "Y"), ("ou", ou), ("scope", "bizarre")][..]] {
+            let s = post(&app, &st, "/groups/create", &operator, bad, None).await.status();
+            assert!(s == StatusCode::FORBIDDEN || s == StatusCode::BAD_REQUEST, "{bad:?} -> {s}");
+        }
+        assert_eq!(post(&app, &st, "/groups/delete", &operator, &[("dn", dn), ("confirm", "1")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/groups/delete", &admin, &[("dn", dn)], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/groups/delete", &admin, &[("dn", dn), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        let admins = "CN=Domain Admins,CN=Users,DC=selest,DC=local";
+        assert_ne!(post(&app, &st, "/groups/delete", &admin, &[("dn", admins), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+        assert!(log.contains("group_create_ok") && log.contains("group_delete_ok") && log.contains("group_delete_denied_role"));
+    }
+
+    #[tokio::test]
+    async fn computer_toggle_move_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        let pc = "CN=POSTE-PC01,OU=Postes,DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/computers/toggle", &reader, &[("dn", pc), ("enable", "0")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/computers/toggle", &operator, &[("dn", pc), ("enable", "0")], None).await.status(), StatusCode::SEE_OTHER);
+        let ctx = ctx_of(&st, &operator);
+        assert!(!st.directory.list_computers(&ctx, 10).unwrap().iter().find(|c| c.dn == pc).unwrap().enabled);
+        let (_, body) = get_body(&app, "/computers", &operator).await;
+        assert!(body.contains("/computers/toggle") && !body.contains("/computers/delete"));
+        let target = "OU=Anciens,DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/computers/move", &operator, &[("dn", pc), ("target_ou", "OU=X,DC=autre,DC=local")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/computers/move", &operator, &[("dn", pc), ("target_ou", target)], None).await.status(), StatusCode::SEE_OTHER);
+        let moved = "CN=POSTE-PC01,OU=Anciens,DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/computers/delete", &operator, &[("dn", moved), ("confirm", "1")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/computers/delete", &admin, &[("dn", moved), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(st.directory.list_computers(&ctx, 10).unwrap().iter().all(|c| c.name != "POSTE-PC01"));
+    }
+
+    #[tokio::test]
+    async fn ou_management_is_admin_only_and_refuses_non_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        let base = "DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/ous/create", &operator, &[("name", "Projets"), ("parent", base)], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/ous/create", &admin, &[("name", "Projets"), ("parent", base)], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/ous/create", &admin, &[("name", "Pro=jets"), ("parent", base)], None).await.status(), StatusCode::BAD_REQUEST);
+        let ou = "OU=Projets,DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/ous/delete", &admin, &[("dn", ou), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        // OU contenant des comptes : refus, rien n'est supprimé.
+        let users_ou = "OU=Utilisateurs,DC=selest,DC=local";
+        assert_ne!(post(&app, &st, "/ous/delete", &admin, &[("dn", users_ou), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(st.directory.list_ous(&ctx_of(&st, &admin), 50).unwrap().iter().any(|o| o.dn == users_ou));
+    }
+
+    #[tokio::test]
+    async fn user_move_delete_unlock_all_and_password_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        let r = post(&app, &st, "/users/move", &operator, &[("dn", JEAN), ("target_ou", "OU=Anciens,DC=selest,DC=local")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let moved = "CN=Jean Dupont,OU=Anciens,DC=selest,DC=local";
+        assert!(st.directory.get_user(&ctx_of(&st, &operator), moved).unwrap().is_some());
+        assert_eq!(post(&app, &st, "/users/delete", &operator, &[("dn", moved), ("confirm", "1")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/users/delete", &admin, &[("dn", moved), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(st.directory.get_user(&ctx_of(&st, &admin), moved).unwrap().is_none());
+        // Marie est verrouillée dans le mock.
+        assert!(user_of(&st, &operator, MARIE).locked);
+        assert_eq!(post(&app, &st, "/verrouilles/unlock-all", &operator, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(!user_of(&st, &operator, MARIE).locked);
+        assert_eq!(status(&app, "/password-policy", &operator).await, StatusCode::FORBIDDEN);
+        let (code, body) = get_body(&app, "/password-policy", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Longueur minimale") && body.contains("PSO-Administrateurs"));
     }
 
     #[tokio::test]

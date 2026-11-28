@@ -24,6 +24,29 @@ départ avec rapport et annulation, membres de groupes, M365, alertes et BitLock
 4. Industrialisation : `install/install.ps1` automatise CSR, AC, LAPS, service, pare-feu et contrôle de santé.
 5. Interface : assistant HTTPS 3 clics, refonte visuelle complète, LAPS norme, API forêt/M365/audit CSV.
 
+## Phase 4 (v1.1.0) — rattrapage de parité avec l'interface Python
+
+Portées depuis `fred-selest/microsoft-active-directory` :
+
+1. Groupes : fiche `/groups/detail` (membres, ajout par identifiant ou DN, retrait), création, suppression (Admin).
+2. Utilisateurs : déplacement vers une OU, suppression (Admin, confirmation, garde-fous de cible).
+3. Ordinateurs : activation/désactivation, déplacement, suppression (Admin) ; contrôleurs de domaine toujours refusés.
+4. OU : création et suppression d'une OU vide (Admin) ; `OU=Domain Controllers` et objets critiques refusés.
+5. Comptes verrouillés : « Tout déverrouiller ».
+6. Stratégie de mot de passe `/password-policy` : stratégie du domaine, PSO lisibles, constats.
+7. Correctif sécurité : `/groups/add` et `/groups/remove` contrôlent désormais le groupe cible
+   (`check_group_target`). Avant, un Operator pouvait ajouter un compte à un groupe privilégié.
+
+### Reste à porter (par priorité)
+
+- P2 : modification d'un groupe ou d'une OU (renommer, description), groupes imbriqués, export PDF des comptes expirants.
+- P2 : M365 / boîtes partagées en écriture (grant/revoke/create), modèles de création de comptes, envoi des identifiants par mail (SMTP).
+- P2 : audit des mots de passe (historique, comparaison, export), journal des changements avec snapshot/revert.
+- P3 : GPO en écriture (lien, état, héritage, sauvegarde/restauration), favoris, clés API, sauvegardes, page d'administration
+  (aujourd'hui la configuration se fait par variables d'environnement), diagnostic et analyse des journaux.
+- P3 : partages SMB (droits NTFS, dossiers personnels) et résilience ransomware : nécessitent des appels PowerShell/SMB
+  distants, à cadrer avant tout portage (voir hors périmètre).
+
 ## Hors périmètre assumé
 
 - Exécution de scripts PowerShell distants et auto-update (refusés pour raison de sécurité).
