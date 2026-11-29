@@ -215,8 +215,24 @@ pub struct Traffic {
     pub last_failed: bool,
 }
 
+/// Requête relayée (journal en mémoire, sans la chaîne de requête qui peut porter des jetons).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Access {
+    pub when: String,
+    pub site: String,
+    pub ip: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub ms: u128,
+}
+
+/// Taille du journal des dernières requêtes (tous sites confondus).
+pub const RECENT_MAX: usize = 100;
+
 pub struct Sites {
     data_dir: PathBuf,
+    recent: Mutex<std::collections::VecDeque<Access>>,
     traffic: Mutex<HashMap<String, Traffic>>,
     live: RwLock<HashMap<String, Live>>,
     /// Adresse d'écoute HTTPS (`None` : relais désactivé, par ex. dans les tests).
@@ -229,7 +245,7 @@ pub struct Sites {
 
 impl Sites {
     pub fn new(data_dir: &Path, bind: Option<String>, http_bind: Option<String>) -> Self {
-        let s = Self { data_dir: data_dir.to_path_buf(), traffic: Mutex::new(HashMap::new()), live: RwLock::new(HashMap::new()), bind, http_bind, status: Mutex::new(ListenStatus::default()), handles: Mutex::new(Vec::new()) };
+        let s = Self { data_dir: data_dir.to_path_buf(), traffic: Mutex::new(HashMap::new()), recent: Mutex::new(Default::default()), live: RwLock::new(HashMap::new()), bind, http_bind, status: Mutex::new(ListenStatus::default()), handles: Mutex::new(Vec::new()) };
         s.reload();
         s
     }
@@ -287,8 +303,17 @@ impl Sites {
         self.traffic.lock().ok().and_then(|g| g.get(name).cloned()).unwrap_or_default()
     }
 
-    fn record(&self, name: &str, error: Option<&str>) {
-        let now = chrono::Local::now().format("%d/%m/%Y %H:%M:%S").to_string();
+    /// Dernières requêtes relayées, la plus récente d'abord.
+    pub fn recent(&self) -> Vec<Access> {
+        self.recent.lock().map(|g| g.iter().rev().cloned().collect()).unwrap_or_default()
+    }
+
+    fn record(&self, name: &str, error: Option<&str>, access: Access) {
+        let now = access.when.clone();
+        if let Ok(mut g) = self.recent.lock() {
+            if g.len() >= RECENT_MAX { g.pop_front(); }
+            g.push_back(access);
+        }
         if let Ok(mut g) = self.traffic.lock() {
             let t = g.entry(name.to_string()).or_default();
             t.requests += 1;
@@ -456,9 +481,15 @@ pub async fn probe(upstream: &str) -> Result<u128, String> {
 async fn proxy(State(sites): State<Arc<Sites>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request) -> Response {
     let host = request_host(req.headers(), req.uri());
     let Some(up) = sites.upstream(&host) else { return plain(StatusCode::NOT_FOUND, "Site inconnu."); };
-    match forward(&sites, peer, req, &host, up).await {
-        Ok(r) => { sites.record(&host, None); r }
-        Err((status, msg)) => { sites.record(&host, Some(&msg)); plain(status, &msg) }
+    let started = std::time::Instant::now();
+    let mut access = Access { when: String::new(), site: host.clone(), ip: peer.ip().to_string(), method: req.method().to_string(),
+        path: req.uri().path().chars().take(200).collect(), status: 0, ms: 0 };
+    let r = forward(&sites, peer, req, &host, up).await;
+    access.when = chrono::Local::now().format("%d/%m/%Y %H:%M:%S").to_string();
+    access.ms = started.elapsed().as_millis();
+    match r {
+        Ok(r) => { access.status = r.status().as_u16(); sites.record(&host, None, access); r }
+        Err((status, msg)) => { access.status = status.as_u16(); sites.record(&host, Some(&msg), access); plain(status, &msg) }
     }
 }
 
@@ -640,5 +671,10 @@ mod tests {
         assert!(t.last_error.unwrap().1.contains("injoignable"));
         assert!(probe(&list[0].upstream).await.is_err());
         assert_eq!(sites.traffic("autre.test.local"), Traffic::default());
+        let recent = sites.recent();
+        assert_eq!(recent.len(), 4);
+        assert_eq!((recent[0].path.as_str(), recent[0].status), ("/x", 502));
+        assert_eq!((recent[3].method.as_str(), recent[3].path.as_str(), recent[3].status, recent[3].ip.as_str()), ("GET", "/hello", 200, "127.0.0.1"));
+        assert!(recent.iter().all(|a| !a.path.contains('?')));
     }
 }
