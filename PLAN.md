@@ -156,6 +156,19 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.15.0 — sites locaux : tout depuis AD Web
+
+1. **Accorder le droit et réessayer** (sur un site refusé en 0x80094012) : AD Web ajoute « Lire » + « Inscrire »
+   pour le compte de ce serveur (`SRVDC2022$`) dans la DACL du modèle WebServer (partition de configuration,
+   contrôle LDAP SD_FLAGS = DACL seule, entrées ajoutées avant les entrées héritées), avec les identifiants de
+   la session (Administrateurs de l'entreprise), puis redemande le certificat (3 essais). Audit `sites_grant_enroll`.
+2. **Libérer les ports 443 et 80** quand le relais ne peut pas écouter : AD Web affiche qui les tient (liaisons
+   IIS via `appcmd`, adresses http.sys, passerelle Bureau à distance), retire les liaisons IIS de ces ports puis,
+   si le port reste pris, arrête et désactive `TSGateway`. Tout est noté dans `sites-ports.json`.
+3. **Rendre les ports à IIS** : arrêt du relais, liaisons IIS remises, passerelle relancée avec son type de
+   démarrage d'origine ; le relais reste arrêté (même après redémarrage) jusqu'à une nouvelle libération.
+4. La redirection HTTP est retentée quand le port 80 se libère après coup.
+
 ## v1.14.0 — sites locaux (relais HTTPS)
 
 1. Page **Sites locaux** (Administration, administrateurs) : publier `os.selest.local` → `http://192.168.10.7:8770/`.

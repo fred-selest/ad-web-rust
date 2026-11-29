@@ -968,6 +968,9 @@ pub fn router(state: AppState) -> Router {
         .route("/sites/add", post(sites_add))
         .route("/sites/remove", post(sites_remove))
         .route("/sites/renew", post(sites_renew))
+        .route("/sites/grant", post(sites_grant))
+        .route("/sites/ports/release", post(sites_ports_release))
+        .route("/sites/ports/restore", post(sites_ports_restore))
         .route("/m365", get(m365_page))
         .route("/m365/connect", post(m365_connect_post))
         .route("/audit", get(audit_page))
@@ -2021,14 +2024,18 @@ async fn sites_get(State(st): State<AppState>, headers: header::HeaderMap) -> Re
     let can_edit = ctx.role.allows(Permission::ManageUpdates) && ctx.role.can_write();
     let data = st.config.data_dir.clone();
     let host = st.config.ldap_host.clone();
-    let (rows, ip) = tokio::task::spawn_blocking(move || {
+    let down = st.sites.ports_down();
+    let (rows, ip, holders, released) = tokio::task::spawn_blocking(move || {
         let rows: Vec<h::SiteRow> = crate::sites::load(&data).into_iter().map(|s| {
             let cert = crate::sites::cert_days(&data, &s);
             h::SiteRow { site: s, cert }
         }).collect();
-        (rows, crate::sites::local_ipv4_towards(&host).map(|i| i.to_string()).unwrap_or_default())
+        // Qui tient les ports du relais (IIS, passerelle…) : seulement si une écoute a échoué.
+        let holders = if rows.is_empty() || down.is_empty() { Vec::new() } else { crate::ports::holders(&down).describe() };
+        (rows, crate::sites::local_ipv4_towards(&host).map(|i| i.to_string()).unwrap_or_default(), holders, crate::ports::load(&data))
     }).await.unwrap_or_default();
-    let view = h::SitesView { rows, status: st.sites.status(), port: st.sites.https_port(), default_ip: ip, domain: ctx.domain.clone() };
+    let view = h::SitesView { rows, status: st.sites.status(), port: st.sites.https_port(), default_ip: ip, domain: ctx.domain.clone(),
+        ports_down: st.sites.ports_down(), holders, released, computer: this_computer() };
     html(StatusCode::OK, h::sites_page(&session.csrf, &view, can_edit))
 }
 
@@ -2145,6 +2152,108 @@ async fn sites_renew(State(st): State<AppState>, headers: header::HeaderMap, For
     match r {
         Ok(summary) => { audit_result(&st, "sites_renew_ok", &w.session.username, &w.ctx.domain, &format!("{} : {summary}", f.name)); note_action("ok", &format!("Certificat de {} installé et en service.", f.name)); }
         Err(e) => { audit_result(&st, "sites_renew_fail", &w.session.username, &w.ctx.domain, &format!("{} : {e}", f.name)); note_action("warn", &format!("Certificat de {} non obtenu : {e}", f.name)); }
+    }
+    redirect("/sites")
+}
+
+/// Compte d'ordinateur de ce serveur (`SRVDC2022$`), sous lequel tourne le service et donc `certreq`.
+fn this_computer() -> String {
+    std::env::var("COMPUTERNAME").ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|n| n.trim().split('.').next().unwrap_or("").to_ascii_uppercase())
+        .filter(|n| !n.is_empty()).map(|n| format!("{n}$")).unwrap_or_default()
+}
+
+/// Accorde au compte de ce serveur « Lire » + « Inscrire » sur le modèle WebServer (identifiants de la session),
+/// puis redemande le certificat du site (quelques essais : l'autorité relit le modèle).
+async fn sites_grant(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<SitesForm>) -> Response {
+    use crate::sites;
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "sites_grant") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "sites_grant", Permission::ManageUpdates) { return r; }
+    let computer = this_computer();
+    let (dir, ctx, c) = (st.directory.clone(), w.ctx.clone(), computer.clone());
+    let granted = match run_blocking(move || dir.grant_template_enroll(&ctx, sites::TEMPLATE, &c)).await {
+        Ok(changed) => changed,
+        Err(e) => {
+            audit_result(&st, "sites_grant_fail", &w.session.username, &w.ctx.domain, &format!("{} sur {computer} : {e}", sites::TEMPLATE));
+            note_action("warn", &format!("Droit « Inscrire » non accordé à {computer} sur le modèle {} : {e} (compte Administrateurs de l'entreprise requis).", sites::TEMPLATE));
+            return redirect("/sites");
+        }
+    };
+    audit_result(&st, "sites_grant_enroll", &w.session.username, &w.ctx.domain,
+        &format!("{} : Lire + Inscrire pour {computer}{}", sites::TEMPLATE, if granted { "" } else { " (déjà accordé)" }));
+    let _g = SITES_STORE.lock().await;
+    let mut list = sites::load(&st.config.data_dir);
+    let Some(pos) = list.iter().position(|s| s.name == f.name) else {
+        note_action("ok", &format!("Droit « Inscrire » accordé à {computer} sur le modèle {}.", sites::TEMPLATE));
+        return redirect("/sites");
+    };
+    if list[pos].ca.is_empty() { list[pos].ca = site_ca(&st, &w.ctx).await; }
+    let mut r = Err(String::new());
+    for wait in [2u64, 5, 10] {
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        let (data, mut site) = (st.config.data_dir.clone(), list[pos].clone());
+        let (site, res) = tokio::task::spawn_blocking(move || { let r = sites::obtain_cert(&data, &mut site); (site, r) }).await
+            .unwrap_or_else(|e| (list[pos].clone(), Err(e.to_string())));
+        list[pos] = site;
+        r = res;
+        if !matches!(&r, Err(e) if e.contains("0x80094012")) { break; }
+    }
+    let _ = sites::save(&st.config.data_dir, &list);
+    st.sites.reload();
+    st.sites.ensure_listening();
+    certs_invalidate(&st);
+    let who = format!("Droit « Inscrire » {} à {computer}", if granted { "accordé" } else { "déjà présent" });
+    match r {
+        Ok(summary) => { audit_result(&st, "sites_renew_ok", &w.session.username, &w.ctx.domain, &format!("{} : {summary}", f.name)); note_action("ok", &format!("{who} ; certificat de {} installé et en service.", f.name)); }
+        Err(e) => {
+            audit_result(&st, "sites_renew_fail", &w.session.username, &w.ctx.domain, &format!("{} : {e}", f.name));
+            let later = if e.contains("0x80094012") { " L'autorité n'a pas encore relu le modèle : réessayer « Obtenir le certificat » dans quelques minutes." } else { "" };
+            note_action("warn", &format!("{who} ; certificat de {} non obtenu : {e}.{later}", f.name));
+        }
+    }
+    redirect("/sites")
+}
+
+/// Libère les ports du relais : liaisons IIS retirées (sauvegardées), passerelle Bureau à distance arrêtée si besoin.
+async fn sites_ports_release(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<SitesForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "sites_ports_release") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "sites_ports_release", Permission::ManageUpdates) { return r; }
+    if f.dns != "1" { note_action("warn", "Cocher la confirmation pour libérer les ports."); return redirect("/sites"); }
+    let _g = SITES_STORE.lock().await;
+    let mut ports = st.sites.ports_down();
+    if crate::ports::paused(&st.config.data_dir) { ports = st.sites.ports(); }
+    let data = st.config.data_dir.clone();
+    let r = tokio::task::spawn_blocking(move || crate::ports::release(&data, &ports)).await.unwrap_or_else(|e| Err(e.to_string()));
+    st.sites.ensure_listening();
+    let s = st.sites.status();
+    let relay = match (&s.https, &s.http) {
+        (Some(Ok(a)), Some(Ok(_))) => format!("relais en service sur {a} (redirection HTTP active)"),
+        (Some(Ok(a)), _) => format!("relais en service sur {a}"),
+        (Some(Err(e)), _) => format!("relais toujours arrêté : {e}"),
+        _ => "relais démarré au premier site".into(),
+    };
+    match r {
+        Ok(done) => { audit_result(&st, "sites_ports_release", &w.session.username, &w.ctx.domain, &format!("{done} ; {relay}"));
+            note_action(if matches!(s.https, Some(Ok(_))) { "ok" } else { "warn" }, &format!("{done} ; {relay}.")); }
+        Err(e) => { audit_result(&st, "sites_ports_release_fail", &w.session.username, &w.ctx.domain, &e); note_action("warn", &format!("Ports non libérés : {e} ; {relay}.")); }
+    }
+    redirect("/sites")
+}
+
+/// Arrête le relais et rend les ports à IIS / à la passerelle, à l'identique.
+async fn sites_ports_restore(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<SitesForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "sites_ports_restore") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "sites_ports_restore", Permission::ManageUpdates) { return r; }
+    let _g = SITES_STORE.lock().await;
+    st.sites.stop();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let data = st.config.data_dir.clone();
+    let r = tokio::task::spawn_blocking(move || crate::ports::restore(&data)).await.unwrap_or_else(|e| Err(e.to_string()));
+    st.sites.ensure_listening();
+    match r {
+        Ok(done) => { audit_result(&st, "sites_ports_restore", &w.session.username, &w.ctx.domain, &done); note_action("ok", &format!("Relais arrêté ; {done}.")); }
+        Err(e) => { audit_result(&st, "sites_ports_restore_fail", &w.session.username, &w.ctx.domain, &e); note_action("warn", &format!("Relais arrêté ; restitution incomplète : {e}")); }
     }
     redirect("/sites")
 }
@@ -5123,6 +5232,43 @@ mod tests {
         assert_eq!(crate::sites::load(&st.config.data_dir).len(), 1);
         assert_eq!(post(&app, &st, "/sites/remove", &admin, &[("name", "intranet.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(mock.dns_a("intranet.selest.local"), vec![std::net::Ipv4Addr::new(192, 168, 10, 20)]);
+    }
+
+    #[tokio::test]
+    async fn local_sites_grant_enroll_and_hand_ports_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, mock) = build_state(dir.path(), "", 1000, 1000);
+        let app = router(st.clone());
+        let (operator, admin) = (session_cookie(&st, Role::Operator), session_cookie(&st, Role::Admin));
+        let site = crate::sites::Site { name: "os.selest.local".into(), upstream: "http://192.168.10.7:8770/".into(),
+            ca: "dc-demo.selest.local\\SELEST-DEMO-CA".into(),
+            error: "le compte du service n'a pas le droit « Inscrire » sur ce modèle de certificat (code 0x80094012)".into(), ..Default::default() };
+        crate::sites::save(&st.config.data_dir, &[site]).unwrap();
+        let (_, body) = get_body(&app, "/sites", &admin).await;
+        assert!(body.contains("Accorder le droit et réessayer") && body.contains("/sites/grant"));
+        assert_ne!(post(&app, &st, "/sites/grant", &operator, &[("name", "os.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(mock.enroll_grants.lock().unwrap().is_empty());
+        assert_eq!(post(&app, &st, "/sites/grant", &admin, &[("name", "os.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
+        let grants = mock.enroll_grants.lock().unwrap().clone();
+        assert_eq!(grants, vec![("WebServer".to_string(), this_computer())]);
+        assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_grant_enroll")));
+        // Sans changement d'état : nouvel essai, droit déjà présent, rien d'ajouté.
+        assert_eq!(post(&app, &st, "/sites/grant", &admin, &[("name", "os.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(mock.enroll_grants.lock().unwrap().len(), 1);
+        // Ports : rien à rendre tant qu'AD Web n'a rien libéré ; libération confirmée seulement par la case.
+        assert_eq!(post(&app, &st, "/sites/ports/restore", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(!crate::ports::paused(&st.config.data_dir));
+        assert_ne!(post(&app, &st, "/sites/ports/release", &operator, &[("dns", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        std::fs::write(crate::ports::state_path(&st.config.data_dir),
+            r#"{"bindings":[{"site":"Default Web Site","protocol":"https","info":"*:443:"}],"when":"29/11/2026 10:00"}"#).unwrap();
+        let (_, body) = get_body(&app, "/sites", &admin).await;
+        assert!(body.contains("Ports libérés par AD Web le 29/11/2026 10:00") && body.contains("IIS « Default Web Site » (https *:443:)"), "{body}");
+        assert_eq!(post(&app, &st, "/sites/ports/restore", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(crate::ports::paused(&st.config.data_dir));
+        st.sites.ensure_listening();
+        let (_, body) = get_body(&app, "/sites", &admin).await;
+        assert!(body.contains("Relais arrêté : ports rendus à IIS") && body.contains("Libérer les ports 443 et 80 pour AD Web"));
+        assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_ports_restore")));
     }
 
     #[tokio::test]

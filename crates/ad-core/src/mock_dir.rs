@@ -38,6 +38,8 @@ pub struct MockDirectory {
     disconnected: Mutex<Vec<String>>,
     /// Zone DNS de démonstration `selest.local` : nom → adresses A.
     dns: Mutex<HashMap<String, Vec<std::net::Ipv4Addr>>>,
+    /// Droits d'inscription accordés (modèle, compte).
+    pub enroll_grants: Mutex<Vec<(String, String)>>,
 }
 
 impl Default for MockDirectory {
@@ -45,6 +47,7 @@ impl Default for MockDirectory {
         Self {
             disconnected: Mutex::new(Vec::new()),
             dns: Mutex::new(HashMap::from([("intranet.selest.local".to_string(), vec![std::net::Ipv4Addr::new(192, 168, 10, 20)])])),
+            enroll_grants: Mutex::new(Vec::new()),
             state: Mutex::new(State {
                 contexts: HashMap::new(),
                 users: HashMap::new(),
@@ -161,6 +164,15 @@ impl Directory for MockDirectory {
         let f = fqdn.to_ascii_lowercase();
         if d.get(&f) == Some(&vec![ip]) { d.remove(&f); return Ok(true); }
         Ok(false)
+    }
+    fn grant_template_enroll(&self, ctx: &AuthContext, template: &str, computer: &str) -> Result<bool> {
+        self.context(&ctx.id)?;
+        if !computer.ends_with('$') { return Err(AdError::NotFound(format!("compte d'ordinateur introuvable : {computer}"))); }
+        let mut g = self.enroll_grants.lock().map_err(|_| AdError::Directory("verrou".into()))?;
+        let key = (template.to_string(), computer.to_ascii_uppercase());
+        if g.contains(&key) { return Ok(false); }
+        g.push(key);
+        Ok(true)
     }
     fn upn_suffixes(&self, ctx: &AuthContext) -> Result<Vec<String>> {
         Ok(vec![ctx.domain.to_ascii_lowercase(), "selest-demo.fr".into()])
