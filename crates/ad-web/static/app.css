@@ -113,6 +113,20 @@ details.card[open]>summary{margin-bottom:var(--sp-sm)}
 .quick a{display:flex;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;text-decoration:none;color:var(--fg);font-size:14px;background:var(--card)}
 .quick a:hover{border-color:var(--primary);background:var(--primary-soft)}
 
+/* ---- Barre de progression (mise à jour). ---- */
+progress.upd{width:100%;height:14px;accent-color:var(--primary);border-radius:7px;overflow:hidden;appearance:none;-webkit-appearance:none;background:var(--chart-track);border:0}
+progress.upd::-webkit-progress-bar{background:var(--chart-track);border-radius:7px}
+progress.upd::-webkit-progress-value{background:var(--primary);border-radius:7px;transition:width .4s}
+progress.upd::-moz-progress-bar{background:var(--primary);border-radius:7px}
+progress.upd:indeterminate{background:linear-gradient(90deg,var(--chart-track) 0 25%,var(--primary) 50%,var(--chart-track) 75% 100%);background-size:300% 100%;animation:upd-slide 1.4s linear infinite}
+progress.upd:indeterminate::-webkit-progress-bar{background:transparent}
+progress.upd:indeterminate::-moz-progress-bar{background:transparent}
+@keyframes upd-slide{from{background-position:100% 0}to{background-position:0 0}}
+.progress-card .pct{margin:6px 0 0;font-weight:700;font-size:18px}
+.steps{list-style:none;padding:0;margin:12px 0 4px}
+.steps li{margin:4px 0;color:var(--muted)}
+.steps li.done{color:var(--ok-fg)}.steps li.cur{color:var(--fg);font-weight:600}
+
 /* ---- Formulaires et boutons. ---- */
 label{display:block;margin:10px 0;font-weight:600;font-size:14px}
 label input,label select,label textarea{display:block;width:100%;max-width:420px;min-height:38px;padding:7px 10px;margin-top:4px;border:1px solid var(--border);border-radius:7px;font:inherit;background:var(--card);color:var(--fg)}

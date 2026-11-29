@@ -47,6 +47,8 @@ pub struct AppState {
     pub updates: Arc<ad_core::update::UpdateStore>,
     pub favorites: Arc<ad_core::favorites::FavoriteStore>,
     /// Statistiques de comptes par domaine (5 min) : le tableau de bord ne relance pas ~15 recherches à chaque affichage.
+    /// Avancement du téléchargement de mise à jour en cours (barre de progression de /update).
+    pub update_progress: Arc<std::sync::Mutex<crate::updater::UpdateProgress>>,
     pub stats_cache: Arc<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, ad_core::models::AccountStats)>>>,
     /// Démarrage du processus (durée de fonctionnement affichée par le diagnostic).
     pub started: std::time::Instant,
@@ -2965,6 +2967,8 @@ async fn update_page(State(st): State<AppState>, headers: header::HeaderMap, Que
         pubkey_set: !st.config.update_pubkey.trim().is_empty(),
         release: &release, newer: !newer.is_empty(), newer_releases: &newer,
         state: &state, has_previous, exe: exe.as_deref(), check_hours: st.config.update_check_hours,
+        progress: st.update_progress.lock().ok().map(|p| p.clone()).filter(|p| p.step > 0),
+        current_is_pending: state.pending.as_ref().is_some_and(|p| p.kind == "install" && p.to == CURRENT_VERSION),
     }))
 }
 
@@ -2976,31 +2980,57 @@ async fn update_download(State(st): State<AppState>, headers: header::HeaderMap,
         Err(m) => return page(StatusCode::CONFLICT, &w.session.csrf, "Mise à jour impossible",
             &format!("AD_UPDATE_PUBKEY non configurée ou invalide ({m}) : aucune installation sans vérification de signature.")),
     };
-    let st2 = st.clone();
-    let by = w.session.username.clone();
-    let res = audited(&st, &w, "update_download", &format!("depuis {CURRENT_VERSION}"), move || {
-        let fail = |m: String| AdError::Directory(m);
-        let rel = fetch_release(&st2).map_err(fail)?;
-        let (Some(mu), Some(su), Some(bu)) = (rel.manifest_url.clone(), rel.signature_url.clone(), rel.binary_url.clone()) else {
-            return Err(fail(format!("release {} incomplète : {}, {} et {} attendus", rel.tag, rel.binary_name,
-                ad_core::update::MANIFEST_ASSET, ad_core::update::SIGNATURE_ASSET)));
-        };
-        let raw = "application/octet-stream";
-        let manifest = st2.fetcher.get(&mu, raw, ad_core::update::MAX_MANIFEST_SIZE).map_err(fail)?;
-        let sig = st2.fetcher.get(&su, raw, 1024).map_err(fail)?;
-        let (m, v) = ad_core::update::verify_manifest_any(&manifest, &sig, &keys, current_version()).map_err(fail)?;
-        if rel.version != Some(v) { return Err(fail(format!("le manifeste annonce {v}, la release est {}", rel.tag))); }
-        let binary = st2.fetcher.get(&bu, raw, m.size).map_err(fail)?;
-        st2.updates.stage(&binary, &m, &by)?;
-        Ok(m.version)
-    }).await;
-    match res {
-        Ok(_) => redirect("/update"),
-        Err(r) => {
-            if let Ok(mut s) = st.updates.state() { s.last_result = "Dernier téléchargement refusé : voir le journal d'audit.".into(); let _ = st.updates.save_state(&s); }
-            r
-        }
+    {
+        let Ok(mut p) = st.update_progress.lock() else { return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", "État de téléchargement indisponible.") };
+        if p.running { return page(StatusCode::CONFLICT, &w.session.csrf, "Refusé", "Un téléchargement est déjà en cours."); }
+        *p = crate::updater::UpdateProgress { step: 1, running: true, ..Default::default() };
     }
+    let detail = format!("depuis {CURRENT_VERSION}");
+    if let Err(r) = audit_required(&st, &w.session.csrf, "update_download_attempt", &w.session.username, &w.ctx.domain, &detail) {
+        if let Ok(mut p) = st.update_progress.lock() { p.running = false; }
+        return r;
+    }
+    // Téléchargement en tâche de fond : la page /update affiche l'avancement et se rafraîchit seule.
+    let (st2, by, domain) = (st.clone(), w.session.username.clone(), w.ctx.domain.clone());
+    tokio::spawn(async move {
+        let st3 = st2.clone();
+        let by2 = by.clone();
+        let res = tokio::task::spawn_blocking(move || -> std::result::Result<String, String> {
+            let set = |f: &dyn Fn(&mut crate::updater::UpdateProgress)| if let Ok(mut p) = st3.update_progress.lock() { f(&mut p) };
+            let rel = fetch_release(&st3)?;
+            let (Some(mu), Some(su), Some(bu)) = (rel.manifest_url.clone(), rel.signature_url.clone(), rel.binary_url.clone()) else {
+                return Err(format!("release {} incomplète : {}, {} et {} attendus", rel.tag, rel.binary_name,
+                    ad_core::update::MANIFEST_ASSET, ad_core::update::SIGNATURE_ASSET));
+            };
+            set(&|p| { p.step = 2; p.version = rel.tag.clone(); });
+            let raw = "application/octet-stream";
+            let manifest = st3.fetcher.get(&mu, raw, ad_core::update::MAX_MANIFEST_SIZE)?;
+            let sig = st3.fetcher.get(&su, raw, 1024)?;
+            let (m, v) = ad_core::update::verify_manifest_any(&manifest, &sig, &keys, current_version())?;
+            if rel.version != Some(v) { return Err(format!("le manifeste annonce {v}, la release est {}", rel.tag)); }
+            set(&|p| { p.step = 3; p.total = Some(m.size); p.done = 0; });
+            let progress_st = st3.clone();
+            let binary = st3.fetcher.get_progress(&bu, raw, m.size, &move |done, _| {
+                if let Ok(mut p) = progress_st.update_progress.lock() { p.done = done; }
+            })?;
+            set(&|p| p.step = 4);
+            st3.updates.stage(&binary, &m, &by2).map_err(|e| e.to_string())?;
+            Ok(m.version)
+        }).await.unwrap_or_else(|e| Err(e.to_string()));
+        match res {
+            Ok(v) => {
+                if let Ok(mut p) = st2.update_progress.lock() { p.step = 5; p.running = false; }
+                audit_result(&st2, "update_download_ok", &by, &domain, &format!("{v} prête à installer"));
+            }
+            Err(e) => {
+                if let Ok(mut p) = st2.update_progress.lock() { p.running = false; p.error = Some(e.clone()); }
+                if let Ok(mut s) = st2.updates.state() { s.last_result = format!("Téléchargement refusé : {e}"); let _ = st2.updates.save_state(&s); }
+                audit_result(&st2, "update_download_fail", &by, &domain, &e);
+            }
+        }
+    });
+    note_action("ok", "Téléchargement lancé : l'avancement s'affiche ci-dessous.");
+    redirect("/update")
 }
 
 async fn update_apply(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ConfirmForm>) -> Response {
@@ -3360,6 +3390,7 @@ mod tests {
             release_cache: Arc::new(std::sync::Mutex::new(None)),
             favorites: Arc::new(ad_core::favorites::FavoriteStore::new(dir).unwrap()),
             stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            update_progress: Arc::new(std::sync::Mutex::new(Default::default())),
             started: std::time::Instant::now(),
         };
         (state, mock)
@@ -4516,6 +4547,17 @@ mod tests {
         (st, gh, hooks)
     }
 
+    /// Lance le téléchargement (réponse 303 immédiate) et attend la fin de la tâche de fond.
+    async fn download(app: &Router, st: &AppState, cookie: &str) -> std::result::Result<(), String> {
+        assert_eq!(post(app, st, "/update/download", cookie, &[], None).await.status(), StatusCode::SEE_OTHER);
+        for _ in 0..300 {
+            let p = st.update_progress.lock().unwrap().clone();
+            if !p.running { return match p.error { Some(e) => Err(e), None => Ok(()) }; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("téléchargement sans fin");
+    }
+
     #[tokio::test]
     async fn update_full_cycle_install_restart_and_rollback() {
         let dir = tempfile::tempdir().unwrap();
@@ -4531,8 +4573,12 @@ mod tests {
         let (code, body) = get_body(&app, "/update", &admin).await;
         assert_eq!(code, StatusCode::OK);
         assert!(body.contains("nouvelle version disponible") && body.contains("configurée") && body.contains("Notes &lt;b&gt;gras"), "{body}");
-        assert_eq!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        download(&app, &st, &admin).await.unwrap();
         assert_eq!(st.updates.state().unwrap().staged.unwrap().version, "99.0.0");
+        let p = st.update_progress.lock().unwrap().clone();
+        assert_eq!((p.step, p.percent(), p.done, p.total), (5, 100, b"nouveau-binaire".len(), Some(b"nouveau-binaire".len())));
+        let (_, page) = get_body(&app, "/update", &admin).await;
+        assert!(page.contains("Prête à installer : 99.0.0") && !page.contains("http-equiv=\"refresh\""), "plus d'actualisation une fois prêt");
         assert_eq!(post(&app, &st, "/update/apply", &admin, &[], None).await.status(), StatusCode::BAD_REQUEST, "confirmation exigée");
         let r = post(&app, &st, "/update/apply", &admin, &[("confirm", "1")], None).await;
         assert_eq!(r.status(), StatusCode::OK);
@@ -4684,22 +4730,26 @@ mod tests {
         let admin = session_cookie(&st, Role::Admin);
         // Manifeste modifié après signature.
         publish(&gh, &key, "99.0.0", b"bin", true);
-        assert_ne!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(download(&app, &st, &admin).await.unwrap_err().contains("INVALIDE"));
         assert!(st.updates.state().unwrap().staged.is_none());
         // Signé par une autre clé.
         publish(&gh, &keypair(), "99.0.0", b"bin", false);
-        assert_ne!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(download(&app, &st, &admin).await.is_err());
         // Version plus ancienne, correctement signée : refusée.
         publish(&gh, &key, "0.1.0", b"bin", false);
-        assert_ne!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(download(&app, &st, &admin).await.unwrap_err().contains("postérieure"));
         // Binaire remplacé sur GitHub sans nouveau manifeste.
         publish(&gh, &key, "99.0.0", b"bin", false);
         gh.files.lock().unwrap().insert(format!("{API}/releases/assets/1"), b"pirate".to_vec());
-        assert_ne!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(download(&app, &st, &admin).await.is_err());
         assert!(st.updates.state().unwrap().staged.is_none());
+        let (_, page) = get_body(&app, "/update", &admin).await;
+        assert!(page.contains("Téléchargement interrompu"));
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(log.contains("update_download_fail"));
         // Auto-test en échec : rien n'est remplacé.
         publish(&gh, &key, "99.0.0", b"bin", false);
-        assert_eq!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        download(&app, &st, &admin).await.unwrap();
         hooks.self_test_ok.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_ne!(post(&app, &st, "/update/apply", &admin, &[("confirm", "1")], None).await.status(), StatusCode::OK);
         assert_eq!(std::fs::read(&hooks.exe).unwrap(), b"binaire-actuel");

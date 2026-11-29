@@ -911,15 +911,55 @@ pub struct UpdateView<'a> {
     pub state: &'a ad_core::update::UpdateState,
     pub has_previous: bool,
     pub exe: Option<&'a std::path::Path>,
+    /// Téléchargement en cours ou terminé depuis le démarrage.
+    pub progress: Option<crate::updater::UpdateProgress>,
+    /// Cette version vient d'être installée et attend son contrôle de santé.
+    pub current_is_pending: bool,
+}
+
+/// Ajoute une actualisation automatique (meta refresh : aucun script, compatible CSP).
+fn with_refresh(page: String, secs: u32, url: &str) -> String {
+    page.replacen("</title>", &format!("</title><meta http-equiv=\"refresh\" content=\"{secs};url={}\">", e(url)), 1)
+}
+
+/// Carte d'avancement : barre `<progress>` native, pourcentage, étapes.
+fn progress_card(title: &str, value: Option<u8>, steps: &[&str], current: usize, note: &str) -> String {
+    let bar = match value {
+        Some(v) => format!(r#"<progress class="upd" max="100" value="{v}" aria-label="Avancement {v} %">{v} %</progress><p class="pct">{v} %</p>"#),
+        None => r#"<progress class="upd" aria-label="En cours">en cours</progress>"#.to_string(),
+    };
+    let items: String = steps.iter().enumerate().map(|(i, st)| {
+        let (cls, ico) = if i + 1 < current { ("done", "✓") } else if i + 1 == current { ("cur", "●") } else { ("todo", "○") };
+        format!(r#"<li class="{cls}"><span aria-hidden="true">{ico}</span> {}</li>"#, e(st))
+    }).collect();
+    format!(r#"<div class="card progress-card" role="status" aria-live="polite"><h2>{t}</h2>{bar}<ol class="steps">{items}</ol><p class="muted">{n}</p></div>"#,
+        t = e(title), n = e(note))
 }
 
 /// Page de redémarrage : revient seule sur /update (meta refresh, aucun script).
 pub fn restart_page(csrf:&str, message:&str) -> String {
-    layout_at("/update", "Redémarrage en cours", csrf, &format!("<div class=\"card\"><p>{}</p><p><a href=\"/update\">Mise à jour</a></p></div>", e(message)))
-        .replacen("</title>", "</title><meta http-equiv=\"refresh\" content=\"20;url=/update\">", 1)
+    let card = progress_card("Redémarrage du service", None,
+        &["Binaire vérifié et installé", "Arrêt et relance par WinSW", "Contrôle de santé (HTTP et HTTPS)"], 2,
+        "Cette page revient sur Mise à jour dans 20 s ; le service est brièvement indisponible pendant la relance.");
+    with_refresh(layout_at("/update", "Redémarrage en cours", csrf, &format!("<div class=\"flash ok\" role=\"status\"><span>{}</span></div>{card}", e(message))), 20, "/update")
 }
 
 pub fn update_page(csrf:&str, v:&UpdateView) -> String {
+    let (progress, refresh) = if v.current_is_pending {
+        let boots = v.state.pending.as_ref().map(|p| p.boots).unwrap_or(0);
+        (progress_card("Contrôle de santé de la nouvelle version", None,
+            &["Binaire vérifié et installé", "Service relancé", "Contrôle de santé (HTTP et HTTPS)", "Installation confirmée"], 3,
+            &format!("Démarrage n° {boots} sur {} autorisés. Confirmation environ 45 s après le démarrage ; en cas d'échec, retour automatique à la version précédente.",
+                ad_core::update::MAX_UNCONFIRMED_BOOTS)), Some(5))
+    } else {
+        match &v.progress {
+            Some(p) if p.running => (progress_card(&format!("Téléchargement de {}", if p.version.is_empty() { "la mise à jour" } else { &p.version }),
+                Some(p.percent()), &crate::updater::STEPS, p.step,
+                &match (p.step, p.total) { (3, Some(t)) => format!("{} / {}", human_size(p.done), human_size(t)), _ => "Mise à jour de l'avancement toutes les 2 s.".into() }), Some(2)),
+            Some(p) if p.error.is_some() => (format!(r#"<div class="flash bad" role="status"><span>Téléchargement interrompu : {}</span></div>"#, e(p.error.as_deref().unwrap_or(""))), None),
+            _ => (String::new(), None),
+        }
+    };
     let form = |action: &str, label: &str, danger: bool, confirm: bool| format!(
         r#"<form method="post" action="{a}" class="inline"><input type="hidden" name="csrf_token" value="{c}">{cf}<button{cls}>{l}</button></form>"#,
         a=e(action), c=e(csrf), l=e(label), cls=if danger { " class=\"danger\"" } else { "" },
@@ -943,7 +983,8 @@ pub fn update_page(csrf:&str, v:&UpdateView) -> String {
             };
             let behind = if v.newer_releases.len() > 1 { format!("<p class=\"muted\">{} versions publiées depuis la vôtre ; l'installation passe directement à la plus récente.</p>", v.newer_releases.len()) } else { String::new() };
             let notes = behind + &notes;
-            let dl = if v.newer && signing_ready && missing.is_empty() { form("/update/download", "Télécharger et vérifier", false, false) } else { String::new() };
+            let running = v.progress.as_ref().is_some_and(|p| p.running);
+            let dl = if v.newer && signing_ready && missing.is_empty() && !running && v.state.staged.is_none() { form("/update/download", "Télécharger et vérifier", false, false) } else { String::new() };
             format!(r#"<dl class="props"><dt>Dernière release</dt><dd><a href="{url}" rel="noreferrer">{tag}</a> {status}</dd><dt>Publiée</dt><dd>{date}</dd></dl>{assets}{notes}{dl}"#,
                 url=e(&r.html_url), tag=e(&r.tag), status=status, date=e(&r.published_at), assets=assets, notes=notes, dl=dl)
         }
@@ -958,7 +999,7 @@ pub fn update_page(csrf:&str, v:&UpdateView) -> String {
     let last = if v.state.last_result.is_empty() { String::new() } else { format!("<p><strong>Dernier résultat :</strong> {}</p>", e(&v.state.last_result)) };
     let rollback = if v.has_previous { format!(r#"<div class="card"><h2>Retour arrière</h2><p>La version précédente est conservée à côté de l'exécutable.</p>{}</div>"#,
         form("/update/rollback", "Revenir à la version précédente", true, true)) } else { String::new() };
-    layout_at("/update", "Mise à jour", csrf, &format!(r#"<div class="card"><dl class="props">
+    let page = layout_at("/update", "Mise à jour", csrf, &format!(r#"{progress}<div class="card"><dl class="props">
 <dt>Version installée</dt><dd>{cur} ({target})</dd><dt>Exécutable</dt><dd><code>{exe}</code></dd><dt>Dépôt</dt><dd><code>{repo}</code></dd><dt>Clé de signature</dt><dd>{key}</dd></dl>
 {pending}{last}</div><div class="card"><h2>Release GitHub</h2>{release}<p><a href="/update?refresh=1">Vérifier maintenant</a></p></div>{staged}{rollback}
 <div class="card"><h2>Fonctionnement</h2><ul>
@@ -972,7 +1013,13 @@ pub fn update_page(csrf:&str, v:&UpdateView) -> String {
         cur=e(v.current), target=e(v.target), exe=e(&v.exe.map(|p| p.display().to_string()).unwrap_or_else(|| "inconnu".into())),
         repo=e(v.repo), key=key, pending=pending, last=last, release=release, staged=staged, rollback=rollback,
         max=ad_core::update::MAX_UNCONFIRMED_BOOTS,
-        check=if v.check_hours == 0 { "désactivée (AD_UPDATE_CHECK_HOURS=0)".to_string() } else { format!("toutes les {} h, bandeau sur le tableau de bord des Admin", v.check_hours) }))
+        check=if v.check_hours == 0 { "désactivée (AD_UPDATE_CHECK_HOURS=0)".to_string() } else { format!("toutes les {} h, bandeau sur le tableau de bord des Admin", v.check_hours) },
+        progress=progress));
+    match refresh { Some(secs) => with_refresh(page, secs, "/update"), None => page }
+}
+
+fn human_size(n: usize) -> String {
+    if n >= 1 << 20 { format!("{:.1} Mo", n as f64 / (1u64 << 20) as f64) } else { format!("{} Ko", n / 1024) }
 }
 
 pub fn bitlocker_page(csrf:&str, rows:&[ad_core::models::BitlockerKey]) -> String {
@@ -1166,6 +1213,28 @@ mod tests {
         assert!(!on.contains("shared_mailbox") && !on.contains("partagée"));
         let ro = user_detail_page("t", &sample_user(false), &[], false, false, false);
         assert!(!ro.contains("/users/enable"));
+    }
+
+    #[test]
+    fn update_page_shows_progress_and_refreshes_only_while_working() {
+        use crate::updater::UpdateProgress;
+        let release: Result<ad_core::update::ReleaseInfo, String> = Err("hors ligne".into());
+        let state = ad_core::update::UpdateState::default();
+        let base = |progress: Option<UpdateProgress>, pending: bool| UpdateView { current: "1.8.0", target: "linux-x86_64", repo: "o/r",
+            signing_keys: 1, pubkey_set: true, release: &release, newer: false, newer_releases: &[], check_hours: 6, state: &state,
+            has_previous: false, exe: None, progress, current_is_pending: pending };
+        let running = UpdateProgress { step: 3, done: 7 << 20, total: Some(14 << 20), running: true, version: "v1.9.0".into(), ..Default::default() };
+        assert_eq!(running.percent(), 53);
+        let html = update_page("t", &base(Some(running), false));
+        assert!(html.contains(r#"<meta http-equiv="refresh" content="2;url=/update">"#));
+        assert!(html.contains(r#"<progress class="upd" max="100" value="53""#) && html.contains("7.0 Mo / 14.0 Mo") && html.contains("Téléchargement de v1.9.0"));
+        assert!(html.contains(r#"<li class="done">"#) && html.contains(r#"<li class="cur">"#));
+        let health = update_page("t", &base(None, true));
+        assert!(health.contains(r#"content="5;url=/update""#) && health.contains("Contrôle de santé de la nouvelle version"));
+        let idle = update_page("t", &base(None, false));
+        assert!(!idle.contains("http-equiv=\"refresh\"") && !idle.contains("<progress"));
+        assert!(restart_page("t", "ok").contains(r#"content="20;url=/update""#));
+        assert_eq!(UpdateProgress { step: 5, ..Default::default() }.percent(), 100);
     }
 
     #[test]

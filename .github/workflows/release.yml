@@ -64,6 +64,18 @@ jobs:
           echo "publish=true" >> "$GITHUB_OUTPUT"
           echo "::notice::publication de $tag depuis $GITHUB_SHA"
 
+  # Tests sous Linux, en parallèle du build Windows (ils tournent aussi sous Windows dans la CI de chaque PR).
+  test:
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+
+  # Une seule compilation release, avec le cache partagé avec la CI (clé windows-release).
   build:
     needs: prepare
     if: needs.prepare.outputs.publish == 'true'
@@ -73,7 +85,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace --locked --release
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
       - run: cargo build --release --locked -p ad-web
       - name: Auto-test du binaire publié
         shell: bash
@@ -89,7 +103,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [prepare, build]
+    needs: [prepare, test, build]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
