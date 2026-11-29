@@ -177,7 +177,8 @@ impl Config {
                 _ => var("AD_USE_SSL", "false"),
             }.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
             ldap_starttls: matches!(var("AD_LDAP_STARTTLS", "false").to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
-            ldap_base_dn: var("AD_BASE_DN", "DC=selest,DC=local"),
+            // Vide = détecté sur le contrôleur (RootDSE `defaultNamingContext`) à la connexion.
+            ldap_base_dn: var("AD_BASE_DN", "").trim().to_string(),
             ldap_bind_dn: var("AD_BIND_DN", ""),
             ldap_timeout: Duration::from_secs(var("AD_LDAP_TIMEOUT_S", "5").parse().unwrap_or(5)),
             session_ttl: Duration::from_secs(var("AD_SESSION_TTL_S", "1800").parse().unwrap_or(1800)),

@@ -464,6 +464,33 @@ impl Directory for LdapDirectory {
         Ok(ctx)
     }
 
+    fn discover(&self, server: &str, port: u16, ssl: bool, start_tls: bool) -> Result<crate::models::DomainInfo> {
+        let url = format!("{}://{server}:{port}", if ssl { "ldaps" } else { "ldap" });
+        let mut settings = LdapConnSettings::new().set_conn_timeout(self.timeout).set_starttls(start_tls);
+        if let Some(cfg) = &self.tls_config { settings = settings.set_config(cfg.clone()); }
+        let mut conn = LdapConn::with_settings(settings, &url).map_err(|e| {
+            tracing::warn!(%url, error = %e, "détection du domaine : connexion impossible");
+            AdError::Directory("contrôleur de domaine injoignable".into())
+        })?;
+        let _ = conn.with_timeout(self.timeout);
+        // RootDSE : lisible sans authentification sur Active Directory (aucun mot de passe envoyé).
+        let found = conn.search("", Scope::Base, "(objectClass=*)",
+            &["defaultNamingContext", "dnsHostName", "domainFunctionality"])
+            .and_then(|r| r.success())
+            .map_err(|e| { tracing::warn!(error = %e, "détection du domaine : RootDSE illisible"); AdError::Directory("RootDSE illisible".into()) })?;
+        let _ = conn.unbind();
+        let entry = found.0.into_iter().next().map(SearchEntry::construct)
+            .ok_or_else(|| AdError::Directory("RootDSE vide".into()))?;
+        let get = |k: &str| entry.attrs.iter().find(|(a, _)| a.eq_ignore_ascii_case(k))
+            .and_then(|(_, v)| v.first()).cloned().unwrap_or_default();
+        let base_dn = get("defaultNamingContext");
+        let dns_domain = crate::models::dns_from_base_dn(&base_dn).to_ascii_lowercase();
+        if dns_domain.is_empty() { return Err(AdError::Directory("defaultNamingContext absent".into())); }
+        let level = get("domainFunctionality");
+        Ok(crate::models::DomainInfo { dns_domain, base_dn, dc_host: get("dnsHostName").to_ascii_lowercase(),
+            functional_level: if level.is_empty() { String::new() } else { crate::forest::behavior_label(&level) } })
+    }
+
     fn disconnect(&self, ctx_id: &str) {
         let shared = self.conns.lock().ok().and_then(|mut m| m.remove(ctx_id));
         if let Ok(mut c) = self.contexts.lock() { c.remove(ctx_id); }
