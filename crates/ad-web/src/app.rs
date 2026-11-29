@@ -912,6 +912,9 @@ pub fn router(state: AppState) -> Router {
         .route("/laps/configure", post(laps_configure))
         .route("/laps/refresh", post(laps_refresh))
         .route("/static/app.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], h::css()) }))
+        .route("/favicon.ico", get(|| async { ([(header::CONTENT_TYPE, "image/x-icon"), (header::CACHE_CONTROL, "public, max-age=86400")], h::FAVICON_ICO) }))
+        .route("/static/favicon.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "public, max-age=86400")], h::FAVICON_SVG) }))
+        .route("/static/apple-touch-icon.png", get(|| async { ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=86400")], h::TOUCH_ICON) }))
         .route("/api/health", get(api_health_public))
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/users", get(api_users))
@@ -4527,6 +4530,19 @@ mod tests {
         assert!(ous.contains("Comprendre l'héritage") && ous.contains("Racine du domaine"));
         let (_, gpo) = get_body(&app, "/gpo", &admin).await;
         assert!(gpo.contains("<h1>Stratégies de groupe (GPO)</h1>") && !gpo.contains(&format!("<code>{}", ad_core::mock_dir::MOCK_GPO1)), "GUID réservé à la fiche");
+    }
+
+    #[tokio::test]
+    async fn favicons_are_public_with_proper_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(test_state(dir.path(), ""));
+        for (path, ty) in [("/favicon.ico", "image/x-icon"), ("/static/favicon.svg", "image/svg+xml"), ("/static/apple-touch-icon.png", "image/png")] {
+            let r = app.clone().oneshot(Request::builder().uri(path).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            assert_eq!(r.headers()[header::CONTENT_TYPE], ty);
+        }
+        let (_, login) = get_body(&app, "/login", "").await;
+        assert!(login.contains(r#"<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">"#));
     }
 
     #[tokio::test]

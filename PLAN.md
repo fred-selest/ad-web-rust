@@ -166,6 +166,7 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
    affichés « protégé » ; ordinateurs inactifs > 90 jours signalés.
 5. Recherche texte sur Groupes et Ordinateurs ; héritage GPO expliqué sur la page OU ; dates GPO en français.
 6. Correctif : la cible « Départ » n'est plus figée sur `OU=Anciens,DC=selest,DC=local`.
+7. Favicon « AD » (SVG, ICO, icône Apple) servi sans authentification.
 
 ## v1.10.0 — assistant HTTPS en un bouton, connexion Microsoft 365
 

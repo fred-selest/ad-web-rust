@@ -6,6 +6,9 @@ use ad_core::security::{escape_html as e, sanitize_css};
 use serde_json::Value;
 
 const CSS: &str = include_str!("../static/app.css");
+pub const FAVICON_ICO: &[u8] = include_bytes!("../static/favicon.ico");
+pub const FAVICON_SVG: &str = include_str!("../static/favicon.svg");
+pub const TOUCH_ICON: &[u8] = include_bytes!("../static/apple-touch-icon.png");
 
 /// Version du binaire, affichée en pied de page et sur le tableau de bord.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -77,7 +80,8 @@ pub fn layout(title: &str, csrf: &str, body: &str) -> String {
 
 const HEAD: &str = "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
 <meta name=\"color-scheme\" content=\"light dark\"><meta name=\"theme-color\" content=\"#0f1f38\">\
-<meta name=\"description\" content=\"Interface d'administration Active Directory\"><link rel=\"stylesheet\" href=\"/static/app.css\">";
+<meta name=\"description\" content=\"Interface d'administration Active Directory\"><link rel=\"stylesheet\" href=\"/static/app.css\">\
+<link rel=\"icon\" href=\"/static/favicon.svg\" type=\"image/svg+xml\"><link rel=\"icon\" href=\"/favicon.ico\" sizes=\"any\"><link rel=\"apple-touch-icon\" href=\"/static/apple-touch-icon.png\">";
 
 fn flash_html(flash: &Option<(String, String)>) -> String {
     flash.as_ref().map(|(lvl, msg)| {
