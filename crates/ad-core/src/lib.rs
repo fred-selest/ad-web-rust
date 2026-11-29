@@ -13,6 +13,7 @@ pub mod forest;
 pub mod mock_dir;
 pub mod models;
 pub mod m365;
+pub mod m365_connect;
 pub mod offboarding;
 pub mod search;
 pub mod security;

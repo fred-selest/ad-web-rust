@@ -59,7 +59,7 @@ AD_BIND_ADDR=0.0.0.0:8080 AD_SECURE_COOKIE=true \
 cargo run -p ad-web --release
 ```
 
-Variables optionnelles Microsoft 365 : `M365_TENANT_ID`, `M365_CLIENT_ID`, `M365_CLIENT_SECRET`.
+Microsoft 365 : bouton « Se connecter à Microsoft 365 » sur `/m365` (Admin, compte Administrateur général du tenant une seule fois : l'application Entra en lecture seule est créée automatiquement). Repli : saisie manuelle sur la même page, ou variables `M365_TENANT_ID`, `M365_CLIENT_ID`, `M365_CLIENT_SECRET`.
 Le changement de mot de passe AD exige LDAPS ou StartTLS (imposé dans `ldap_dir.rs`).
 
 ## Sécurité renforcée (v0.1.1)

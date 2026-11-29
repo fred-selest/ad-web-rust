@@ -4,6 +4,7 @@ mod html;
 mod updater;
 mod diagnostic;
 mod https_setup;
+mod m365_setup;
 
 use ad_core::{audit::AuditLog, config::Config, directory::Directory, ldap_dir::LdapDirectory,
               login_guard::LoginGuard, m365::M365Client, mock_dir::MockDirectory, offboarding::OffboardStore,
@@ -211,8 +212,9 @@ async fn main() -> anyhow::Result<()> {
         sessions: Arc::new(SessionStore::with_max_age(config.session_ttl, config.session_max_age)),
         audit: Arc::new(AuditLog::new(&config.data_dir, 5_000_000)?),
         offboard: Arc::new(OffboardStore::new(&config.data_dir.join("offboard"))?),
-        m365: Arc::new(M365Client::new(config.m365_tenant_id.clone(),
-            config.m365_client_id.clone(), config.m365_client_secret.clone())),
+        m365: Arc::new(M365Client::with_credentials(m365_setup::startup_credentials(&config.data_dir,
+            app::env_m365_credentials(&config)))),
+        m365_flow: Arc::new(std::sync::Mutex::new(None)),
         mfa: Arc::new(MfaStore::new(&config.data_dir)),
         templates: Arc::new(ad_core::templates::TemplateStore::new(&config.data_dir)?),
         pw_audit: Arc::new(ad_core::password_audit::AuditStore::new(&config.data_dir)?),

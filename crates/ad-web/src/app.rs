@@ -35,6 +35,8 @@ pub struct AppState {
     pub sessions: Arc<SessionStore>,
     pub audit: Arc<AuditLog>,
     pub m365: Arc<M365Client>,
+    /// Assistant de connexion Microsoft 365 en cours (un seul à la fois).
+    pub m365_flow: Arc<std::sync::Mutex<Option<crate::m365_setup::Flow>>>,
     pub login_guard: Arc<LoginGuard>,
     pub offboard: Arc<OffboardStore>,
     pub rate: Arc<RateLimiter>,
@@ -900,6 +902,7 @@ pub fn router(state: AppState) -> Router {
         .route("/setup/https", get(setup_https_get).post(setup_https_post))
         .route("/setup/https/csr", get(setup_https_csr))
         .route("/m365", get(m365_page))
+        .route("/m365/connect", post(m365_connect_post))
         .route("/audit", get(audit_page))
         .route("/api/forest", get(api_forest))
         .route("/api/summary", get(api_summary))
@@ -1900,31 +1903,61 @@ fn record_submit(dir: &std::path::Path, r: crate::https_setup::Submit) -> std::r
     Err(reason)
 }
 
+/// Identifiants M365_* de l'environnement (repli quand rien n'est enregistré depuis l'interface).
+pub fn env_m365_credentials(c: &Config) -> ad_core::m365::M365Credentials {
+    ad_core::m365::M365Credentials {
+        tenant_id: c.m365_tenant_id.clone(), client_id: c.m365_client_id.clone(), client_secret: c.m365_client_secret.clone(),
+        source: if c.m365_tenant_id.is_empty() { String::new() } else { "environnement".into() }, ..Default::default()
+    }
+}
+
+/// État de l'assistant à afficher ; une réussite n'est montrée qu'une fois.
+fn m365_flow_view(st: &AppState) -> Option<crate::m365_setup::Flow> {
+    use crate::m365_setup::Stage;
+    let mut g = st.m365_flow.lock().ok()?;
+    if let Some(f) = g.as_mut() {
+        if matches!(f.stage, Stage::Waiting { .. }) && std::time::Instant::now() > f.expires {
+            f.stage = Stage::Failed("code expiré sans validation : relancer la connexion".into());
+        }
+    }
+    let view = g.clone();
+    if matches!(view.as_ref().map(|f| &f.stage), Some(Stage::Done(_))) { *g = None; }
+    view
+}
+
 async fn m365_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
     let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
-    if let Err(r) = require_perm(&st, &session, Permission::ViewM365) { return r; }    if !st.m365.configured() {
-        return html(StatusCode::OK,h::m365_page(&session.csrf,"<p>Non configuré.</p>","<p>Non configuré.</p>",
-            "Définir M365_TENANT_ID, M365_CLIENT_ID et M365_CLIENT_SECRET pour interroger Microsoft Graph.","<p class=\"muted\">Non configuré.</p>","<p class=\"muted\">Non configuré.</p>"));
+    if let Err(r) = require_perm(&st, &session, Permission::ViewM365) { return r; }
+    let can_manage = session.active_context().is_some_and(|c| c.role.allows(Permission::ManageUpdates));
+    let flow = m365_flow_view(&st);
+    if let Some(f) = flow.as_ref().filter(|f| f.active()) {
+        return html(StatusCode::OK, h::m365_flow_page(&session.csrf, &f.stage, can_manage));
+    }
+    let view = h::M365View { creds: st.m365.credentials(), configured: st.m365.configured(), can_manage,
+        flow: flow.map(|f| f.stage), app_name: crate::m365_setup::app_name() };
+    let conn = h::m365_connection_card(&session.csrf, &view);
+    if !view.configured {
+        return html(StatusCode::OK, h::m365_page(&session.csrf, &conn, None));
     }
     let licenses = match st.m365.license_usage().await {
         Ok(v)=>format!("<table><thead><tr><th>SKU</th><th>Attribuées</th><th>Achetées</th><th>Libres</th></tr></thead><tbody>{}</tbody></table>",
             v.iter().map(|l|format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                h::urlencode(&l.sku),l.assigned,l.purchased,l.available)).collect::<String>()),
+                security::escape_html(&l.sku),l.assigned,l.purchased,l.available)).collect::<String>()),
         Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
     };
     let mailboxes = match st.m365.shared_mailboxes().await {
-        Ok(v)=>format!("<ul>{}</ul>",v.iter().map(|m|format!("<li>{}</li>",h::urlencode(&m.address))).collect::<String>()),
+        Ok(v)=>format!("<ul>{}</ul>",v.iter().map(|m|format!("<li>{}</li>",security::escape_html(&m.address))).collect::<String>()),
         Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
     };
     // F7 : licences gaspillées (comptes désactivés qui consomment un SKU) + rapprochement UPN AD/Graph.
-    let mut upn_block = String::from("<p class=\"muted\">Non configuré.</p>");
-    if st.m365.configured() {
-        if let (Ok(ov), Some(ctx)) = (st.m365.users_overview().await, session.active_context()) {
+    let mut upn_block = String::from("<p class=\"muted\">Indisponible.</p>");
+    match (st.m365.users_overview().await, session.active_context()) {
+        (Ok(ov), Some(ctx)) => {
             let dir=st.directory.clone(); let c2=ctx.clone();
             match run_blocking(move||dir.list_upns(&c2,1000)).await {
                 Ok(ad)=>{
                     let diff = ad_core::m365::compare_upns(&ad.upns, &ov.upns);
-                    let li = |v:&[String]| v.iter().map(|u|format!("<li>{}</li>",h::urlencode(u))).collect::<String>();
+                    let li = |v:&[String]| v.iter().map(|u|format!("<li>{}</li>",security::escape_html(u))).collect::<String>();
                     upn_block = format!(
                         "<p>Licences gaspillées (comptes désactivés avec licence) : <strong>{}</strong> · UPN communs : <strong>{}</strong>{}.</p>\
 <p>Uniquement dans l'AD : <ul>{}</ul></p><p>Uniquement dans Graph : <ul>{}</ul></p>",
@@ -1935,15 +1968,190 @@ async fn m365_page(State(st): State<AppState>, headers: header::HeaderMap) -> Re
                 Err(e)=>{ upn_block = format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())); }
             }
         }
+        (Err(e), _) => { upn_block = format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())); }
+        _ => {}
     }
     let org = match st.m365.organization().await {
-        Ok(o)=>format!("<div class=\"props\"><dt>Organisation</dt><dd>{}</dd><dt>Synchronisation locale</dt><dd>{}</dd><dt>Dernière synchronisation</dt><dd>{}</dd></div>",
-            h::urlencode(&o.display_name),
+        Ok(o)=>format!("<dl class=\"props\"><dt>Organisation</dt><dd>{}</dd><dt>Synchronisation locale</dt><dd>{}</dd><dt>Dernière synchronisation</dt><dd>{}</dd></dl>",
+            security::escape_html(&o.display_name),
             if o.on_premises_sync_enabled {"activée"} else {"désactivée"},
-            h::urlencode(o.on_premises_last_sync.as_deref().unwrap_or("—"))),
+            security::escape_html(o.on_premises_last_sync.as_deref().unwrap_or("—"))),
         Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
     };
-    html(StatusCode::OK,h::m365_page(&session.csrf,&licenses,&mailboxes,"Données Microsoft Graph.",&upn_block,&org))
+    html(StatusCode::OK, h::m365_page(&session.csrf, &conn, Some((&org, &licenses, &mailboxes, &upn_block))))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct M365ConnectForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub action: String,
+    #[serde(default)] pub tenant_id: String,
+    #[serde(default)] pub client_id: String,
+    #[serde(default)] pub client_secret: String,
+    #[serde(default)] pub confirm: String,
+}
+
+/// ID de tenant : GUID ou domaine du tenant (contoso.onmicrosoft.com).
+fn valid_tenant(t: &str) -> bool {
+    ad_core::m365_connect::valid_guid(t) || (crate::valid_fqdn(t) && t.contains('.'))
+}
+
+/// Actions de `/m365` : connexion assistée, saisie manuelle, test, déconnexion (Admin).
+async fn m365_connect_post(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<M365ConnectForm>) -> Response {
+    use crate::m365_setup::{self as ms, Flow, Stage};
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "m365_connect") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "m365_connect", Permission::ManageUpdates) { return r; }
+    let (user, domain) = (w.session.username.clone(), w.ctx.domain.clone());
+    match f.action.as_str() {
+        "start" => {
+            if st.m365_flow.lock().ok().and_then(|g| g.clone()).is_some_and(|f| f.active()) { return redirect("/m365"); }
+            let connector = ad_core::m365_connect::Connector::new(st.m365.login_base(), st.m365.graph_base());
+            let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+            let stage = match connector.start().await {
+                Ok(dc) => {
+                    let flow = Flow { id, stage: Stage::Waiting { user_code: dc.user_code.clone(), uri: dc.verification_uri.clone() },
+                        expires: std::time::Instant::now() + std::time::Duration::from_secs(dc.expires_in), actor: user.clone() };
+                    if let Ok(mut g) = st.m365_flow.lock() { *g = Some(flow); }
+                    audit_result(&st, "m365_connect_start", &user, &domain, "");
+                    tokio::spawn(run_m365_connect(st.clone(), connector, dc, id, domain.clone()));
+                    return redirect("/m365");
+                }
+                Err(e) => { audit_result(&st, "m365_connect_fail", &user, &domain, &e.to_string()); Stage::Failed(e.to_string()) }
+            };
+            if let Ok(mut g) = st.m365_flow.lock() { *g = Some(Flow { id, stage, expires: std::time::Instant::now(), actor: user }); }
+            redirect("/m365")
+        }
+        "cancel" => {
+            if let Ok(mut g) = st.m365_flow.lock() { *g = None; }
+            redirect("/m365")
+        }
+        "manual" => {
+            let (tenant, client, secret) = (f.tenant_id.trim().to_ascii_lowercase(), f.client_id.trim().to_ascii_lowercase(), f.client_secret.trim().to_string());
+            if !valid_tenant(&tenant) || !ad_core::m365_connect::valid_guid(&client) || secret.is_empty() || secret.len() > 256 {
+                note_action("warn", "Identifiants incomplets : ID de tenant (GUID ou domaine), ID client (GUID) et valeur du secret sont requis.");
+                return redirect("/m365#manuel");
+            }
+            let creds = ad_core::m365::M365Credentials { tenant_id: tenant, client_id: client, client_secret: secret,
+                connected_by: user.clone(), connected_at: chrono::Utc::now().to_rfc3339(), source: "manuel".into(), ..Default::default() };
+            // Essai sur un client à part : les identifiants en service restent intacts si celui-ci échoue.
+            let probe = M365Client::with_endpoints(st.m365.login_base(), st.m365.graph_base(), creds.clone());
+            match probe.organization().await {
+                Ok(org) => {
+                    if let Err(e) = ms::save(&st.config.data_dir, &creds) {
+                        audit_result(&st, "m365_manual_fail", &user, &domain, &e.to_string());
+                        note_action("warn", &format!("Connexion valide mais enregistrement impossible : {e}"));
+                        return redirect("/m365");
+                    }
+                    st.m365.set_credentials(creds);
+                    audit_result(&st, "m365_manual_ok", &user, &domain, &org.display_name);
+                    note_action("ok", &format!("Connecté à Microsoft 365 ({}).", org.display_name));
+                }
+                Err(e) => {
+                    audit_result(&st, "m365_manual_fail", &user, &domain, &e.to_string());
+                    note_action("warn", &format!("Identifiants non enregistrés : {e}"));
+                }
+            }
+            redirect("/m365")
+        }
+        "test" => {
+            match st.m365.organization().await {
+                Ok(o) => note_action("ok", &format!("Connexion Microsoft 365 opérationnelle ({}).", o.display_name)),
+                Err(e) => note_action("warn", &e.to_string()),
+            }
+            redirect("/m365")
+        }
+        "disconnect" => {
+            if f.confirm != "1" {
+                note_action("warn", "Cochez la case de confirmation pour déconnecter Microsoft 365.");
+                return redirect("/m365");
+            }
+            let before = st.m365.credentials();
+            if let Err(e) = ms::delete(&st.config.data_dir) {
+                audit_result(&st, "m365_disconnect_fail", &user, &domain, &e.to_string());
+                return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e.to_string());
+            }
+            let env = env_m365_credentials(&st.config);
+            st.m365.set_credentials(env.clone());
+            audit_result(&st, "m365_disconnect", &user, &domain, &before.client_id);
+            let app = if before.app_name.is_empty() { String::new() }
+                else { format!(" L'application « {} » existe toujours dans Entra ID : la supprimer là-bas pour révoquer l'accès.", before.app_name) };
+            let env_note = if env.complete() { " Les identifiants des variables M365_* restent utilisés." } else { "" };
+            note_action("ok", &format!("Microsoft 365 déconnecté.{app}{env_note}"));
+            redirect("/m365")
+        }
+        other => {
+            audit_result(&st, "m365_connect_denied_action", &user, &domain, other);
+            page(StatusCode::BAD_REQUEST, &w.session.csrf, "Action inconnue", "Action non reconnue.")
+        }
+    }
+}
+
+/// Fond de tâche : attend la validation de l'administrateur, crée l'application, enregistre, vérifie.
+async fn run_m365_connect(st: AppState, connector: ad_core::m365_connect::Connector, dc: ad_core::m365_connect::DeviceCode,
+                          id: u64, domain: String) {
+    use crate::m365_setup::{self as ms, Stage};
+    use ad_core::m365_connect::Poll;
+    use std::time::{Duration, Instant};
+    // Toute mise à jour est ignorée si l'assistant a été annulé ou relancé entre-temps.
+    let set = |stage: Stage| -> Option<String> {
+        let mut g = st.m365_flow.lock().ok()?;
+        let f = g.as_mut().filter(|f| f.id == id)?;
+        f.stage = stage;
+        Some(f.actor.clone())
+    };
+    let actor = st.m365_flow.lock().ok().and_then(|g| g.as_ref().map(|f| f.actor.clone())).unwrap_or_default();
+    let deadline = Instant::now() + Duration::from_secs(dc.expires_in);
+    let mut interval = dc.interval;
+    let token = loop {
+        tokio::time::sleep(Duration::from_secs(interval)).await;
+        if st.m365_flow.lock().ok().and_then(|g| g.as_ref().map(|f| f.id)) != Some(id) { return; }
+        if Instant::now() > deadline { set(Stage::Failed("code expiré sans validation : relancer la connexion".into())); return; }
+        match connector.poll(&dc.device_code).await {
+            Poll::Pending => {}
+            Poll::SlowDown => interval += 5,
+            Poll::Token(t) => break t,
+            Poll::Failed(m) => {
+                audit_result(&st, "m365_connect_fail", &actor, &domain, &m);
+                set(Stage::Failed(m));
+                return;
+            }
+        }
+    };
+    let progress = |step: &str| { set(Stage::Working(step.to_string())); };
+    let result = connector.provision(&token, &ms::app_name(), &progress).await;
+    drop(token);
+    let mut creds = match result {
+        Ok(c) => c,
+        Err(e) => {
+            audit_result(&st, "m365_connect_fail", &actor, &domain, &e.to_string());
+            set(Stage::Failed(e.to_string()));
+            return;
+        }
+    };
+    creds.connected_by = actor.clone();
+    // Enregistré avant la vérification : le secret ne doit pas être perdu si Microsoft tarde à l'activer.
+    if let Err(e) = ms::save(&st.config.data_dir, &creds) {
+        audit_result(&st, "m365_connect_fail", &actor, &domain, &format!("enregistrement : {e}"));
+        set(Stage::Failed(format!("application créée mais identifiants non enregistrés : {e}")));
+        return;
+    }
+    st.m365.set_credentials(creds.clone());
+    audit_result(&st, "m365_connect_ok", &actor, &domain, &format!("{} ({})", creds.app_name, creds.client_id));
+    set(Stage::Working(ms::STEPS[4].to_string()));
+    // Un nouveau secret et ses permissions mettent jusqu'à une ou deux minutes à se propager chez Microsoft.
+    let mut last = String::new();
+    for _ in 0..24 {
+        match st.m365.organization().await {
+            Ok(o) => { set(Stage::Done(format!("Connecté à Microsoft 365 ({}).", o.display_name))); return; }
+            Err(e) => last = e.to_string(),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        // Annulé ou déconnecté entre-temps : ne pas réimposer ces identifiants.
+        if st.m365_flow.lock().ok().and_then(|g| g.as_ref().map(|f| f.id)) != Some(id) { return; }
+        // Jeton obtenu avant la propagation des permissions : en redemander un.
+        st.m365.set_credentials(creds.clone());
+    }
+    set(Stage::Failed(format!("Application créée et enregistrée, mais Microsoft ne l'a pas encore activée ({last}). Réessayer « Tester la connexion » dans quelques minutes.")));
 }
 
 async fn audit_page(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<AuditQuery>) -> Response {
@@ -3507,7 +3715,9 @@ mod tests {
             rate: Arc::new(RateLimiter::new(Duration::from_secs(60))),
             sessions: Arc::new(SessionStore::new(Duration::from_secs(1800))),
             audit: Arc::new(AuditLog::new(dir, 1_000_000).unwrap()),
-            m365: Arc::new(M365Client::new(String::new(), String::new(), String::new())),
+            // Port fermé : aucun test n'atteint Microsoft.
+            m365: Arc::new(M365Client::with_endpoints("http://127.0.0.1:9", "http://127.0.0.1:9", Default::default())),
+            m365_flow: Arc::new(std::sync::Mutex::new(None)),
             login_guard: Arc::new(LoginGuard::new(5, Duration::from_secs(300), Duration::from_secs(900))),
             offboard: Arc::new(OffboardStore::new(&dir.join("offboard")).unwrap()),
             templates: Arc::new(ad_core::templates::TemplateStore::new(dir).unwrap()),
@@ -5255,6 +5465,128 @@ mod tests {
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         let admin = session_cookie(&st, Role::Admin);
         assert_eq!(status(&app, "/setup/https", &admin).await, StatusCode::OK);
+    }
+
+    /// Faux Microsoft (login + Graph) : (base login, base Graph, permissions accordées).
+    async fn fake_microsoft() -> (String, String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::http::{Method, Uri};
+        const TENANT: &str = "11111111-2222-3333-4444-555555555555";
+        const CLIENT: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let granted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let g = granted.clone();
+        let app = Router::new().fallback(move |method: Method, uri: Uri, body: String| {
+            let g = g.clone();
+            async move {
+                let p = uri.path().to_string();
+                let r = match (method.as_str(), p.as_str()) {
+                    ("POST", "/login/organizations/oauth2/v2.0/devicecode") => json!({"device_code":"DEV","user_code":"ABCD1234",
+                        "verification_uri":"https://microsoft.com/devicelogin","expires_in":900,"interval":2}),
+                    ("POST", "/login/organizations/oauth2/v2.0/token") => json!({"access_token":"ADMIN"}),
+                    ("POST", x) if x.ends_with("/oauth2/v2.0/token") => json!({"access_token":"APP"}),
+                    ("GET", "/graph/organization") => json!({"value":[{"id":TENANT,"displayName":"Selest Test","onPremisesSyncEnabled":true}]}),
+                    ("GET", x) if x.starts_with("/graph/servicePrincipals(appId=") => json!({"id":"GSP","appRoles":[
+                        {"value":"Organization.Read.All","id":"498476ce-e0fe-48b0-b801-37ba7e2685c6"},
+                        {"value":"User.Read.All","id":"df021288-bdef-4463-88db-98f22de89214"},
+                        {"value":"Directory.ReadWrite.All","id":"19dbc75e-c2e2-444c-a770-ec69d8559fc7"}]}),
+                    ("GET", "/graph/applications") | ("GET", "/graph/servicePrincipals") | ("GET", "/graph/servicePrincipals/SP/appRoleAssignments")
+                        | ("GET", "/graph/subscribedSkus") | ("GET", "/graph/users") => json!({"value":[]}),
+                    ("POST", "/graph/applications") => json!({"id":"OBJ","appId":CLIENT}),
+                    ("POST", "/graph/servicePrincipals") => json!({"id":"SP"}),
+                    ("POST", "/graph/servicePrincipals/SP/appRoleAssignments") => {
+                        let v: Value = serde_json::from_str(&body).unwrap_or_default();
+                        g.lock().unwrap().push(v["appRoleId"].as_str().unwrap_or_default().to_string());
+                        json!({})
+                    }
+                    ("POST", "/graph/applications/OBJ/addPassword") => json!({"secretText":"N3W-S3CRET","endDateTime":"2099-01-01T00:00:00Z"}),
+                    _ => return (StatusCode::NOT_FOUND, axum::Json(json!({"error":{"message":format!("inattendu {method} {p}")}}))).into_response(),
+                };
+                axum::Json(r).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        (format!("http://{addr}/login"), format!("http://{addr}/graph"), granted)
+    }
+
+    #[tokio::test]
+    async fn m365_connect_button_creates_read_only_app_then_disconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path(), "");
+        let (login, graph, granted) = fake_microsoft().await;
+        st.m365 = Arc::new(M365Client::with_endpoints(&login, &graph, Default::default()));
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let (s, body) = get_body(&app, "/m365", &admin).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(body.contains("Se connecter à Microsoft 365") && body.contains("Saisie manuelle"));
+
+        let reader = session_cookie(&st, Role::ReadOnly);
+        assert_eq!(post(&app, &st, "/m365/connect", &reader, &[("action","start")], None).await.status(), StatusCode::FORBIDDEN);
+        assert!(st.m365_flow.lock().unwrap().is_none());
+
+        let r = post(&app, &st, "/m365/connect", &admin, &[("action","start")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let (_, body) = get_body(&app, "/m365", &admin).await;
+        assert!(body.contains("ABCD1234") && body.contains("http-equiv=\"refresh\"") && body.contains("Administrateur général"), "{body}");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let stage = st.m365_flow.lock().unwrap().as_ref().map(|f| f.stage.clone());
+            match stage {
+                Some(crate::m365_setup::Stage::Done(_)) => break,
+                Some(crate::m365_setup::Stage::Failed(m)) => panic!("échec : {m}"),
+                _ => assert!(std::time::Instant::now() < deadline, "assistant bloqué : {stage:?}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(st.m365.configured());
+        let mut roles = granted.lock().unwrap().clone(); roles.sort();
+        assert_eq!(roles, vec!["498476ce-e0fe-48b0-b801-37ba7e2685c6", "df021288-bdef-4463-88db-98f22de89214"], "lecture seule uniquement");
+        let stored = std::fs::read_to_string(crate::m365_setup::store_path(dir.path())).unwrap();
+        assert!(stored.contains("N3W-S3CRET") && stored.contains("aaaaaaaa-bbbb"));
+        assert!(has_event(&st, "m365_connect_ok"));
+        let (_, body) = get_body(&app, "/m365", &admin).await;
+        assert!(body.contains("Connecté à Microsoft 365 (Selest Test)") && body.contains("Tester la connexion")
+            && body.contains("11111111-2222") && body.contains("Selest Test"), "{body}");
+        assert!(!body.contains("N3W-S3CRET"));
+        assert!(st.m365_flow.lock().unwrap().is_none(), "réussite affichée une seule fois");
+
+        // Déconnexion : confirmation exigée, puis identifiants oubliés.
+        post(&app, &st, "/m365/connect", &admin, &[("action","disconnect")], None).await;
+        assert!(st.m365.configured());
+        post(&app, &st, "/m365/connect", &admin, &[("action","disconnect"),("confirm","1")], None).await;
+        assert!(!st.m365.configured() && !crate::m365_setup::store_path(dir.path()).exists());
+        assert!(has_event(&st, "m365_disconnect"));
+    }
+
+    #[tokio::test]
+    async fn m365_manual_credentials_are_tested_before_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        // Format invalide : refusé sans appel réseau.
+        post(&app, &st, "/m365/connect", &admin, &[("action","manual"),("tenant_id","x"),("client_id","y"),("client_secret","z")], None).await;
+        assert!(!st.m365.configured());
+        // Microsoft injoignable (port fermé) : rien n'est enregistré.
+        let ok = [("action","manual"),("tenant_id","selest.onmicrosoft.com"),("client_id","aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),("client_secret","s")];
+        post(&app, &st, "/m365/connect", &admin, &ok, None).await;
+        assert!(!st.m365.configured() && !crate::m365_setup::store_path(dir.path()).exists());
+        assert!(has_event(&st, "m365_manual_fail"));
+        let (_, body) = get_body(&app, "/m365", &admin).await;
+        assert!(body.contains("Identifiants non enregistrés") && body.contains("injoignable"), "{body}");
+
+        let mut st2 = test_state(dir.path(), "");
+        let (login, graph, _) = fake_microsoft().await;
+        st2.m365 = Arc::new(M365Client::with_endpoints(&login, &graph, Default::default()));
+        let app2 = router(st2.clone());
+        let admin2 = session_cookie(&st2, Role::Admin);
+        post(&app2, &st2, "/m365/connect", &admin2, &ok, None).await;
+        assert!(st2.m365.configured());
+        assert_eq!(crate::m365_setup::load(dir.path()).unwrap().source, "manuel");
+        let (_, body) = get_body(&app2, "/m365", &admin2).await;
+        assert!(body.contains("saisie manuelle") && body.contains("Connecté à Microsoft 365 (Selest Test)"), "{body}");
     }
 
     fn test_certificate_for(fqdn: &str) -> (String, String) {

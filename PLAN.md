@@ -156,7 +156,7 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
-## v1.10.0 — assistant HTTPS en un bouton
+## v1.10.0 — assistant HTTPS en un bouton, connexion Microsoft 365
 
 1. `/setup/https` : une carte d'état (HTTPS actif ou non, nom du certificat, émetteur, date d'expiration avec
    badge à 30 jours, autorité trouvée dans l'annuaire) et un seul bouton « Activer HTTPS » ou « Renouveler le
@@ -172,6 +172,14 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Repli si l'AC refuse ou met en attente : raison affichée, « Vérifier si le certificat est délivré »
    (`certreq -retrieve`), téléchargement de la CSR, collage du certificat, annulation.
 5. Supprimé : l'ancienne activation qui réécrivait un WinSW.xml (mauvais nom de service, variables perdues).
+6. `/m365` : bouton « Se connecter à Microsoft 365 » (Admin). Flux « device code » avec l'application publique
+   Microsoft Graph Command Line Tools : un Administrateur général saisit le code sur la page Microsoft, puis AD Web
+   crée (ou réutilise) l'application « AD Web - <serveur> », lui accorde uniquement `Organization.Read.All` et
+   `User.Read.All` (permissions d'application), génère un secret et l'enregistre dans `<data>/m365/credentials.json`
+   (ACL SYSTEM + Administrateurs). Jeton délégué gardé en mémoire le temps de la création seulement.
+7. Saisie manuelle (tenant, client, secret) testée avant enregistrement ; « Tester la connexion », « Renouveler le
+   secret », « Déconnecter » (l'application reste dans Entra ID). Identifiants appliqués à chaud ; les variables
+   M365_* restent le repli. Erreurs Entra (AADSTS) expliquées en français ; délais réseau bornés (20 s).
 
 ## v1.9.0 — connexion avec détection du domaine
 

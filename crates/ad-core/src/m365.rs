@@ -6,27 +6,99 @@ use reqwest::Client;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
+/// Points d'accès Microsoft (remplaçables en test).
+pub const LOGIN_BASE: &str = "https://login.microsoftonline.com";
+pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
+
+/// Identifiants d'application Entra (flux client credentials). Le secret n'apparaît jamais en Debug.
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct M365Credentials {
+    pub tenant_id: String,
+    pub client_id: String,
+    pub client_secret: String,
+    /// Identifiant d'objet de l'application créée par l'assistant (vide si saisie manuelle).
+    #[serde(default)] pub app_object_id: String,
+    #[serde(default)] pub app_name: String,
+    #[serde(default)] pub connected_by: String,
+    #[serde(default)] pub connected_at: String,
+    /// Expiration du secret (RFC 3339) si connue.
+    #[serde(default)] pub secret_expires: String,
+    /// `assistant`, `manuel` ou `environnement`.
+    #[serde(default)] pub source: String,
+}
+
+impl std::fmt::Debug for M365Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("M365Credentials").field("tenant_id", &self.tenant_id)
+            .field("client_id", &self.client_id).field("source", &self.source).finish_non_exhaustive()
+    }
+}
+
+impl M365Credentials {
+    pub fn complete(&self) -> bool {
+        !self.tenant_id.is_empty() && !self.client_id.is_empty() && !self.client_secret.is_empty()
+    }
+    /// Copie sans le secret (affichage).
+    pub fn public(&self) -> Self { Self { client_secret: String::new(), ..self.clone() } }
+    /// Jours restants avant l'expiration du secret (négatif si expiré), si la date est connue.
+    pub fn secret_days_left(&self) -> Option<i64> {
+        let end = chrono::DateTime::parse_from_rfc3339(&self.secret_expires).ok()?;
+        Some((end.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_days())
+    }
+}
+
 pub struct M365Client {
     http: Client,
-    tenant_id: String,
-    client_id: String,
-    client_secret: String,
+    login_base: String,
+    graph_base: String,
+    creds: std::sync::RwLock<M365Credentials>,
     token: std::sync::Mutex<Option<(String, Instant)>>,
 }
 
 impl std::fmt::Debug for M365Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("M365Client").field("tenant_id", &self.tenant_id).finish_non_exhaustive()
+        f.debug_struct("M365Client").field("credentials", &self.credentials()).finish_non_exhaustive()
     }
+}
+
+/// Client HTTP commun (délais bornés : une page ne reste pas bloquée sur Microsoft).
+pub fn http_client() -> Client {
+    Client::builder().timeout(Duration::from_secs(20)).connect_timeout(Duration::from_secs(8))
+        .build().unwrap_or_else(|_| Client::new())
 }
 
 impl M365Client {
     pub fn new(tenant_id: String, client_id: String, client_secret: String) -> Self {
-        Self { http: Client::new(), tenant_id, client_id, client_secret, token: std::sync::Mutex::new(None) }
+        let source = if tenant_id.is_empty() { String::new() } else { "environnement".into() };
+        Self::with_credentials(M365Credentials { tenant_id, client_id, client_secret, source, ..Default::default() })
     }
 
+    pub fn with_credentials(creds: M365Credentials) -> Self {
+        Self::with_endpoints(LOGIN_BASE, GRAPH_BASE, creds)
+    }
+
+    pub fn with_endpoints(login_base: &str, graph_base: &str, creds: M365Credentials) -> Self {
+        Self { http: http_client(), login_base: login_base.trim_end_matches('/').into(),
+               graph_base: graph_base.trim_end_matches('/').into(),
+               creds: std::sync::RwLock::new(creds), token: std::sync::Mutex::new(None) }
+    }
+
+    pub fn login_base(&self) -> &str { &self.login_base }
+    pub fn graph_base(&self) -> &str { &self.graph_base }
+
     pub fn configured(&self) -> bool {
-        !self.tenant_id.is_empty() && !self.client_id.is_empty() && !self.client_secret.is_empty()
+        self.creds.read().map(|c| c.complete()).unwrap_or(false)
+    }
+
+    /// Identifiants actuels, secret masqué.
+    pub fn credentials(&self) -> M365Credentials {
+        self.creds.read().map(|c| c.public()).unwrap_or_default()
+    }
+
+    /// Remplace les identifiants à chaud (le jeton en cache est oublié).
+    pub fn set_credentials(&self, creds: M365Credentials) {
+        if let Ok(mut c) = self.creds.write() { *c = creds; }
+        if let Ok(mut t) = self.token.lock() { *t = None; }
     }
 
     async fn access_token(&self) -> Result<String> {
@@ -35,17 +107,20 @@ impl M365Client {
                 return Ok(token.clone());
             }
         }
-        let url = format!("https://login.microsoftonline.com/{}/oauth2/v2.0/token", self.tenant_id);
+        let c = self.creds.read().map_err(|_| AdError::M365("verrou identifiants".into()))?.clone();
+        let url = format!("{}/{}/oauth2/v2.0/token", self.login_base, c.tenant_id);
         let resp = self.http.post(url)
             .form(&[
                 ("grant_type", "client_credentials"),
-                ("client_id", self.client_id.as_str()),
-                ("client_secret", self.client_secret.as_str()),
+                ("client_id", c.client_id.as_str()),
+                ("client_secret", c.client_secret.as_str()),
                 ("scope", "https://graph.microsoft.com/.default"),
             ])
-            .send().await.map_err(|e| AdError::M365(e.to_string()))?;
+            .send().await.map_err(|e| AdError::M365(network_error(e)))?;
         if !resp.status().is_success() {
-            return Err(AdError::M365(format!("token HTTP {}", resp.status())));
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or_default();
+            return Err(AdError::M365(explain_token_error(status.as_u16(), &body)));
         }
         let body: Value = resp.json().await.map_err(|e| AdError::M365(e.to_string()))?;
         let token = body.get("access_token").and_then(Value::as_str)
@@ -57,10 +132,12 @@ impl M365Client {
 
     async fn graph(&self, path: &str) -> Result<Value> {
         let token = self.access_token().await?;
-        let resp = self.http.get(format!("https://graph.microsoft.com/v1.0{path}"))
-            .bearer_auth(token).send().await.map_err(|e| AdError::M365(e.to_string()))?;
+        let resp = self.http.get(format!("{}{path}", self.graph_base))
+            .bearer_auth(token).send().await.map_err(|e| AdError::M365(network_error(e)))?;
         if !resp.status().is_success() {
-            return Err(AdError::M365(format!("Graph HTTP {}", resp.status())));
+            let status = resp.status().as_u16();
+            let body: Value = resp.json().await.unwrap_or_default();
+            return Err(AdError::M365(explain_graph_error(status, &body)));
         }
         resp.json().await.map_err(|e| AdError::M365(e.to_string()))
     }
@@ -82,6 +159,58 @@ impl M365Client {
         let body = self.graph("/users?$select=displayName,mail,assignedLicenses,userType&$top=999").await?;
         Ok(parse_shared_mailboxes(&body))
     }
+}
+
+/// Message d'erreur Graph/Entra lisible (`error.message` ou `error_description`), sans corps brut.
+pub fn graph_error_message(body: &Value) -> String {
+    let msg = body.pointer("/error/message").and_then(Value::as_str)
+        .or_else(|| body.get("error_description").and_then(Value::as_str))
+        .or_else(|| body.get("error").and_then(Value::as_str))
+        .unwrap_or("");
+    // Les descriptions Entra finissent par « Trace ID: … Timestamp: … » : inutile à l'écran.
+    let msg = msg.split("\r\n").next().unwrap_or(msg).split(" Trace ID").next().unwrap_or(msg);
+    msg.chars().take(300).collect::<String>().trim().to_string()
+}
+
+/// Code AADSTS d'une réponse Entra (`error_codes[0]` ou présent dans la description).
+fn aadsts(body: &Value) -> Option<u64> {
+    body.get("error_codes").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_u64)
+}
+
+/// Échec du jeton applicatif, expliqué en français.
+pub fn explain_token_error(status: u16, body: &Value) -> String {
+    let hint = match aadsts(body) {
+        Some(7000215) => "secret client invalide (vérifier la valeur du secret, pas son identifiant)",
+        Some(7000222) => "secret client expiré : en générer un nouveau ou relancer la connexion",
+        Some(700016) => "application introuvable dans ce tenant (ID client ou ID de tenant erroné)",
+        Some(90002) | Some(900023) => "tenant introuvable (ID de tenant erroné)",
+        Some(7000112) => "application désactivée dans Entra ID",
+        _ => "",
+    };
+    let detail = graph_error_message(body);
+    match (hint.is_empty(), detail.is_empty()) {
+        (false, _) => format!("connexion Microsoft refusée : {hint}"),
+        (true, false) => format!("connexion Microsoft refusée (HTTP {status}) : {detail}"),
+        (true, true) => format!("connexion Microsoft refusée (HTTP {status})"),
+    }
+}
+
+/// Échec d'un appel Graph, expliqué en français.
+pub fn explain_graph_error(status: u16, body: &Value) -> String {
+    let detail = graph_error_message(body);
+    match status {
+        403 => "Microsoft Graph refuse la lecture : consentement administrateur manquant pour Organization.Read.All et User.Read.All (permissions d'application).".to_string(),
+        401 => "Microsoft Graph refuse le jeton (permissions en cours de propagation ? réessayer dans une minute).".to_string(),
+        _ if detail.is_empty() => format!("Microsoft Graph : HTTP {status}"),
+        _ => format!("Microsoft Graph : HTTP {status} : {detail}"),
+    }
+}
+
+/// Erreur réseau sans détail interne (URL comprise) : message court et actionnable.
+pub fn network_error(e: reqwest::Error) -> String {
+    if e.is_timeout() { "Microsoft injoignable (délai dépassé) : vérifier l'accès Internet du serveur (proxy, pare-feu)".into() }
+    else if e.is_connect() { "Microsoft injoignable : vérifier l'accès Internet du serveur (DNS, proxy, pare-feu)".into() }
+    else { format!("erreur réseau : {}", e.without_url()) }
 }
 
 /// Informations d'organisation Graph (lecture seule, jamais le token).
@@ -229,5 +358,29 @@ mod tests {
         let boxes = parse_shared_mailboxes(&body);
         assert_eq!(boxes.len(), 1);
         assert_eq!(boxes[0].address, "contact@selest.info");
+    }
+
+    #[test]
+    fn credentials_hot_swap_and_secret_never_in_debug() {
+        let c = M365Client::new(String::new(), String::new(), String::new());
+        assert!(!c.configured());
+        c.set_credentials(M365Credentials { tenant_id: "t".into(), client_id: "c".into(), client_secret: "S3CRET".into(), ..Default::default() });
+        assert!(c.configured());
+        assert!(c.credentials().client_secret.is_empty());
+        assert!(!format!("{c:?}").contains("S3CRET"));
+        let full = M365Credentials { client_secret: "S3CRET".into(), ..Default::default() };
+        assert!(!format!("{full:?}").contains("S3CRET"));
+        let future = M365Credentials { secret_expires: (chrono::Utc::now() + chrono::Duration::days(40)).to_rfc3339(), ..Default::default() };
+        assert!(matches!(future.secret_days_left(), Some(39..=40)));
+    }
+
+    #[test]
+    fn token_errors_are_explained() {
+        let b = json!({"error":"invalid_client","error_codes":[7000222],"error_description":"AADSTS7000222: expired. Trace ID: x"});
+        assert!(explain_token_error(401, &b).contains("expiré"));
+        let b = json!({"error":"unauthorized_client","error_description":"AADSTS700016: Application not found. Trace ID: abc"});
+        let m = explain_token_error(400, &b);
+        assert!(m.contains("AADSTS700016") && !m.contains("Trace ID"));
+        assert!(explain_graph_error(403, &json!({})).contains("consentement"));
     }
 }
