@@ -156,6 +156,18 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.11.0 — pages « Annuaire » plus claires
+
+1. Chaque page de l'annuaire s'ouvre sur une phrase d'explication ; titres alignés sur le menu (« Stratégies de
+   groupe (GPO) », « Modèles de comptes »).
+2. Plus de DN/GUID bruts dans les tableaux : emplacement lisible (`Compta › Paris`), DN dans « Détails techniques ».
+3. Champs « OU (DN) » remplacés par des listes d'OU (création de compte/groupe/OU, déplacement, départ, modèles).
+4. Actions destructrices des lignes regroupées dans un menu « Gérer » avec explication ; contrôleurs de domaine
+   affichés « protégé » ; ordinateurs inactifs > 90 jours signalés.
+5. Recherche texte sur Groupes et Ordinateurs ; héritage GPO expliqué sur la page OU ; dates GPO en français.
+6. Correctif : la cible « Départ » n'est plus figée sur `OU=Anciens,DC=selest,DC=local`.
+7. Favicon « AD » (SVG, ICO, icône Apple) servi sans authentification.
+
 ## v1.10.0 — assistant HTTPS en un bouton, connexion Microsoft 365
 
 1. `/setup/https` : une carte d'état (HTTPS actif ou non, nom du certificat, émetteur, date d'expiration avec

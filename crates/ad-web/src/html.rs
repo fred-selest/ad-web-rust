@@ -1,11 +1,14 @@
 //! Rendu HTML : functions pures, échappement systématique de toute donnée annuaire.
 
-use ad_core::models::{Computer, Finding, Group, Page, SearchHit, SecuritySnapshot, User, UserSearch, UserState};
+use ad_core::models::{Computer, Finding, Group, OrganizationalUnit, Page, SearchHit, SecuritySnapshot, User, UserSearch, UserState};
 use ad_core::offboarding::{OffboardReport, StepRecord};
 use ad_core::security::{escape_html as e, sanitize_css};
 use serde_json::Value;
 
 const CSS: &str = include_str!("../static/app.css");
+pub const FAVICON_ICO: &[u8] = include_bytes!("../static/favicon.ico");
+pub const FAVICON_SVG: &str = include_str!("../static/favicon.svg");
+pub const TOUCH_ICON: &[u8] = include_bytes!("../static/apple-touch-icon.png");
 
 /// Version du binaire, affichée en pied de page et sur le tableau de bord.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -77,7 +80,8 @@ pub fn layout(title: &str, csrf: &str, body: &str) -> String {
 
 const HEAD: &str = "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
 <meta name=\"color-scheme\" content=\"light dark\"><meta name=\"theme-color\" content=\"#0f1f38\">\
-<meta name=\"description\" content=\"Interface d'administration Active Directory\"><link rel=\"stylesheet\" href=\"/static/app.css\">";
+<meta name=\"description\" content=\"Interface d'administration Active Directory\"><link rel=\"stylesheet\" href=\"/static/app.css\">\
+<link rel=\"icon\" href=\"/static/favicon.svg\" type=\"image/svg+xml\"><link rel=\"icon\" href=\"/favicon.ico\" sizes=\"any\"><link rel=\"apple-touch-icon\" href=\"/static/apple-touch-icon.png\">";
 
 fn flash_html(flash: &Option<(String, String)>) -> String {
     flash.as_ref().map(|(lvl, msg)| {
@@ -331,97 +335,128 @@ fn users_base(q: &UserSearch) -> String {
     base
 }
 
-pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_dn:&str, can_write:bool, templates:&[ad_core::templates::UserTemplate]) -> String {
+pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_dn:&str, can_write:bool, templates:&[ad_core::templates::UserTemplate], ous:&[OrganizationalUnit]) -> String {
     let users = &page.items;
-    let rows: String = users.iter().map(|u| format!(
-        "<tr><td data-label=\"Nom\"><a href=\"/users/detail?dn={}\">{}</a></td><td data-label=\"Compte\">{}</td><td data-label=\"Email\">{}</td><td data-label=\"État\"><span class=\"badge {}\">{}</span></td><td data-label=\"Groupes\">{}</td></tr>",
-        e(&urlencode(&u.dn)), e(&u.display_name), e(&u.sam_account_name), e(&u.email),
-        if u.enabled {"ok"} else {"off"}, if u.enabled {"actif ✓"} else {"désactivé ✘"},
-        e(&u.groups.iter().map(|g| rdn_value(g)).collect::<Vec<_>>().join(", ")))).collect();
-    let empty = if users.is_empty() { r#"<div class="empty-state"><p>Aucun compte ne correspond aux critères.</p><p class="muted">Élargissez le filtre ou videz les champs.</p></div>"# } else { "" };
+    let rows: String = users.iter().map(|u| {
+        let (cls, label) = if !u.enabled { ("off", "désactivé") } else if u.locked { ("warn", "verrouillé") } else { ("ok", "actif") };
+        let name = if u.display_name.trim().is_empty() { &u.sam_account_name } else { &u.display_name };
+        format!(r#"<tr><td data-label="Nom"><a href="/users/detail?dn={dn}">{name}</a><div class="sub">{sam}</div></td><td data-label="E-mail">{mail}</td><td data-label="Emplacement">{loc}</td><td data-label="État"><span class="badge {cls}">{label}</span></td><td data-label="Groupes">{grp}</td></tr>"#,
+            dn=e(&urlencode(&u.dn)), name=e(name), sam=e(&u.sam_account_name),
+            mail=if u.email.is_empty() { "<span class=\"muted\">—</span>".to_string() } else { e(&u.email) },
+            loc=e(&location_of(&u.dn)), grp=group_tags(&u.groups, 3))
+    }).collect();
+    let filtered = !q.text.trim().is_empty() || !q.is_text_only();
+    let empty = if !users.is_empty() { String::new() } else if filtered {
+        r#"<div class="empty-state"><p>Aucun compte ne correspond à ces critères.</p><p class="muted"><a href="/users">Effacer les filtres</a> pour revoir tous les comptes.</p></div>"#.to_string()
+    } else { r#"<div class="empty-state"><p>Aucun compte dans ce domaine.</p></div>"#.to_string() };
     let trunc = if page.truncated { TRUNC_NOTE } else { "" };
     let base = users_base(q);
     let sel = |v: UserState| if q.state == v { " selected" } else { "" };
-    let options: String = templates.iter().map(|t| format!("<option value=\"{}\">{}</option>", e(&t.id), e(&t.name))).collect();
-    let tpl = if templates.is_empty() { String::new() } else {
-        format!(r#"<label>Modèle<select name="template"><option value="">(aucun)</option>{options}</select></label> "#) };
-    let create = if !can_write { String::new() } else { format!(r#"<details class="card"><summary>Créer un compte</summary><form method="post" action="/users/create">
-<input type="hidden" name="csrf_token" value="{c}">{tpl}
-<label>Compte<input name="sam" required></label> <label>Nom<input name="surname"></label> <label>Prénom<input name="given_name"></label>
-<label>Nom affiché<input name="display_name"></label> <label>Email<input name="email" type="email"></label>
-<label>OU de destination<input name="target_ou" placeholder="OU=Utilisateurs,{bdn}"></label>
-<label>Mot de passe initial<input name="password" type="password" minlength="12" required autocomplete="new-password"></label>
-<p class="muted">OU vide : celle du modèle, sinon OU=Utilisateurs. Les groupes du modèle sont ajoutés après la création.</p>
-<button>Créer</button></form></details>"#, c=e(csrf), bdn=e(base_dn), tpl=tpl) };
-    let body=format!(r#"<p class="muted">Domaine : {domain} · {total} compte(s){plus}</p>
-{create}<form method="get" action="/users" class="search adv"><input name="filter" value="{filter}" placeholder="Filtrer les comptes" aria-label="Texte">
-<select name="state" aria-label="État"><option value=""{s0}>Tous les états</option><option value="locked"{s1}>Verrouillés</option><option value="disabled"{s2}>Désactivés</option></select>
-<input name="ou" value="{ou}" placeholder="OU (DN, ex. OU=Compta,DC=…)" aria-label="OU">
-<input name="group" value="{group}" placeholder="Groupe (nom ou DN)" aria-label="Groupe"><button>Filtrer</button></form>
-{trunc}<div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">Nom</th><th scope="col">Compte</th><th scope="col">Email</th><th scope="col">État</th><th scope="col">Groupes</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>{pager}"#,
+    let mut where_first = vec![(String::new(), "Tous les emplacements".to_string())];
+    where_first.extend(default_containers(base_dn).into_iter().take(1));
+    let filters = format!(r#"<form method="get" action="/users" class="card filters" role="search" aria-label="Filtrer les comptes">
+<label>Rechercher<input name="filter" value="{filter}" placeholder="Nom, identifiant ou e-mail"></label>
+<label>État<select name="state"><option value=""{s0}>Tous</option><option value="locked"{s1}>Verrouillés</option><option value="disabled"{s2}>Désactivés</option></select></label>
+<label>Emplacement<select name="ou">{ou_opts}</select></label>
+<label>Membre du groupe<input name="group" value="{group}" placeholder="ex. Direction"></label>
+<div class="filter-actions"><button>Filtrer</button>{reset}</div></form>"#,
+        filter=e(&q.text), group=e(&q.group), s0=sel(UserState::Any), s1=sel(UserState::Locked), s2=sel(UserState::Disabled),
+        ou_opts=ou_options(ous, &where_first, &q.ou),
+        reset=if filtered { r#"<a class="btn secondary" href="/users">Effacer</a>"# } else { "" });
+    let create = if !can_write { String::new() } else {
+        let options: String = templates.iter().map(|t| format!("<option value=\"{}\">{}</option>", e(&t.id), e(&t.name))).collect();
+        let tpl = if templates.is_empty() {
+            r#"<p class="hint">Astuce : un <a href="/templates">modèle de compte</a> pré-remplit l'emplacement, le service et les groupes.</p>"#.to_string()
+        } else { format!(r#"<label>Modèle<select name="template"><option value="">Aucun</option>{options}</select><span class="hint">Applique l'emplacement, le service, la fonction et les groupes du modèle.</span></label>"#) };
+        let auto = vec![(String::new(), "Automatique (celui du modèle, sinon Utilisateurs)".to_string())];
+        let mut first = auto; first.extend(default_containers(base_dn).into_iter().take(1));
+        format!(r#"<details class="card create"><summary>＋ Créer un compte</summary><form method="post" action="/users/create">
+<input type="hidden" name="csrf_token" value="{c}">
+<div class="form-grid"><fieldset><legend>Identité</legend>
+<label>Prénom<input name="given_name" autocomplete="off"></label>
+<label>Nom<input name="surname" autocomplete="off"></label>
+<label>Nom affiché<input name="display_name" autocomplete="off"><span class="hint">Vide : « Prénom Nom ».</span></label>
+<label>E-mail<input name="email" type="email" autocomplete="off"></label></fieldset>
+<fieldset><legend>Connexion</legend>
+<label>Identifiant de connexion<input name="sam" required maxlength="20" placeholder="ex. jdupont" autocomplete="off"><span class="hint">20 caractères max. : lettres, chiffres, point, tiret.</span></label>
+<label>Mot de passe initial<input name="password" type="password" minlength="12" required autocomplete="new-password"><span class="hint">12 caractères minimum, à communiquer à la personne.</span></label></fieldset>
+<fieldset><legend>Rattachement</legend>{tpl}
+<label>Emplacement (OU)<select name="target_ou">{where}</select></label></fieldset></div>
+<button>Créer le compte</button></form></details>"#, c=e(csrf), tpl=tpl, where=ou_options(ous, &first, ""))
+    };
+    let body=format!(r#"{intro}{filters}{create}{trunc}<div class="card"><div class="card-header"><h2 class="card-title">{total} compte(s){plus}</h2><span class="muted">domaine {domain}</span></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">Nom / identifiant</th><th scope="col">E-mail</th><th scope="col">Emplacement</th><th scope="col">État</th><th scope="col">Groupes</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>{pager}"#,
+        intro=intro("Les comptes des personnes qui se connectent au domaine. Cliquez sur un nom pour ouvrir sa fiche : mot de passe, groupes, désactivation, départ d'un collaborateur."),
         domain=e(domain), total=page.total, plus=if page.truncated {" au moins"} else {""},
-        filter=e(&q.text), ou=e(&q.ou), group=e(&q.group),
-        s0=sel(UserState::Any), s1=sel(UserState::Locked), s2=sel(UserState::Disabled),
-        rows=rows, trunc=trunc, pager=pager(&base, page.page, page.pages()), create=create, empty=empty);
+        rows=rows, trunc=trunc, pager=pager(&base, page.page, page.pages()), create=create, empty=empty, filters=filters);
     layout_at("/users", "Utilisateurs", csrf, &body)
 }
 
-pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool) -> String {
+pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str) -> String {
     let steps: String = plan.iter().map(|s| format!("<li>{}</li>", e(s))).collect();
     let toggle = if u.enabled {
-        format!(r#"<div class="card"><h2>Désactiver le compte</h2><form method="post" action="/users/disable">
+        format!(r#"<div class="card"><h2>Désactiver le compte</h2><p class="hint">La personne ne peut plus se connecter ; rien n'est supprimé et le compte se réactive à tout moment.</p><form method="post" action="/users/disable">
 <input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
 <button class="danger">Désactiver</button></form></div>"#, c=e(csrf), dn=e(&u.dn))
     } else {
-        format!(r#"<div class="card"><h2>Réactiver le compte</h2><form method="post" action="/users/enable">
+        format!(r#"<div class="card"><h2>Réactiver le compte</h2><p class="hint">Le compte est désactivé : la personne ne peut pas se connecter.</p><form method="post" action="/users/enable">
 <input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
 <button>Réactiver</button></form></div>"#, c=e(csrf), dn=e(&u.dn))
     };
+    let anciens = ous.iter().find(|o| o.name.eq_ignore_ascii_case("Anciens")).map(|o| o.dn.clone())
+        .unwrap_or_else(|| format!("OU=Anciens,{base_dn}"));
+    let mut move_first = vec![(String::new(), "— Choisir —".to_string())];
+    move_first.extend(default_containers(base_dn).into_iter().take(1));
+    let move_opts: String = ou_options(ous, &move_first, "");
     let actions = if can_write {
-        format!(r#"{toggle}<div class="card"><h2>Départ d'un collaborateur</h2><ol>{steps}</ol>
-<p class="muted">Un rapport est enregistré (OU et groupes d'origine) ; le départ est annulable depuis les <a href="/users/offboard/reports">rapports de départ</a>, sauf le changement de mot de passe.</p>
-<form method="post" action="/users/offboard"><input type="hidden" name="csrf_token" value="{c}">
-<input type="hidden" name="dn" value="{dn}"><label>OU de destination<input name="target_ou" value="{ou}"></label>
-<button class="danger">Appliquer le départ</button></form></div>
-{edit}{reset}"#, toggle=toggle, c=e(csrf), dn=e(&u.dn), steps=steps,
-            ou=e(&format!("OU=Anciens,{}", u.dn.to_ascii_uppercase().find("DC=").map(|i| &u.dn[i..]).unwrap_or(""))),
-            edit=format!(r#"<div class="card"><h2>Modifier le compte</h2><form method="post" action="/users/edit">
+        format!(r#"<div class="grid">{toggle}
+<div class="card"><h2>Réinitialiser le mot de passe</h2><form method="post" action="/users/reset">
+<input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
+<label>Nouveau mot de passe<input name="password" type="password" minlength="12" autocomplete="new-password"><span class="hint">Laissez vide pour en générer un, affiché une seule fois.</span></label>
+<label>Confirmation<input name="confirm" type="password" autocomplete="new-password"></label>
+<label><input type="checkbox" name="must_change" value="1" checked> L'utilisateur le change à sa prochaine connexion</label>
+<button class="danger">Réinitialiser</button></form></div></div>
+<div class="grid"><div class="card"><h2>Modifier les informations</h2><form method="post" action="/users/edit">
 <input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
 <label>Nom affiché<input name="display_name" value="{dnsp}"></label> <label>Prénom<input name="given_name"></label>
-<label>Nom<input name="surname"></label> <label>Email<input name="email" type="email" value="{mail}"></label>
-<button>Enregistrer</button></form></div>"#, c=e(csrf), dn=e(&u.dn), dnsp=e(&u.display_name), mail=e(&u.email)),
-            reset=format!(r#"<div class="card"><h2>Réinitialiser le mot de passe</h2><form method="post" action="/users/reset">
+<label>Nom<input name="surname"></label> <label>E-mail<input name="email" type="email" value="{mail}"></label>
+<p class="hint">Un champ laissé vide n'est pas modifié.</p>
+<button>Enregistrer</button></form></div>
+<div class="card"><h2>Déplacer le compte</h2><p class="hint">Emplacement actuel : <strong>{loc}</strong>. Changer d'OU peut changer les stratégies (GPO) appliquées au compte.</p><form method="post" action="/users/move">
 <input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
-<label>Nouveau mot de passe (vide = généré)<input name="password" type="password" minlength="12" autocomplete="new-password"></label>
-<label>Confirmation<input name="confirm" type="password" autocomplete="new-password"></label>
-<label><input type="checkbox" name="must_change" value="1" checked> Changer à la prochaine connexion</label>
-<button class="danger">Réinitialiser</button></form></div>
-<div class="card"><h2>Déplacer le compte</h2><form method="post" action="/users/move">
-<input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
-<label>OU de destination (DN)<input name="target_ou" required placeholder="OU=Utilisateurs,DC=…"></label>
-<button>Déplacer</button></form></div>{del}"#, c=e(csrf), dn=e(&u.dn),
+<label>Nouvel emplacement<select name="target_ou" required>{move_opts}</select></label>
+<button>Déplacer</button></form></div></div>
+<div class="card"><h2>Départ d'un collaborateur</h2><p class="hint">À utiliser quand la personne quitte l'entreprise. Étapes appliquées :</p><ol>{steps}</ol>
+<p class="muted">Un rapport est enregistré (emplacement et groupes d'origine) ; le départ s'annule depuis les <a href="/users/offboard/reports">rapports de départ</a>, sauf le changement de mot de passe.</p>
+<form method="post" action="/users/offboard"><input type="hidden" name="csrf_token" value="{c}">
+<input type="hidden" name="dn" value="{dn}"><label>Ranger le compte dans<select name="target_ou">{off_opts}</select></label>
+<button class="danger">Appliquer le départ</button></form></div>{del}"#,
+            toggle=toggle, c=e(csrf), dn=e(&u.dn), steps=steps, dnsp=e(&u.display_name), mail=e(&u.email),
+            loc=e(&location_of(&u.dn)), move_opts=move_opts, off_opts=ou_options(ous, &[], &anciens),
             del=if can_delete { delete_card(csrf, "/users/delete", &u.dn, "Supprimer le compte",
-                "Suppression définitive (restaurable depuis la corbeille AD si elle est activée).") } else { String::new() }))
+                "Suppression définitive ; préférez « Désactiver » ou « Départ ». Restaurable depuis la corbeille AD seulement si elle est activée.") } else { String::new() })
     } else {
-        "<div class=\"card\"><p class=\"muted\">Lecture seule : aucune action d'écriture autorisée.</p></div>".to_string()
+        "<div class=\"card\"><p class=\"muted\">Lecture seule : votre rôle ne permet pas de modifier ce compte.</p></div>".to_string()
     };
-    let body=format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{name}</h2><span class="muted">{sam}</span>{fav}</div>
+    let (bst, bsym) = if !u.enabled { ("off", "désactivé") } else if u.locked { ("warn", "verrouillé") } else { ("ok", "actif") };
+    let body=format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{name}</h2><span class="badge {bst}">{bsym}</span>{fav}</div>
 <dl class="props">
-<dt>DN</dt><dd><code>{dn}</code></dd>
-<dt>Email</dt><dd>{mail}</dd>
-<dt>État</dt><dd><span class="badge {bst}">{bsym}</span></dd>
+<dt>Identifiant</dt><dd>{sam}</dd>
+<dt>E-mail</dt><dd>{mail}</dd>
+<dt>Emplacement</dt><dd>{loc}</dd>
 <dt>Verrouillé</dt><dd>{lock}</dd>
-<dt>Mot de passe non expirable</dt><dd>{pne}</dd>
+<dt>Mot de passe</dt><dd>{pne}</dd>
 <dt>Dernière connexion</dt><dd>{last}</dd>
 <dt>Groupes</dt><dd>{grp}</dd>
-</dl></div>{actions}"#,
-        name=e(&u.display_name), sam=e(&u.sam_account_name), dn=e(&u.dn), mail=e(&u.email),
-        bst=if u.enabled {"ok"} else {"off"}, bsym=if u.enabled {"actif ✓"} else {"inactif ✘"},
-        lock=if u.locked {"oui ✘"} else {"non ✓"},
-        pne=if u.password_never_expires {"oui"} else {"non"},
+</dl><details class="tech"><summary>Détails techniques</summary><p><code>{dn}</code></p></details></div>{actions}
+<p><a href="/users">← Retour aux utilisateurs</a></p>"#,
+        name=e(if u.display_name.trim().is_empty() { &u.sam_account_name } else { &u.display_name }), sam=e(&u.sam_account_name), dn=e(&u.dn),
+        mail=if u.email.is_empty() { "<span class=\"muted\">—</span>".to_string() } else { e(&u.email) },
+        loc=e(&location_of(&u.dn)), bst=bst, bsym=bsym,
+        lock=if u.locked {"<span class=\"badge warn\">oui</span> trop d'essais de mot de passe ; débloquez-le depuis la page <a href=\"/verrouilles\">Comptes verrouillés</a>"} else {"non"},
+        pne=if u.password_never_expires {"<span class=\"badge warn\">n'expire jamais</span>"} else {"expire selon la stratégie du domaine"},
         last=e(&u.last_logon.as_deref().map(fmt_date).unwrap_or_else(|| "jamais".into())),
-        grp=if u.groups.is_empty() { "<span class=\"muted\">aucun</span>".to_string() } else { u.groups.iter().map(|g| if g.contains('=') {
-            format!("<a href=\"/groups/detail?dn={}\">{}</a>", urlencode(g), e(&rdn_value(g))) } else { e(g) }).collect::<Vec<_>>().join(", ") },
+        grp=group_tags(&u.groups, usize::MAX),
         actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite));
     layout_at("/users", "Fiche utilisateur", csrf, &body)
 }
@@ -431,6 +466,95 @@ fn rdn_value(dn: &str) -> String {
     let rdn = ad_core::offboarding::rdn_of(dn);
     rdn.split_once('=').map(|(_, v)| v.replace("\\,", ",")).unwrap_or_else(|| rdn.to_string())
 }
+
+/// Découpe un DN en RDN ; une virgule échappée (`\,`) ne coupe pas.
+fn dn_parts(dn: &str) -> Vec<String> {
+    let (mut out, mut cur, mut esc) = (Vec::new(), String::new(), false);
+    for ch in dn.chars() {
+        if esc { cur.push(ch); esc = false; continue; }
+        match ch {
+            '\\' => { cur.push(ch); esc = true; }
+            ',' => { if !cur.trim().is_empty() { out.push(cur.trim().to_string()); } cur.clear(); }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() { out.push(cur.trim().to_string()); }
+    out
+}
+
+/// Chemin lisible d'un conteneur, du haut vers le bas (`OU=Paris,OU=Compta,DC=…` -> `Compta › Paris`) ;
+/// vide pour la racine du domaine.
+pub fn container_path(dn: &str) -> String {
+    let names: Vec<String> = dn_parts(dn).iter().filter(|p| !p.to_ascii_uppercase().starts_with("DC="))
+        .map(|p| p.split_once('=').map(|(_, v)| v.replace("\\,", ",")).unwrap_or_else(|| p.clone())).collect();
+    names.into_iter().rev().collect::<Vec<_>>().join(" › ")
+}
+
+/// Emplacement lisible d'un objet (son conteneur parent).
+fn location_of(dn: &str) -> String {
+    let parts = dn_parts(dn);
+    let p = container_path(&parts.get(1..).unwrap_or(&[]).join(","));
+    if p.is_empty() { "Racine du domaine".into() } else { p }
+}
+
+/// Profondeur d'une OU sous la racine du domaine (0 = directement sous le domaine).
+fn ou_depth(dn: &str) -> usize {
+    dn_parts(dn).iter().filter(|p| !p.to_ascii_uppercase().starts_with("DC=")).count().saturating_sub(1)
+}
+
+/// Conteneurs par défaut créés par Windows (non-OU) proposés à côté des OU.
+fn default_containers(base_dn: &str) -> Vec<(String, String)> {
+    vec![(format!("CN=Users,{base_dn}"), "Users (conteneur par défaut)".into()),
+         (format!("CN=Computers,{base_dn}"), "Computers (conteneur par défaut)".into())]
+}
+
+/// `<option>` des emplacements : `first` puis les OU triées par chemin. Une valeur `selected` absente
+/// de la liste (lien ancien, DN saisi) reste proposée pour ne jamais perdre le choix courant.
+fn ou_options(ous: &[OrganizationalUnit], first: &[(String, String)], selected: &str) -> String {
+    let mut items: Vec<(String, String)> = first.to_vec();
+    let mut sorted: Vec<(String, String)> = ous.iter().map(|o| (o.dn.clone(), container_path(&o.dn))).collect();
+    sorted.sort_by_key(|(_, p)| p.to_lowercase());
+    items.extend(sorted);
+    let sel = selected.trim();
+    if !sel.is_empty() && !items.iter().any(|(dn, _)| dn.eq_ignore_ascii_case(sel)) {
+        let p = container_path(sel);
+        items.push((sel.to_string(), if p.is_empty() { sel.to_string() } else { p }));
+    }
+    items.iter().map(|(dn, l)| format!("<option value=\"{}\"{}>{}</option>", e(dn),
+        if dn.eq_ignore_ascii_case(sel) { " selected" } else { "" }, e(l))).collect()
+}
+
+/// Paragraphe d'introduction d'une page (texte statique, HTML autorisé).
+fn intro(html: &str) -> String { format!("<p class=\"intro\">{html}</p>") }
+
+/// Groupes en étiquettes cliquables, `max` au plus, puis « +n ».
+fn group_tags(groups: &[String], max: usize) -> String {
+    if groups.is_empty() { return "<span class=\"muted\">—</span>".into(); }
+    let mut s: String = groups.iter().take(max).map(|g| if g.contains('=') {
+        format!("<a class=\"tag\" href=\"/groups/detail?dn={}\">{}</a> ", urlencode(g), e(&rdn_value(g)))
+    } else { format!("<span class=\"tag\">{}</span> ", e(g)) }).collect();
+    if groups.len() > max { s.push_str(&format!("<span class=\"muted\">+{}</span>", groups.len() - max)); }
+    s
+}
+
+/// Jours écoulés depuis une date RFC 3339 (`None` si absente ou illisible).
+fn days_since(raw: Option<&str>) -> Option<i64> {
+    raw.and_then(|r| chrono::DateTime::parse_from_rfc3339(r).ok())
+        .map(|d| (chrono::Utc::now() - d.with_timezone(&chrono::Utc)).num_days())
+}
+
+/// Date AD lisible : RFC 3339 ou temps généralisé LDAP (`20261126101500.0Z`) -> `26/11/2026 10:15 UTC`.
+fn fmt_when(raw: Option<&str>) -> String {
+    let Some(r) = raw.filter(|r| !r.is_empty()) else { return "—".into() };
+    if chrono::DateTime::parse_from_rfc3339(r).is_ok() { return fmt_date(r); }
+    match (r.get(0..4), r.get(4..6), r.get(6..8), r.get(8..10), r.get(10..12)) {
+        (Some(y), Some(mo), Some(d), Some(h), Some(mi)) if r[..12].chars().all(|c| c.is_ascii_digit()) => format!("{d}/{mo}/{y} {h}:{mi} UTC"),
+        _ => r.to_string(),
+    }
+}
+
+/// Seuil d'inactivité (jours) au-delà duquel un ordinateur est signalé.
+const INACTIVE_DAYS: i64 = 90;
 
 /// Bouton ☆/★ favori (formulaire, sans script).
 fn favorite_button(csrf:&str, dn:&str, kind:&str, label:&str, on:bool) -> String {
@@ -464,78 +588,136 @@ fn delete_card(csrf:&str, action:&str, dn:&str, title:&str, note:&str) -> String
 <button class="danger">Supprimer</button></form></div>"#, t=e(title), n=e(note), a=e(action), c=e(csrf), dn=e(dn))
 }
 
-pub fn groups_page(csrf:&str, groups:&[Group], truncated:bool, can_write:bool, default_ou:&str) -> String {
-    let rows: String = groups.iter().map(|g| format!("<tr><td data-label=\"Groupe\"><a href=\"/groups/detail?dn={}\">{}</a></td><td data-label=\"Description\">{}</td><td data-label=\"Membres\">{}</td></tr>",
-        urlencode(&g.dn), e(&g.name), e(&g.description), g.member_count)).collect();
-    let empty = if groups.is_empty() { r#"<div class="empty-state"><p>Aucun groupe dans ce domaine.</p></div>"# } else { "" };
-    let create = if can_write { format!(r#"<details class="card"><summary>Créer un groupe</summary><form method="post" action="/groups/create">
-<input type="hidden" name="csrf_token" value="{c}">
-<label>Nom<input name="name" required maxlength="63"></label>
-<label>Description<input name="description" maxlength="256"></label>
-<label>Étendue<select name="scope"><option value="global">Globale</option><option value="domainlocal">Domaine local</option><option value="universal">Universelle</option></select></label>
-<label>Type<select name="kind"><option value="security">Sécurité</option><option value="distribution">Distribution</option></select></label>
-<label>OU (DN)<input name="ou" value="{ou}" required></label>
-<button>Créer</button></form></details>"#, c=e(csrf), ou=e(default_ou)) } else { String::new() };
-    layout_at("/groups", "Groupes", csrf, &format!(r#"{create}{trunc}<div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">Groupe</th><th scope="col">Description</th><th scope="col">Membres</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>"#,
-        rows=rows, trunc=if truncated { TRUNC_NOTE } else { "" }, empty=empty, create=create))
+pub fn groups_page(csrf:&str, groups:&[Group], truncated:bool, can_write:bool, base_dn:&str, ous:&[OrganizationalUnit], q:&str, total:usize) -> String {
+    let rows: String = groups.iter().map(|g| format!(r#"<tr><td data-label="Groupe"><a href="/groups/detail?dn={dn}">{name}</a></td><td data-label="Description">{desc}</td><td data-label="Emplacement">{loc}</td><td data-label="Membres">{n}</td></tr>"#,
+        dn=urlencode(&g.dn), name=e(&g.name),
+        desc=if g.description.is_empty() { "<span class=\"muted\">—</span>".to_string() } else { e(&g.description) },
+        loc=e(&location_of(&g.dn)),
+        n=if g.member_count == 0 { "<span class=\"muted\">aucun</span>".to_string() } else { g.member_count.to_string() })).collect();
+    let empty = if !groups.is_empty() { String::new() } else if !q.trim().is_empty() {
+        r#"<div class="empty-state"><p>Aucun groupe ne correspond à cette recherche.</p><p class="muted"><a href="/groups">Effacer la recherche</a></p></div>"#.to_string()
+    } else { r#"<div class="empty-state"><p>Aucun groupe dans ce domaine.</p></div>"#.to_string() };
+    let create = if can_write {
+        let users_cn = format!("CN=Users,{base_dn}");
+        format!(r#"<details class="card create"><summary>＋ Créer un groupe</summary><form method="post" action="/groups/create">
+<input type="hidden" name="csrf_token" value="{c}"><div class="form-grid"><div>
+<label>Nom<input name="name" required maxlength="63" placeholder="ex. Comptabilité"></label>
+<label>Description<input name="description" maxlength="256" placeholder="À quoi sert ce groupe ?"></label>
+<label>Emplacement (OU)<select name="ou" required>{ous}</select></label></div><div>
+<label>Usage<select name="kind"><option value="security">Sécurité : donner des droits</option><option value="distribution">Distribution : liste d'e-mails seulement</option></select>
+<span class="hint">« Sécurité » sert aux droits sur les partages, applications et GPO. « Distribution » ne donne aucun droit.</span></label>
+<label>Portée<select name="scope"><option value="global">Globale (recommandé)</option><option value="domainlocal">Domaine local</option><option value="universal">Universelle</option></select>
+<span class="hint">Gardez « Globale » sauf besoin particulier : multi-domaines (Universelle) ou droits sur une ressource locale (Domaine local).</span></label></div></div>
+<button>Créer le groupe</button></form></details>"#, c=e(csrf), ous=ou_options(ous, &default_containers(base_dn)[..1], &users_cn))
+    } else { String::new() };
+    let count = if q.trim().is_empty() { format!("{} groupe(s)", groups.len()) } else { format!("{} groupe(s) sur {total}", groups.len()) };
+    layout_at("/groups", "Groupes", csrf, &format!(r#"{intro}<form method="get" action="/groups" class="card filters" role="search" aria-label="Rechercher un groupe">
+<label>Rechercher<input name="q" value="{qv}" placeholder="Nom ou description"></label><div class="filter-actions"><button>Rechercher</button>{reset}</div></form>
+{create}{trunc}<div class="card"><div class="card-header"><h2 class="card-title">{count}</h2></div><div class="table-wrap"><table><thead><tr><th scope="col">Groupe</th><th scope="col">Description</th><th scope="col">Emplacement</th><th scope="col">Membres</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>"#,
+        intro=intro("Un groupe rassemble des comptes pour leur donner les mêmes droits (un partage, une application…) ou leur écrire en une fois. Ouvrez un groupe pour voir, ajouter ou retirer ses membres."),
+        qv=e(q), reset=if q.trim().is_empty() { "" } else { r#"<a class="btn secondary" href="/groups">Effacer</a>"# },
+        rows=rows, trunc=if truncated { TRUNC_NOTE } else { "" }, empty=empty, create=create, count=count))
 }
 
 pub fn group_detail_page(csrf:&str, g:&ad_core::models::GroupDetail, can_write:bool, favorite:bool, can_delete:bool) -> String {
     let rows: String = g.members.iter().map(|m| {
         let action = if can_write {
-            format!(r#"<form method="post" action="/groups/remove" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{g}"><input type="hidden" name="member" value="{m}"><button class="danger">Retirer</button></form>"#,
+            format!(r#"<td data-label="Action"><form method="post" action="/groups/remove" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{g}"><input type="hidden" name="member" value="{m}"><button class="secondary-danger" title="Retire ce membre du groupe (le compte n'est pas supprimé)">Retirer du groupe</button></form></td>"#,
                 c=e(csrf), g=e(&g.dn), m=e(m))
         } else { String::new() };
-        format!("<tr><td data-label=\"Membre\">{}</td><td data-label=\"DN\"><code>{}</code></td><td data-label=\"Action\">{}</td></tr>",
-            e(&rdn_value(m)), e(m), action)
+        let is_group = m.to_ascii_uppercase().contains("CN=") && g.nested_groups.iter().any(|n| n.eq_ignore_ascii_case(m));
+        let name = if is_group { format!("<a href=\"/groups/detail?dn={}\">{}</a> <span class=\"badge off\">groupe</span>", urlencode(m), e(&rdn_value(m))) }
+            else { format!("<a href=\"/users/detail?dn={}\">{}</a>", urlencode(m), e(&rdn_value(m))) };
+        format!("<tr><td data-label=\"Membre\">{name}</td><td data-label=\"Emplacement\">{}</td>{action}</tr>", e(&location_of(m)))
     }).collect();
-    let empty = if g.members.is_empty() { r#"<div class="empty-state"><p>Aucun membre direct.</p></div>"# } else { "" };
-    let add = if can_write { format!(r#"<div class="card"><h2>Ajouter un membre</h2><form method="post" action="/groups/add">
+    let empty = if g.members.is_empty() { r#"<div class="empty-state"><p>Ce groupe n'a aucun membre direct.</p></div>"# } else { "" };
+    let add = if can_write { format!(r#"<div class="card"><h2>Ajouter un membre</h2><form method="post" action="/groups/add" class="inline-form">
 <input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
-<label>Compte (identifiant ou DN)<input name="member" required placeholder="jdupont"></label>
+<label>Identifiant du compte ou nom du groupe<input name="member" required placeholder="ex. jdupont"></label>
 <button>Ajouter</button></form></div>"#, c=e(csrf), dn=e(&g.dn)) } else { String::new() };
     let del = if can_delete && !g.privileged {
-        delete_card(csrf, "/groups/delete", &g.dn, "Supprimer le groupe", "Les membres ne sont pas supprimés, seule leur appartenance disparaît.")
+        delete_card(csrf, "/groups/delete", &g.dn, "Supprimer le groupe", "Les comptes membres ne sont pas supprimés : ils perdent seulement les droits donnés par ce groupe.")
     } else { String::new() };
-    let glinks = |v: &[String]| if v.is_empty() { "<span class=\"muted\">(aucun)</span>".to_string() } else {
-        v.iter().map(|d| format!("<a href=\"/groups/detail?dn={}\">{}</a>", urlencode(d), e(&rdn_value(d)))).collect::<Vec<_>>().join(", ") };
-    let edit = if can_write && !g.privileged || can_delete { format!(r#"<div class="card"><h2>Description</h2><form method="post" action="/groups/edit">
+    let glinks = |v: &[String]| if v.is_empty() { "<span class=\"muted\">aucun</span>".to_string() } else {
+        v.iter().map(|d| format!("<a class=\"tag\" href=\"/groups/detail?dn={}\">{}</a>", urlencode(d), e(&rdn_value(d)))).collect::<Vec<_>>().join(" ") };
+    let edit = if can_write && !g.privileged || can_delete { format!(r#"<div class="card"><h2>Description</h2><form method="post" action="/groups/edit" class="inline-form">
 <input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
 <label>Description<input name="description" value="{d}" maxlength="256"></label><button>Enregistrer</button></form></div>"#,
         c=e(csrf), dn=e(&g.dn), d=e(&g.description)) } else { String::new() };
+    let head_action = if can_write { "<th scope=\"col\">Action</th>" } else { "" };
     let body = format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{name}</h2>{priv}{fav}</div>
-<dl class="props"><dt>DN</dt><dd><code>{dn}</code></dd><dt>Description</dt><dd>{desc}</dd><dt>Membres directs</dt><dd>{n}</dd>
-<dt>Membre de</dt><dd>{mof}</dd><dt>Groupes imbriqués</dt><dd>{nested}</dd></dl></div>
-{edit}{trunc}{add}<div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">Membre</th><th scope="col">DN</th><th scope="col">Action</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>{del}
+<dl class="props"><dt>Description</dt><dd>{desc}</dd><dt>Emplacement</dt><dd>{loc}</dd><dt>Membres directs</dt><dd>{n}</dd>
+<dt>Fait partie de</dt><dd>{mof}<div class="hint">Les membres de ce groupe reçoivent aussi les droits de ces groupes.</div></dd><dt>Contient les groupes</dt><dd>{nested}</dd></dl>
+<details class="tech"><summary>Détails techniques</summary><p><code>{dn}</code></p></details></div>
+{privnote}{add}{trunc}<div class="card"><div class="card-header"><h2 class="card-title">Membres ({n})</h2></div><div class="table-wrap"><table><thead><tr><th scope="col">Membre</th><th scope="col">Emplacement</th>{head_action}</tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>{edit}{del}
 <p><a href="/groups">← Retour aux groupes</a></p>"#,
-        name=e(&g.name), dn=e(&g.dn), desc=e(&g.description), n=g.members.len(),
-        priv=if g.privileged { "<span class=\"badge off\">privilégié</span>" } else { "" },
-        trunc=if g.truncated { TRUNC_NOTE } else { "" }, add=add, rows=rows, empty=empty, del=del,
+        name=e(&g.name), dn=e(&g.dn), loc=e(&location_of(&g.dn)),
+        desc=if g.description.is_empty() { "<span class=\"muted\">—</span>".to_string() } else { e(&g.description) }, n=g.members.len(),
+        priv=if g.privileged { "<span class=\"badge warn\">groupe à privilèges</span>" } else { "" },
+        privnote=if g.privileged { "<p class=\"alert\" role=\"note\">Groupe à privilèges : ses membres administrent tout ou partie du domaine. Gardez-le aussi réduit que possible.</p>" } else { "" },
+        trunc=if g.truncated { TRUNC_NOTE } else { "" }, add=add, rows=rows, empty=empty, del=del, head_action=head_action,
         mof=glinks(&g.member_of), nested=glinks(&g.nested_groups), edit=edit,
         fav=favorite_button(csrf, &g.dn, "group", &g.name, favorite));
     layout_at("/groups", "Détail du groupe", csrf, &body)
 }
 
-pub fn computers_page(csrf:&str, computers:&[Computer], truncated:bool, can_write:bool, can_delete:bool) -> String {
+/// Nature d'un ordinateur déduite de son emplacement et de son système.
+fn computer_kind(c: &Computer) -> (&'static str, bool) {
+    let dn = c.dn.to_ascii_uppercase();
+    if dn.contains("OU=DOMAIN CONTROLLERS,") { ("Contrôleur de domaine", true) }
+    else if c.os.to_ascii_lowercase().contains("server") { ("Serveur", false) }
+    else if c.os.trim().is_empty() { ("Inconnu", false) }
+    else { ("Poste de travail", false) }
+}
+
+pub fn computers_page(csrf:&str, computers:&[Computer], truncated:bool, can_write:bool, can_delete:bool, ous:&[OrganizationalUnit], base_dn:&str, q:&str, total:usize) -> String {
+    let mut move_first = vec![(String::new(), "— Choisir —".to_string())];
+    move_first.extend(default_containers(base_dn).into_iter().skip(1));
+    let move_opts = ou_options(ous, &move_first, "");
+    let (mut servers, mut stations, mut stale) = (0, 0, 0);
     let rows: String = computers.iter().map(|c| {
-        let actions = if can_write {
-            let toggle = format!(r#"<form method="post" action="/computers/toggle" class="inline"><input type="hidden" name="csrf_token" value="{t}"><input type="hidden" name="dn" value="{dn}"><input type="hidden" name="enable" value="{v}"><button{cls}>{l}</button></form>"#,
+        let (kind, is_dc) = computer_kind(c);
+        if is_dc || kind == "Serveur" { servers += 1 } else { stations += 1 }
+        let age = days_since(c.last_logon.as_deref());
+        let inactive = c.enabled && age.is_none_or(|d| d > INACTIVE_DAYS);
+        if inactive { stale += 1 }
+        let state = if !c.enabled { "<span class=\"badge off\">désactivé</span>".to_string() }
+            else if inactive { format!("<span class=\"badge warn\" title=\"Aucune connexion depuis plus de {INACTIVE_DAYS} jours\">inactif</span>") }
+            else { "<span class=\"badge ok\">actif</span>".to_string() };
+        let last = match (c.last_logon.as_deref(), age) {
+            (Some(d), Some(n)) => format!("{}<div class=\"sub\">il y a {}</div>", e(&fmt_day(Some(d))), if n <= 0 { "moins d'un jour".to_string() } else { format!("{n} j") }),
+            _ => "<span class=\"muted\">jamais</span>".to_string(),
+        };
+        let actions = if !can_write { String::new() } else if is_dc {
+            "<td data-label=\"Actions\"><span class=\"muted\" title=\"Les contrôleurs de domaine se gèrent sur le serveur lui-même\">protégé</span></td>".to_string()
+        } else {
+            let toggle = format!(r#"<form method="post" action="/computers/toggle"><input type="hidden" name="csrf_token" value="{t}"><input type="hidden" name="dn" value="{dn}"><input type="hidden" name="enable" value="{v}"><p class="hint">{why}</p><button{cls}>{l}</button></form>"#,
                 t=e(csrf), dn=e(&c.dn), v=if c.enabled {"0"} else {"1"}, cls=if c.enabled {" class=\"danger\""} else {""},
-                l=if c.enabled {"Désactiver"} else {"Activer"});
-            let mv = format!(r#"<form method="post" action="/computers/move" class="inline"><input type="hidden" name="csrf_token" value="{t}"><input type="hidden" name="dn" value="{dn}"><input name="target_ou" required placeholder="OU=…" aria-label="OU de destination"><button>Déplacer</button></form>"#,
-                t=e(csrf), dn=e(&c.dn));
-            let del = if can_delete { format!(r#"<form method="post" action="/computers/delete" class="inline"><input type="hidden" name="csrf_token" value="{t}"><input type="hidden" name="dn" value="{dn}"><label><input type="checkbox" name="confirm" value="1" required> confirmer</label><button class="danger">Supprimer</button></form>"#,
+                l=if c.enabled {"Désactiver"} else {"Réactiver"},
+                why=if c.enabled {"Désactiver : la machine ne peut plus ouvrir de session sur le domaine."} else {"Réactiver : la machine peut de nouveau ouvrir une session sur le domaine."});
+            let mv = format!(r#"<form method="post" action="/computers/move"><input type="hidden" name="csrf_token" value="{t}"><input type="hidden" name="dn" value="{dn}"><label>Déplacer vers<select name="target_ou" required>{opts}</select></label><button>Déplacer</button></form>"#,
+                t=e(csrf), dn=e(&c.dn), opts=move_opts);
+            let del = if can_delete { format!(r#"<form method="post" action="/computers/delete"><input type="hidden" name="csrf_token" value="{t}"><input type="hidden" name="dn" value="{dn}"><p class="hint">Supprimer : la machine devra être réintégrée au domaine pour fonctionner.</p><label><input type="checkbox" name="confirm" value="1" required> Je confirme la suppression</label><button class="danger">Supprimer</button></form>"#,
                 t=e(csrf), dn=e(&c.dn)) } else { String::new() };
-            format!("<td data-label=\"Actions\">{toggle}{mv}{del}</td>")
-        } else { String::new() };
-        format!("<tr><td data-label=\"Nom\">{}</td><td data-label=\"État\"><span class=\"badge {}\">{}</span></td><td data-label=\"Système\">{}</td><td data-label=\"Dernière connexion\">{}</td>{}</tr>",
-            e(&c.name), if c.enabled {"ok"} else {"off"}, if c.enabled {"actif ✓"} else {"désactivé ✘"}, e(&c.os), e(&c.last_logon.as_deref().map(|d| fmt_day(Some(d))).unwrap_or_else(|| "jamais".into())), actions)
+            format!("<td data-label=\"Actions\"><details class=\"row-actions\"><summary>Gérer</summary><div class=\"row-panel\">{toggle}{mv}{del}</div></details></td>")
+        };
+        format!(r#"<tr><td data-label="Nom"><strong>{name}</strong><div class="sub">{loc}</div></td><td data-label="Type">{kind}</td><td data-label="Système">{os}</td><td data-label="Dernière connexion">{last}</td><td data-label="État">{state}</td>{actions}</tr>"#,
+            name=e(&c.name), loc=e(&location_of(&c.dn)), kind=kind,
+            os=if c.os.is_empty() { "<span class=\"muted\">—</span>".to_string() } else { e(&c.os) })
     }).collect();
-    let empty = if computers.is_empty() { r#"<div class="empty-state"><p>Aucun ordinateur dans ce domaine.</p></div>"# } else { "" };
+    let empty = if !computers.is_empty() { String::new() } else if !q.trim().is_empty() {
+        r#"<div class="empty-state"><p>Aucun ordinateur ne correspond à cette recherche.</p><p class="muted"><a href="/computers">Effacer la recherche</a></p></div>"#.to_string()
+    } else { r#"<div class="empty-state"><p>Aucun ordinateur dans ce domaine.</p></div>"#.to_string() };
     let head_actions = if can_write { "<th scope=\"col\">Actions</th>" } else { "" };
-    layout_at("/computers", "Ordinateurs", csrf, &format!(r#"{trunc}<div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">Nom</th><th scope="col">État</th><th scope="col">Système</th><th scope="col">Dernière connexion</th>{ha}</tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>
-<p class="muted">Les contrôleurs de domaine sont toujours refusés (désactivation, déplacement, suppression).</p>"#,
-        rows=rows, trunc=if truncated { TRUNC_NOTE } else { "" }, empty=empty, ha=head_actions))
+    let count = if q.trim().is_empty() { format!("{} ordinateur(s)", computers.len()) } else { format!("{} ordinateur(s) sur {total}", computers.len()) };
+    let summary = format!("{servers} serveur(s) · {stations} poste(s){}", if stale > 0 { format!(" · <a href=\"/reports/accounts?kind=inactive-computers\">{stale} inactif(s) depuis plus de {INACTIVE_DAYS} jours</a>") } else { String::new() });
+    layout_at("/computers", "Ordinateurs", csrf, &format!(r#"{intro}<form method="get" action="/computers" class="card filters" role="search" aria-label="Rechercher un ordinateur">
+<label>Rechercher<input name="q" value="{qv}" placeholder="Nom ou système (ex. Windows 11)"></label><div class="filter-actions"><button>Rechercher</button>{reset}</div></form>
+{trunc}<div class="card"><div class="card-header"><h2 class="card-title">{count}</h2><span class="muted">{summary}</span></div><div class="table-wrap"><table><thead><tr><th scope="col">Nom / emplacement</th><th scope="col">Type</th><th scope="col">Système</th><th scope="col">Dernière connexion</th><th scope="col">État</th>{ha}</tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>
+<p class="muted">« Inactif » : aucune connexion au domaine depuis plus de {INACTIVE_DAYS} jours (machine éteinte, perdue ou remplacée ?). La date de connexion peut avoir jusqu'à 14 jours de retard (réplication AD). Les contrôleurs de domaine ne sont jamais modifiables d'ici.</p>"#,
+        intro=intro("Les postes et serveurs joints au domaine. Repérez les machines inactives et utilisez « Gérer » pour désactiver, déplacer ou supprimer une machine."),
+        qv=e(q), reset=if q.trim().is_empty() { "" } else { r#"<a class="btn secondary" href="/computers">Effacer</a>"# },
+        rows=rows, trunc=if truncated { TRUNC_NOTE } else { "" }, empty=empty, ha=head_actions, count=count, summary=summary))
 }
 
 pub fn search_page(csrf:&str, query:&str, hits:&[SearchHit]) -> String {
@@ -776,27 +958,55 @@ pub fn message_page(csrf:&str, title:&str, message:&str)->String {
     layout(title, csrf, &format!("<div class=\"card\"><p>{}</p><a href=\"/dashboard\">Retour</a></div>", e(message)))
 }
 
-pub fn ous_page(csrf:&str, ous:&[ad_core::models::OrganizationalUnit], can_manage:bool, base_dn:&str, can_gpo:bool) -> String {
-    let rows: String = ous.iter().map(|o| {
-        let del = if can_manage { format!(r#"<td data-label="Action"><form method="post" action="/ous/edit" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}"><input name="description" value="{d}" aria-label="Description" maxlength="256"><button>Enregistrer</button></form>
-<form method="post" action="/ous/delete" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}"><label><input type="checkbox" name="confirm" value="1" required> confirmer</label><button class="danger">Supprimer</button></form></td>"#,
-            c=e(csrf), dn=e(&o.dn), d=e(&o.description)) } else { String::new() };
-        let inherit = if can_gpo { format!(r#"<td data-label="Héritage GPO"><form method="post" action="/gpo/inheritance" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="target" value="{dn}"><input type="hidden" name="block" value="{v}">{state} <button>{l}</button></form></td>"#,
-            c=e(csrf), dn=e(&o.dn), v=if o.block_inheritance {"0"} else {"1"}, l=if o.block_inheritance {"Rétablir"} else {"Bloquer"},
-            state=if o.block_inheritance {"<span class=\"badge warn\">bloqué</span>"} else {"<span class=\"badge ok\">hérité</span>"}) } else { String::new() };
-        format!("<tr><td data-label=\"OU\"><a href=\"/users?ou={}\">{}</a></td><td data-label=\"Description\">{}</td><td data-label=\"DN\"><code>{}</code></td>{}{}</tr>",
-            urlencode(&o.dn), e(&o.name), e(&o.description), e(&o.dn), inherit, del)
+pub fn ous_page(csrf:&str, ous:&[OrganizationalUnit], can_manage:bool, base_dn:&str, can_gpo:bool) -> String {
+    let mut sorted: Vec<&OrganizationalUnit> = ous.iter().collect();
+    sorted.sort_by_key(|o| container_path(&o.dn).to_lowercase());
+    let rows: String = sorted.iter().map(|o| {
+        let depth = ou_depth(&o.dn).min(5);
+        let parent = location_of(&o.dn);
+        let inherit = if o.block_inheritance { "<span class=\"badge warn\">héritage bloqué</span><div class=\"sub\">seules ses propres GPO (et les GPO imposées) s'appliquent</div>" }
+            else { "<span class=\"badge ok\">héritées</span><div class=\"sub\">reçoit aussi les GPO du niveau supérieur</div>" };
+        let mut panel = String::new();
+        if can_manage {
+            panel.push_str(&format!(r#"<form method="post" action="/ous/edit"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}"><label>Description<input name="description" value="{d}" maxlength="256"></label><button>Enregistrer</button></form>"#,
+                c=e(csrf), dn=e(&o.dn), d=e(&o.description)));
+        }
+        if can_gpo {
+            panel.push_str(&format!(r#"<form method="post" action="/gpo/inheritance"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="target" value="{dn}"><input type="hidden" name="block" value="{v}"><p class="hint">{why}</p><button class="{cls}">{l}</button></form>"#,
+                c=e(csrf), dn=e(&o.dn), v=if o.block_inheritance {"0"} else {"1"},
+                l=if o.block_inheritance {"Rétablir l'héritage"} else {"Bloquer l'héritage"}, cls=if o.block_inheritance {"btn"} else {"btn secondary"},
+                why=if o.block_inheritance {"Rétablir : les GPO liées au domaine et aux OU parentes s'appliqueront de nouveau ici."}
+                    else {"Bloquer : les GPO liées plus haut (domaine, OU parentes) ne s'appliqueront plus ici, sauf celles marquées « imposée »."}));
+        }
+        if can_manage {
+            panel.push_str(&format!(r#"<form method="post" action="/ous/delete"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}"><p class="hint">Supprimer : possible seulement si l'OU est vide.</p><label><input type="checkbox" name="confirm" value="1" required> Je confirme la suppression</label><button class="danger">Supprimer l'OU</button></form>"#,
+                c=e(csrf), dn=e(&o.dn)));
+        }
+        let manage = if can_manage || can_gpo {
+            format!("<td data-label=\"Actions\"><details class=\"row-actions\"><summary>Gérer</summary><div class=\"row-panel\">{panel}<p class=\"hint\">DN : <code>{}</code></p></div></details></td>", e(&o.dn))
+        } else { String::new() };
+        format!(r#"<tr><td data-label="Unité"><div class="tree d{depth}"><strong>{name}</strong><div class="sub">dans {parent}</div></div></td><td data-label="Description">{desc}</td><td data-label="Contenu"><a href="/users?ou={u}">Voir les comptes</a></td><td data-label="Stratégies (GPO)">{inherit}</td>{manage}</tr>"#,
+            name=e(&o.name), parent=e(&parent), u=urlencode(&o.dn),
+            desc=if o.description.is_empty() { "<span class=\"muted\">—</span>".to_string() } else { e(&o.description) })
     }).collect();
-    let empty = if ous.is_empty() { r#"<div class="empty-state"><p>Aucune unité d'organisation.</p></div>"# } else { "" };
-    let create = if can_manage { format!(r#"<details class="card"><summary>Créer une OU</summary><form method="post" action="/ous/create">
-<input type="hidden" name="csrf_token" value="{c}">
-<label>Nom<input name="name" required maxlength="64"></label>
-<label>Description<input name="description" maxlength="256"></label>
-<label>Parent (DN)<input name="parent" value="{b}" required></label>
-<button>Créer</button></form></details>"#, c=e(csrf), b=e(base_dn)) } else { String::new() };
-    let ha = format!("{}{}", if can_gpo { "<th scope=\"col\">Héritage GPO</th>" } else { "" }, if can_manage { "<th scope=\"col\">Action</th>" } else { "" });
-    layout_at("/ous", "Unités d'organisation", csrf, &format!(r#"{create}<div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">OU</th><th scope="col">Description</th><th scope="col">DN</th>{ha}</tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>
-<p class="muted">Seule une OU vide peut être supprimée ; une OU protégée contre la suppression accidentelle doit d'abord être déprotégée dans ADUC.</p>"#, rows=rows, empty=empty, create=create, ha=ha))
+    let empty = if ous.is_empty() { r#"<div class="empty-state"><p>Aucune unité d'organisation : tout est rangé dans les conteneurs par défaut.</p></div>"# } else { "" };
+    let create = if can_manage { format!(r#"<details class="card create"><summary>＋ Créer une OU</summary><form method="post" action="/ous/create">
+<input type="hidden" name="csrf_token" value="{c}"><div class="form-grid"><div>
+<label>Nom<input name="name" required maxlength="64" placeholder="ex. Comptabilité"></label>
+<label>Description<input name="description" maxlength="256"></label></div><div>
+<label>Créer dans<select name="parent" required>{opts}</select><span class="hint">« Racine du domaine » pour une OU de premier niveau.</span></label></div></div>
+<button>Créer l'OU</button></form></details>"#, c=e(csrf), opts=ou_options(ous, &[(base_dn.to_string(), "Racine du domaine".to_string())], base_dn)) } else { String::new() };
+    let ha = if can_manage || can_gpo { "<th scope=\"col\">Actions</th>" } else { "" };
+    layout_at("/ous", "Unités d'organisation", csrf, &format!(r#"{intro}
+<details class="card help"><summary>Comprendre l'héritage des stratégies (GPO)</summary>
+<p>Une stratégie de groupe (GPO) liée au domaine ou à une OU s'applique aux comptes et ordinateurs qu'elle contient, <strong>et à toutes ses sous-OU</strong> : c'est l'héritage.</p>
+<ul><li><span class="badge ok">héritées</span> : l'OU reçoit les GPO de son parent en plus des siennes (cas normal).</li>
+<li><span class="badge warn">héritage bloqué</span> : seules les GPO liées directement à l'OU s'appliquent, plus celles marquées « imposée » plus haut.</li></ul>
+<p class="muted">Les liens eux-mêmes se gèrent depuis <a href="/gpo">Stratégies (GPO)</a>.</p></details>
+{create}<div class="card"><div class="card-header"><h2 class="card-title">{n} unité(s) d'organisation</h2></div><div class="table-wrap"><table><thead><tr><th scope="col">Unité</th><th scope="col">Description</th><th scope="col">Contenu</th><th scope="col">Stratégies (GPO)</th>{ha}</tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>
+<p class="muted">Seule une OU vide peut être supprimée. Une OU protégée contre la suppression accidentelle doit d'abord être déprotégée dans « Utilisateurs et ordinateurs Active Directory ».</p>"#,
+        intro=intro("Les unités d'organisation (OU) sont les dossiers de l'annuaire : elles rangent comptes, groupes et ordinateurs, par service ou par site, et déterminent quelles stratégies (GPO) leur sont appliquées."),
+        n=ous.len(), rows=rows, empty=empty, create=create, ha=ha))
 }
 
 pub fn password_policy_page(csrf:&str, p:&ad_core::models::PasswordPolicy) -> String {
@@ -821,38 +1031,52 @@ pub fn password_policy_page(csrf:&str, p:&ad_core::models::PasswordPolicy) -> St
     layout_at("/password-policy", "Stratégie de mot de passe", csrf, &body)
 }
 
+/// Badge d'état d'une GPO selon ses flags (0 = active, 1/2 = partiellement, 3 = désactivée).
+fn gpo_state_badge(flags: i32) -> String {
+    let cls = match flags { 0 => "ok", 3 => "off", _ => "warn" };
+    format!("<span class=\"badge {cls}\">{}</span>", e(ad_core::gplink::status_label(flags)))
+}
+
 pub fn gpos_page(csrf:&str, gpos:&[ad_core::models::Gpo]) -> String {
-    let rows: String = gpos.iter().map(|g| format!(
-        "<tr><td data-label=\"Stratégie\">{}</td><td data-label=\"État\">{}</td><td data-label=\"GUID\"><code>{}</code></td><td data-label=\"Modifiée\">{}</td><td data-label=\"DN\">{}</td><td data-label=\"\"><a href=\"/gpo/detail?guid={}\">détail</a></td></tr>",
-        e(&g.name), e(&g.status), e(&g.guid), e(g.modified.as_deref().unwrap_or("—")), e(&g.dn), urlencode(&g.guid))).collect();
-    let empty = if gpos.is_empty() { r#"<div class="empty-state"><p>Aucune stratégie de groupe.</p></div>"# } else { "" };
-    layout_at("/gpo", "GPO", csrf, &format!(r#"<div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">Stratégie</th><th scope="col">État</th><th scope="col">GUID</th><th scope="col">Modifiée</th><th scope="col">DN</th><th scope="col"></th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>"#, rows=rows, empty=empty))
+    let mut sorted: Vec<&ad_core::models::Gpo> = gpos.iter().collect();
+    sorted.sort_by_key(|g| g.name.to_lowercase());
+    let rows: String = sorted.iter().map(|g| format!(
+        r#"<tr><td data-label="Stratégie"><a href="/gpo/detail?guid={guid}">{name}</a></td><td data-label="État">{state}</td><td data-label="Dernière modification">{when}</td></tr>"#,
+        guid=urlencode(&g.guid), name=e(&g.name), state=gpo_state_badge(g.flags), when=e(&fmt_when(g.modified.as_deref())))).collect();
+    let empty = if gpos.is_empty() { r#"<div class="empty-state"><p>Aucune stratégie de groupe dans ce domaine.</p></div>"# } else { "" };
+    let off = gpos.iter().filter(|g| g.flags == 3).count();
+    layout_at("/gpo", "Stratégies de groupe (GPO)", csrf, &format!(r#"{intro}<div class="card"><div class="card-header"><h2 class="card-title">{n} stratégie(s)</h2><span class="muted">{off}</span></div><div class="table-wrap"><table><thead><tr><th scope="col">Stratégie</th><th scope="col">État</th><th scope="col">Dernière modification</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>
+<p class="muted">Une GPO ne fait effet que si elle est <strong>liée</strong> au domaine ou à une OU. Ouvrez-la pour voir où elle s'applique, la lier ou la désactiver. Le contenu des paramètres se modifie dans la console « Gestion des stratégies de groupe » (GPMC).</p>"#,
+        intro=intro("Les stratégies de groupe (GPO) appliquent automatiquement des réglages aux comptes et ordinateurs : mot de passe, fond d'écran, lecteurs réseau, sécurité…"),
+        n=gpos.len(), off=if off > 0 { format!("dont {off} désactivée(s)") } else { String::new() }, rows=rows, empty=empty))
 }
 
 /// `targets` : conteneurs proposés pour un nouveau lien (domaine + OU) ; `None` = lecture seule.
 pub fn gpo_detail_page(csrf:&str, d:&ad_core::models::GpoDetail, targets:Option<&[(String, String)]>) -> String {
     let guid = &d.gpo.guid;
-    let act = |target: &str, action: &str, label: &str, danger: bool, confirm: bool| format!(
-        r#"<form method="post" action="/gpo/link" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="guid" value="{g}"><input type="hidden" name="target" value="{t}"><input type="hidden" name="action" value="{a}">{cf}<button{cls}>{l}</button></form>"#,
-        c=e(csrf), g=e(guid), t=e(target), a=e(action), l=e(label), cls=if danger { " class=\"danger\"" } else { "" },
-        cf=if confirm { "<label><input type=\"checkbox\" name=\"confirm\" value=\"1\" required> confirmer</label>" } else { "" });
+    let act = |target: &str, action: &str, label: &str, title: &str, danger: bool, confirm: bool| format!(
+        r#"<form method="post" action="/gpo/link"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="guid" value="{g}"><input type="hidden" name="target" value="{t}"><input type="hidden" name="action" value="{a}">{cf}<button title="{ti}"{cls}>{l}</button></form>"#,
+        c=e(csrf), g=e(guid), t=e(target), a=e(action), l=e(label), ti=e(title), cls=if danger { " class=\"danger\"" } else { " class=\"btn secondary\"" },
+        cf=if confirm { "<label><input type=\"checkbox\" name=\"confirm\" value=\"1\" required> Je confirme</label>" } else { "" });
+    let target_name = |dn: &str| { let p = container_path(dn); if p.is_empty() { "Domaine entier".to_string() } else { p } };
     let links: String = if d.links.is_empty() {
-        "<p class=\"muted\">Aucun lien gPLink trouvé dans le domaine actif.</p>".to_string()
+        "<div class=\"empty-state\"><p>Cette stratégie n'est liée nulle part : elle ne s'applique à personne.</p></div>".to_string()
     } else {
         let head_act = if targets.is_some() { "<th scope=\"col\">Actions</th>" } else { "" };
         let rows: String = d.links.iter().map(|l| {
             let actions = if targets.is_some() {
-                format!("<td data-label=\"Actions\">{}{}{}{}{}</td>",
-                    if l.enabled { act(&l.target_dn, "disable", "Désactiver", false, false) } else { act(&l.target_dn, "enable", "Activer", false, false) },
-                    if l.enforced { act(&l.target_dn, "unenforce", "Ne plus imposer", false, false) } else { act(&l.target_dn, "enforce", "Imposer", false, false) },
-                    act(&l.target_dn, "up", "↑ Priorité", false, false), act(&l.target_dn, "down", "↓ Priorité", false, false),
-                    act(&l.target_dn, "remove", "Supprimer le lien", true, true))
+                format!("<td data-label=\"Actions\"><details class=\"row-actions\"><summary>Gérer</summary><div class=\"row-panel\"><div class=\"btn-row\">{}{}{}{}</div>{}</div></details></td>",
+                    if l.enabled { act(&l.target_dn, "disable", "Désactiver le lien", "Le lien est conservé mais ne s'applique plus", false, false) } else { act(&l.target_dn, "enable", "Activer le lien", "", false, false) },
+                    if l.enforced { act(&l.target_dn, "unenforce", "Ne plus imposer", "Un blocage d'héritage s'appliquera de nouveau", false, false) } else { act(&l.target_dn, "enforce", "Imposer", "S'applique même aux OU qui bloquent l'héritage, et gagne en cas de conflit", false, false) },
+                    act(&l.target_dn, "up", "↑ Plus prioritaire", "", false, false), act(&l.target_dn, "down", "↓ Moins prioritaire", "", false, false),
+                    act(&l.target_dn, "remove", "Supprimer le lien", "La GPO n'est pas supprimée, seulement détachée de ce conteneur", true, true))
             } else { String::new() };
-            format!("<tr><td data-label=\"Cible\"><code>{}</code></td><td data-label=\"Portée\">{}</td><td data-label=\"Lien\"><span class=\"badge {}\">{}</span></td><td data-label=\"Imposé\">{}</td>{}</tr>",
-                e(&l.target_dn), e(&l.applies_to), if l.enabled {"ok"} else {"off"}, if l.enabled {"activé"} else {"désactivé"},
-                if l.enforced {"oui"} else {"non"}, actions)
+            format!(r#"<tr><td data-label="Appliquée à"><strong>{name}</strong><div class="sub">{applies}</div></td><td data-label="Lien"><span class="badge {lc}">{ll}</span></td><td data-label="Imposée">{enf}</td>{actions}</tr>"#,
+                name=e(&target_name(&l.target_dn)), applies=e(&l.applies_to), lc=if l.enabled {"ok"} else {"off"}, ll=if l.enabled {"actif"} else {"désactivé"},
+                enf=if l.enforced {"<span class=\"badge warn\">oui</span>"} else {"non"}, actions=actions)
         }).collect();
-        format!(r#"<div class="table-wrap"><table><thead><tr><th scope="col">Cible</th><th scope="col">Portée</th><th scope="col">Lien</th><th scope="col">Imposé</th>{head_act}</tr></thead><tbody>{rows}</tbody></table></div>"#)
+        format!(r#"<div class="table-wrap"><table><thead><tr><th scope="col">Appliquée à</th><th scope="col">Lien</th><th scope="col">Imposée</th>{head_act}</tr></thead><tbody>{rows}</tbody></table></div>
+<p class="hint">« Imposée » : la GPO s'applique même aux OU qui bloquent l'héritage et l'emporte en cas de réglages contradictoires.</p>"#)
     };
     let manage = match targets {
         None => String::new(),
@@ -860,57 +1084,67 @@ pub fn gpo_detail_page(csrf:&str, d:&ad_core::models::GpoDetail, targets:Option<
             let linked: Vec<String> = d.links.iter().map(|l| l.target_dn.to_ascii_lowercase()).collect();
             let opts: String = t.iter().filter(|(dn, _)| !linked.contains(&dn.to_ascii_lowercase()))
                 .map(|(dn, label)| format!("<option value=\"{}\">{}</option>", e(dn), e(label))).collect();
-            let link_form = if opts.is_empty() { "<p class=\"muted\">Liée à tous les conteneurs proposés.</p>".to_string() } else {
+            let link_form = if opts.is_empty() { "<p class=\"muted\">Déjà liée à tous les conteneurs disponibles.</p>".to_string() } else {
                 format!(r#"<form method="post" action="/gpo/link"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="guid" value="{g}"><input type="hidden" name="action" value="add">
-<label>Cible<select name="target">{opts}</select></label><button>Lier (priorité 1)</button></form>"#, c=e(csrf), g=e(guid)) };
+<label>Appliquer aussi à<select name="target">{opts}</select><span class="hint">La stratégie s'appliquera aux comptes et ordinateurs de ce conteneur et de ses sous-OU.</span></label><button>Lier</button></form>"#, c=e(csrf), g=e(guid)) };
             let status_opts: String = (0..=3).map(|f| format!("<option value=\"{f}\"{s}>{l}</option>", s=if f == d.gpo.flags { " selected" } else { "" },
                 l=e(ad_core::gplink::status_label(f)))).collect();
-            format!(r#"<div class="card"><h2>Lier à un conteneur</h2>{link_form}</div>
-<div class="card"><h2>État de la stratégie</h2><form method="post" action="/gpo/status"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="guid" value="{g}">
-<label>État<select name="flags">{status_opts}</select></label><button>Appliquer</button></form>
-<p class="muted">Chaque modification est journalisée et apparaît dans le journal des changements. Les paramètres de la stratégie (SYSVOL) et leur sauvegarde/restauration se gèrent dans GPMC.</p></div>"#,
+            format!(r#"<div class="grid"><div class="card"><h2>Lier à un conteneur</h2>{link_form}</div>
+<div class="card"><h2>Activer ou désactiver</h2><form method="post" action="/gpo/status"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="guid" value="{g}">
+<label>État<select name="flags">{status_opts}</select><span class="hint">Désactiver une partie évite de supprimer la GPO pour un essai.</span></label><button>Appliquer</button></form></div></div>
+<p class="muted">Chaque modification est journalisée. Les paramètres de la stratégie (SYSVOL) et leur sauvegarde se gèrent dans la console GPMC.</p>"#,
                 link_form=link_form, c=e(csrf), g=e(guid), status_opts=status_opts)
         }
     };
-    layout_at("/gpo", "Stratégie de groupe", csrf, &format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{}</h2></div>
+    let part = |on: bool| if on { "<span class=\"badge ok\">appliquée</span>" } else { "<span class=\"badge off\">désactivée</span>" };
+    layout_at("/gpo", "Stratégie de groupe", csrf, &format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{name}</h2>{state}</div>
 <dl class="props">
-<dt>GUID</dt><dd><code>{}</code></dd>
-<dt>État</dt><dd>{}</dd>
-<dt>Flags</dt><dd>{}</dd>
-<dt>Modifiée</dt><dd>{}</dd>
-<dt>Chemin SysVol</dt><dd><code>{}</code></dd>
-<dt>Configuration utilisateur</dt><dd>{}</dd>
-<dt>Configuration ordinateur</dt><dd>{}</dd>
-</dl></div>
-<div class="card"><div class="card-header"><h2 class="card-title">Liens (gPLink)</h2></div>{links}</div>{manage}"#,
-        e(&d.gpo.name), e(&d.gpo.guid), e(&d.gpo.status), d.gpo.flags,
-        e(d.gpo.modified.as_deref().unwrap_or("—")), e(&d.file_sys_path),
-        if d.user_config_enabled {"activée"} else {"désactivée"},
-        if d.computer_config_enabled {"activée"} else {"désactivée"}, links=links, manage=manage))
+<dt>Dernière modification</dt><dd>{when}</dd>
+<dt>Paramètres « ordinateur »</dt><dd>{cc}</dd>
+<dt>Paramètres « utilisateur »</dt><dd>{uc}</dd>
+</dl><details class="tech"><summary>Détails techniques</summary><dl class="props"><dt>GUID</dt><dd><code>{guid}</code></dd><dt>Chemin SYSVOL</dt><dd><code>{path}</code></dd></dl></details></div>
+<div class="card"><div class="card-header"><h2 class="card-title">Où s'applique-t-elle ?</h2></div>{links}</div>{manage}
+<p><a href="/gpo">← Retour aux stratégies</a></p>"#,
+        name=e(&d.gpo.name), state=gpo_state_badge(d.gpo.flags), guid=e(&d.gpo.guid),
+        when=e(&fmt_when(d.gpo.modified.as_deref())), path=e(&d.file_sys_path),
+        uc=part(d.user_config_enabled), cc=part(d.computer_config_enabled), links=links, manage=manage))
 }
 
-pub fn templates_page(csrf:&str, templates:&[ad_core::templates::UserTemplate], base_dn:&str, editing:Option<&ad_core::templates::UserTemplate>) -> String {
-    let rows: String = templates.iter().map(|t| format!(
-        r#"<tr><td data-label="Modèle"><a href="/templates?id={id}">{n}</a></td><td data-label="Description">{d}</td><td data-label="OU"><code>{ou}</code></td><td data-label="Groupes">{g}</td><td data-label="Action"><form method="post" action="/templates/delete" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="id" value="{id}"><label><input type="checkbox" name="confirm" value="1" required> confirmer</label><button class="danger">Supprimer</button></form></td></tr>"#,
-        id=e(&t.id), n=e(&t.name), d=e(&t.description), ou=e(&t.ou), g=e(&t.groups.join(", ")), c=e(csrf))).collect();
-    let empty = if templates.is_empty() { r#"<div class="empty-state"><p>Aucun modèle.</p><p class="muted">Un modèle pré-remplit l'OU, le service, la fonction et les groupes d'un nouveau compte.</p></div>"# } else { "" };
+pub fn templates_page(csrf:&str, templates:&[ad_core::templates::UserTemplate], base_dn:&str, editing:Option<&ad_core::templates::UserTemplate>, ous:&[OrganizationalUnit]) -> String {
+    let rows: String = templates.iter().map(|t| {
+        let job = [t.department.as_str(), t.title.as_str()].iter().filter(|s| !s.trim().is_empty()).copied().collect::<Vec<_>>().join(" · ");
+        format!(r#"<tr><td data-label="Modèle"><strong>{n}</strong><div class="sub">{d}</div></td><td data-label="Emplacement">{ou}</td><td data-label="Service · fonction">{job}</td><td data-label="Groupes ajoutés">{g}</td><td data-label="Actions"><a class="btn secondary" href="/templates?id={idu}">Modifier</a>
+<details class="row-actions"><summary>Supprimer</summary><div class="row-panel"><form method="post" action="/templates/delete"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="id" value="{id}"><p class="hint">Les comptes déjà créés avec ce modèle ne sont pas modifiés.</p><label><input type="checkbox" name="confirm" value="1" required> Je confirme</label><button class="danger">Supprimer le modèle</button></form></div></details></td></tr>"#,
+            id=e(&t.id), idu=urlencode(&t.id), n=e(&t.name), d=e(&t.description), c=e(csrf),
+            ou=if t.ou.trim().is_empty() { "<span class=\"muted\">Utilisateurs (par défaut)</span>".to_string() } else { e(&container_path(&t.ou)) },
+            job=if job.is_empty() { "<span class=\"muted\">—</span>".to_string() } else { e(&job) },
+            g=group_tags(&t.groups, 4))
+    }).collect();
+    let empty = if templates.is_empty() { r#"<div class="empty-state"><p>Aucun modèle pour l'instant.</p><p class="muted">Créez-en un par profil de poste qui revient souvent (ex. « Comptable », « Commercial », « Stagiaire »).</p></div>"# } else { "" };
     let blank = ad_core::templates::UserTemplate::default();
     let t = editing.unwrap_or(&blank);
-    let title = if editing.is_some() { "Modifier le modèle" } else { "Nouveau modèle" };
-    let form = format!(r#"<div class="card"><h2>{title}</h2><form method="post" action="/templates/save">
-<input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="id" value="{id}">
-<label>Nom<input name="name" value="{n}" required maxlength="64"></label>
-<label>Description<input name="description" value="{d}" maxlength="256"></label>
-<label>OU (DN)<input name="ou" value="{ou}" placeholder="OU=Utilisateurs,{b}"></label>
-<label>Service<input name="department" value="{dep}" maxlength="64"></label>
-<label>Fonction<input name="title" value="{ti}" maxlength="64"></label>
-<label>Description du compte<input name="user_description" value="{ud}" maxlength="256"></label>
-<label>Groupes (un par ligne, nom ou DN)<textarea name="groups" rows="4">{g}</textarea></label>
-<button>Enregistrer</button></form></div>"#,
-        title=title, c=e(csrf), id=e(&t.id), n=e(&t.name), d=e(&t.description), ou=e(&t.ou), b=e(base_dn),
+    let first = vec![(String::new(), "Par défaut (OU Utilisateurs)".to_string()), default_containers(base_dn)[0].clone()];
+    let fields = format!(r#"<input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="id" value="{id}">
+<div class="form-grid"><fieldset><legend>Le modèle</legend>
+<label>Nom du modèle<input name="name" value="{n}" required maxlength="64" placeholder="ex. Comptable"></label>
+<label>Description<input name="description" value="{d}" maxlength="256" placeholder="Pour qui ? (aide au choix)"></label></fieldset>
+<fieldset><legend>Appliqué au nouveau compte</legend>
+<label>Emplacement (OU)<select name="ou">{ous}</select></label>
+<label>Service<input name="department" value="{dep}" maxlength="64" placeholder="ex. Comptabilité"></label>
+<label>Fonction<input name="title" value="{ti}" maxlength="64" placeholder="ex. Assistant comptable"></label>
+<label>Description du compte<input name="user_description" value="{ud}" maxlength="256"></label></fieldset>
+<fieldset><legend>Groupes</legend><label>Groupes ajoutés au compte<textarea name="groups" rows="5" placeholder="Un groupe par ligne, ex. :&#10;Comptabilité&#10;Partage-Finances">{g}</textarea><span class="hint">Un nom de groupe par ligne.</span></label></fieldset></div>"#,
+        c=e(csrf), id=e(&t.id), n=e(&t.name), d=e(&t.description), ous=ou_options(ous, &first, &t.ou),
         dep=e(&t.department), ti=e(&t.title), ud=e(&t.user_description), g=e(&t.groups.join("\n")));
-    layout_at("/templates", "Modèles de création", csrf, &format!(r#"{form}<div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">Modèle</th><th scope="col">Description</th><th scope="col">OU</th><th scope="col">Groupes</th><th scope="col">Action</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>"#,
-        form=form, rows=rows, empty=empty))
+    let form = match editing {
+        Some(t) => format!(r#"<div class="card"><h2>Modifier le modèle « {n} »</h2><form method="post" action="/templates/save">{fields}<div class="btn-row"><button>Enregistrer</button><a class="btn secondary" href="/templates">Annuler</a></div></form></div>"#, n=e(&t.name)),
+        None => format!(r#"<details class="card create"{open}><summary>＋ Nouveau modèle</summary><form method="post" action="/templates/save">{fields}<button>Créer le modèle</button></form></details>"#,
+            open=if templates.is_empty() { " open" } else { "" }),
+    };
+    let list = format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{n} modèle(s)</h2></div><div class="table-wrap"><table><thead><tr><th scope="col">Modèle</th><th scope="col">Emplacement</th><th scope="col">Service · fonction</th><th scope="col">Groupes ajoutés</th><th scope="col">Actions</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>"#, n=templates.len());
+    let body = if editing.is_some() { format!("{form}{list}") } else { format!("{list}{form}") };
+    layout_at("/templates", "Modèles de comptes", csrf, &format!("{}{body}",
+        intro("Un modèle pré-remplit la création d'un compte (Utilisateurs → « Créer un compte ») : emplacement, service, fonction et groupes. Idéal pour les arrivées sur un même profil de poste.")))
 }
 
 /// Résultat d'une réinitialisation : un mot de passe **généré** est affiché une seule fois (page `no-store`).
@@ -1417,12 +1651,12 @@ mod tests {
     fn users_page_shows_total_truncation_and_pager() {
         let page = Page { items: vec![sample_user(true)], total: 20_000, truncated: true, page: 2, per_page: 50 };
         let text = |t: &str| UserSearch { text: t.into(), ..Default::default() };
-        let html = users_page("t", &page, "d", &text("a&b"), "DC=d", true, &[]);
+        let html = users_page("t", &page, "d", &text("a&b"), "DC=d", true, &[], &[]);
         assert!(html.contains("20000 compte(s) au moins"));
         assert!(html.contains("Résultats tronqués"));
         assert!(html.contains("filter=a%26b&amp;page=1") && html.contains("filter=a%26b&amp;page=3"));
         let single = Page { items: vec![sample_user(true)], total: 1, truncated: false, page: 1, per_page: 50 };
-        let html = users_page("t", &single, "d", &text(""), "DC=d", true, &[]);
+        let html = users_page("t", &single, "d", &text(""), "DC=d", true, &[], &[]);
         assert!(!html.contains("Résultats tronqués") && !html.contains("Suivant"));
     }
 
@@ -1431,10 +1665,43 @@ mod tests {
         let page = Page { items: vec![sample_user(true)], total: 120, truncated: false, page: 2, per_page: 50 };
         let q = UserSearch { text: String::new(), state: UserState::Locked,
             ou: "OU=A\"><b>,DC=x".into(), group: "Compta & Paie".into() };
-        let html = users_page("t", &page, "d", &q, "DC=d", true, &[]);
+        let html = users_page("t", &page, "d", &q, "DC=d", true, &[], &[]);
         assert!(html.contains("state=locked&amp;ou=OU%3DA%22%3E%3Cb%3E%2CDC%3Dx&amp;group=Compta%20%26%20Paie&amp;page=3"), "{html}");
         assert!(html.contains("<option value=\"locked\" selected>"));
         assert!(!html.contains("<b>") && html.contains("OU=A&quot;&gt;&lt;b&gt;,DC=x"));
+    }
+
+    #[test]
+    fn directory_paths_are_readable_without_dn_jargon() {
+        assert_eq!(container_path("OU=Paris,OU=Compta,DC=selest,DC=local"), "Compta › Paris");
+        assert_eq!(container_path("DC=selest,DC=local"), "");
+        assert_eq!(location_of("CN=Dupont\\, Jean,OU=Compta,DC=x"), "Compta");
+        assert_eq!(location_of("CN=Users,DC=x"), "Racine du domaine");
+        assert_eq!(ou_depth("OU=Paris,OU=Compta,DC=x"), 1);
+        assert_eq!(fmt_when(Some("20261126101500.0Z")), "26/11/2026 10:15 UTC");
+        assert_eq!(fmt_when(Some("2026-11-20T10:00:00Z")), "20/11/2026 10:00 UTC");
+        assert_eq!(fmt_when(None), "—");
+    }
+
+    #[test]
+    fn ou_select_keeps_unknown_current_value_and_escapes() {
+        let ou = |n: &str| OrganizationalUnit { dn: format!("OU={n},DC=x"), name: n.into(), description: String::new(), block_inheritance: false };
+        let ous = vec![ou("B"), ou("A")];
+        let html = ou_options(&ous, &[], "OU=Z\"><i>,DC=x");
+        assert!(html.find(">A<").unwrap() < html.find(">B<").unwrap(), "triées par chemin : {html}");
+        assert!(html.contains("selected") && !html.contains("<i>"));
+    }
+
+    #[test]
+    fn computers_page_protects_domain_controllers_and_flags_inactive() {
+        let c = |name: &str, dn: &str, os: &str, last: Option<&str>| Computer { dn: dn.into(), name: name.into(), enabled: true, os: os.into(), last_logon: last.map(Into::into) };
+        let list = vec![c("DC1", "CN=DC1,OU=Domain Controllers,DC=x", "Windows Server 2022", Some(&chrono::Utc::now().to_rfc3339())),
+                        c("PC-OLD", "CN=PC-OLD,OU=Postes,DC=x", "Windows 10 Pro", Some("2020-01-01T00:00:00Z"))];
+        let html = computers_page("t", &list, false, true, true, &[], "DC=x", "", 2);
+        assert!(html.contains("Contrôleur de domaine") && html.contains("protégé"));
+        assert_eq!(html.matches("<summary>Gérer</summary>").count(), 1, "pas d'action sur le DC");
+        assert!(html.contains("badge warn") && html.contains("inactif"));
+        assert!(!html.contains("OU=Postes") || html.contains("value=\"CN=PC-OLD,OU=Postes,DC=x\""));
     }
 
     #[test]
@@ -1446,12 +1713,12 @@ mod tests {
 
     #[test]
     fn detail_offers_enable_for_disabled_and_disable_for_active_without_fake_option() {
-        let off = user_detail_page("t", &sample_user(false), &[], true, false, false);
+        let off = user_detail_page("t", &sample_user(false), &[], true, false, false, &[], "DC=x");
         assert!(off.contains("/users/enable") && !off.contains("/users/disable"));
-        let on = user_detail_page("t", &sample_user(true), &[], true, false, false);
+        let on = user_detail_page("t", &sample_user(true), &[], true, false, false, &[], "DC=x");
         assert!(on.contains("/users/disable") && !on.contains("/users/enable"));
         assert!(!on.contains("shared_mailbox") && !on.contains("partagée"));
-        let ro = user_detail_page("t", &sample_user(false), &[], false, false, false);
+        let ro = user_detail_page("t", &sample_user(false), &[], false, false, false, &[], "DC=x");
         assert!(!ro.contains("/users/enable"));
     }
 
