@@ -105,8 +105,8 @@ impl MockDirectory {
             Group { dn: format!("CN=Direction,CN=Users,{suffix}"), name: "Direction".into(), description: "Direction générale".into(), member_count: 3 },
         ];
         let computers = vec![
-            Computer { dn: format!("CN=SRV-AD01,OU=Serveurs,{suffix}"), name: "SRV-AD01".into(), enabled: true, os: "Windows Server 2022".into(), last_logon: Some("2026-11-26T07:00:00Z".into()) },
-            Computer { dn: format!("CN=POSTE-PC01,OU=Postes,{suffix}"), name: "POSTE-PC01".into(), enabled: true, os: "Windows 11 Pro".into(), last_logon: Some("2026-11-26T08:41:00Z".into()) },
+            Computer { dn: format!("CN=SRV-AD01,OU=Serveurs,{suffix}"), name: "SRV-AD01".into(), enabled: true, os: "Windows Server 2022".into(), last_logon: Some("2026-11-26T07:00:00Z".into()), is_dc: false },
+            Computer { dn: format!("CN=POSTE-PC01,OU=Postes,{suffix}"), name: "POSTE-PC01".into(), enabled: true, os: "Windows 11 Pro".into(), last_logon: Some("2026-11-26T08:41:00Z".into()), is_dc: false },
         ];
         state.users.insert(domain.to_string(), users);
         state.groups.insert(domain.to_string(), groups);

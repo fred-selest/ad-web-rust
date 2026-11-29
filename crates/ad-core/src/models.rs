@@ -30,6 +30,9 @@ pub struct Computer {
     pub enabled: bool,
     pub os: String,
     pub last_logon: Option<String>,
+    /// Contrôleur de domaine (RW ou RODC) d'après `userAccountControl`, même règle que le garde-fou d'écriture.
+    #[serde(default)]
+    pub is_dc: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
