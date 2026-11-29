@@ -28,6 +28,8 @@ struct State {
     gpos: HashMap<String, Vec<Gpo>>,
     /// gPLink et blocage d'héritage par DN de conteneur (minuscules), pour le journal des changements.
     gp_links: HashMap<String, (String, bool)>,
+    /// ms-DS-MachineAccountQuota de démonstration (valeur AD par défaut : 10).
+    machine_quota: i64,
 }
 
 pub struct MockDirectory {
@@ -48,6 +50,7 @@ impl Default for MockDirectory {
                 ous: HashMap::new(),
                 gpos: HashMap::new(),
                 gp_links: HashMap::new(),
+                machine_quota: 10,
             }),
         }
     }
@@ -583,6 +586,115 @@ impl Directory for MockDirectory {
             lockout_threshold: 5, lockout_duration_min: Some(30), lockout_window_min: 30,
             fine_grained: vec![("PSO-Administrateurs".into(), 10, 16)],
         })
+    }
+
+    fn security_audit(&self, ctx: &AuthContext) -> Result<Vec<crate::security_audit::SecFinding>> {
+        use crate::security_audit::{uac as U, Fix, SecFinding, SecItem};
+        use Severity::*;
+        let st = self.state()?;
+        let users = st.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        let item = |u: &User| SecItem { dn: u.dn.clone(), label: format!("{} ({})", u.display_name, u.sam_account_name), detail: String::new() };
+        let privileged = |u: &User| u.groups.iter().any(|g| group_is_privileged(g, false));
+        let pick = |f: &dyn Fn(&User) -> bool| -> Vec<SecItem> { users.iter().filter(|u| f(u)).map(item).collect() };
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(90)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let mut out = Vec::new();
+        let mut push = |id: &str, cat: &str, title: &str, sev: Severity, items: Vec<SecItem>, fix: Option<Fix>| {
+            let n = items.len();
+            out.push(SecFinding::new(id, cat, title, sev, items, n, "Constat de démonstration.", "Voir la documentation Microsoft.", fix));
+        };
+        push("admin_pwd_never_expires", "Mots de passe", "Compte privilégié dont le mot de passe n'expire jamais", Critical,
+            pick(&|u| u.enabled && u.password_never_expires && privileged(u)), Some(Fix::ClearUac(U::DONT_EXPIRE_PASSWORD)));
+        push("pwd_never_expires", "Mots de passe", "Mot de passe qui n'expire jamais", Medium,
+            pick(&|u| u.enabled && u.password_never_expires && !privileged(u)), Some(Fix::ClearUac(U::DONT_EXPIRE_PASSWORD)));
+        push("inactive_users", "Comptes", "Comptes actifs inutilisés depuis 90 jours", Medium,
+            pick(&|u| u.enabled && u.last_logon.as_ref().is_some_and(|d| *d <= cutoff)), Some(Fix::DisableAccount));
+        push("never_logged", "Comptes", "Comptes actifs jamais utilisés", Low, pick(&|u| u.enabled && u.last_logon.is_none()), Some(Fix::DisableAccount));
+        let empty: Vec<SecItem> = st.groups.get(&ctx.domain).into_iter().flatten()
+            .filter(|g| !group_is_privileged(&g.dn, false) && !users.iter().any(|u| u.groups.iter().any(|ug| group_cn(ug) == group_cn(&g.dn))))
+            .map(|g| SecItem { dn: g.dn.clone(), label: g.name.clone(), detail: String::new() }).collect();
+        push("empty_groups", "Groupes", "Groupes de sécurité vides", Low, empty, Some(Fix::DeleteEmptyGroup));
+        let old_pc: Vec<SecItem> = st.computers.get(&ctx.domain).into_iter().flatten()
+            .filter(|c| c.enabled && c.last_logon.as_ref().is_some_and(|d| *d <= cutoff))
+            .map(|c| SecItem { dn: c.dn.clone(), label: c.name.clone(), detail: c.os.clone() }).collect();
+        push("inactive_computers", "Postes", "Ordinateurs inutilisés depuis 90 jours", Medium, old_pc, Some(Fix::DisableComputer));
+        push("unconstrained_delegation", "Kerberos", "Délégation sans contrainte (hors contrôleurs de domaine)", High, Vec::new(), Some(Fix::ClearUac(U::TRUSTED_FOR_DELEGATION)));
+        let quota = st.machine_quota;
+        push("machine_quota", "Domaine", &format!("Tout utilisateur peut joindre {quota} machine(s) au domaine"), Medium,
+            if quota > 0 { vec![SecItem { dn: ctx.base_dn.clone(), label: format!("ms-DS-MachineAccountQuota = {quota}"), detail: String::new() }] } else { Vec::new() },
+            Some(Fix::MachineQuotaZero));
+        out.push(SecFinding::failed("laps_missing", "Postes", "Ordinateurs sans mot de passe LAPS", Medium, "attribut LAPS absent du schéma (démonstration)"));
+        Ok(out)
+    }
+
+    fn security_fix(&self, ctx: &AuthContext, fix: crate::security_audit::Fix, dn: &str) -> Result<()> {
+        use crate::security_audit::{uac as U, Fix};
+        if !dn_within(dn, &ctx.base_dn) { return Err(AdError::Directory("objet hors du domaine actif".into())); }
+        match fix {
+            Fix::ClearUac(mask) => {
+                let mut st = self.state()?;
+                let u = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?.iter_mut().find(|u| u.dn == dn)
+                    .ok_or_else(|| AdError::NotFound(dn.into()))?;
+                if mask & U::DONT_EXPIRE_PASSWORD != 0 { u.password_never_expires = false; }
+                Ok(())
+            }
+            Fix::DisableAccount => self.disable_user(ctx, dn),
+            Fix::DisableComputer => self.set_computer_enabled(ctx, dn, false),
+            Fix::DeleteEmptyGroup => self.delete_group(ctx, dn),
+            Fix::MachineQuotaZero => {
+                if !dn.eq_ignore_ascii_case(&ctx.base_dn) { return Err(AdError::Directory("le quota se règle sur la racine du domaine".into())); }
+                self.state()?.machine_quota = 0;
+                Ok(())
+            }
+        }
+    }
+
+    fn account_stats(&self, ctx: &AuthContext) -> Result<crate::models::AccountStats> {
+        use crate::models::ReportKind::*;
+        let n = |k| self.account_report(ctx, k, if k == InactiveComputers || k == Inactive { 90 } else { 30 }, 100_000).map(|(r, _)| r.len());
+        let st = self.state()?;
+        let users = st.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        let groups = st.groups.get(&ctx.domain).into_iter().flatten().count();
+        let empty = st.groups.get(&ctx.domain).into_iter().flatten()
+            .filter(|g| !users.iter().any(|u| u.groups.iter().any(|ug| group_cn(ug) == group_cn(&g.dn)))).count();
+        let (total, disabled) = (users.len(), users.iter().filter(|u| !u.enabled).count());
+        let (computers, ous) = (st.computers.get(&ctx.domain).map(Vec::len).unwrap_or(0), st.ous.get(&ctx.domain).map(Vec::len).unwrap_or(0));
+        drop(st);
+        Ok(crate::models::AccountStats {
+            users_total: total, users_enabled: total - disabled, users_disabled: disabled,
+            users_locked: n(Locked)?, users_expiring: n(Expiring)?, users_inactive: n(Inactive)?, users_never_logged: n(NeverLogged)?,
+            users_pwd_never_expires: n(PwdNeverExpires)?, users_privileged: n(Privileged)?,
+            groups_total: groups, groups_empty: empty, computers_total: computers, computers_inactive: n(InactiveComputers)?,
+            ous_total: ous, truncated: false,
+        })
+    }
+
+    fn account_report(&self, ctx: &AuthContext, kind: crate::models::ReportKind, days: u32, limit: usize)
+        -> Result<(Vec<crate::models::AccountRow>, bool)> {
+        use crate::models::{AccountRow, ReportKind::*};
+        let st = self.state()?;
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(i64::from(days))).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let old = |l: &Option<String>| l.as_ref().is_some_and(|d| *d <= cutoff);
+        let mut rows: Vec<AccountRow> = if kind == InactiveComputers {
+            st.computers.get(&ctx.domain).into_iter().flatten().filter(|c| c.enabled && old(&c.last_logon)).map(|c| AccountRow {
+                dn: c.dn.clone(), sam_account_name: format!("{}$", c.name), display_name: c.name.clone(), enabled: c.enabled,
+                last_logon: c.last_logon.clone(), computer: true, ..Default::default() }).collect()
+        } else {
+            st.users.get(&ctx.domain).ok_or(AdError::Session)?.iter().filter(|u| match kind {
+                Expiring => false,
+                Inactive => u.enabled && old(&u.last_logon),
+                NeverLogged => u.enabled && u.last_logon.is_none(),
+                PwdNeverExpires => u.enabled && u.password_never_expires,
+                Privileged => u.groups.iter().any(|g| group_is_privileged(g, false)),
+                Disabled => !u.enabled,
+                Locked => u.locked,
+                InactiveComputers => false,
+            }).map(|u| AccountRow { dn: u.dn.clone(), sam_account_name: u.sam_account_name.clone(), display_name: u.display_name.clone(),
+                enabled: u.enabled, last_logon: u.last_logon.clone(), ..Default::default() }).collect()
+        };
+        rows.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
+        let truncated = rows.len() > limit;
+        rows.truncate(limit);
+        Ok((rows, truncated))
     }
 
     fn snapshot(&self, ctx: &AuthContext) -> Result<crate::history::SnapshotData> {

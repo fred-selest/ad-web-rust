@@ -8,6 +8,39 @@ pub const USER_AGENT: &str = concat!("ad-web-rust-updater/", env!("CARGO_PKG_VER
 pub trait Fetcher: Send + Sync {
     /// GET borné à `max` octets ; `accept` = en-tête Accept.
     fn get(&self, url: &str, accept: &str, max: usize) -> Result<Vec<u8>, String>;
+
+    /// Comme `get`, en signalant l'avancement `(octets reçus, taille annoncée)` pendant la lecture.
+    fn get_progress(&self, url: &str, accept: &str, max: usize, progress: &(dyn Fn(usize, Option<usize>) + Sync)) -> Result<Vec<u8>, String> {
+        let v = self.get(url, accept, max)?;
+        progress(v.len(), Some(v.len()));
+        Ok(v)
+    }
+}
+
+/// Avancement d'un téléchargement de mise à jour, affiché par la page /update (rafraîchie toutes les 2 s).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateProgress {
+    /// Étape courante (1 à `STEPS.len()`).
+    pub step: usize,
+    pub done: usize,
+    pub total: Option<usize>,
+    pub running: bool,
+    pub error: Option<String>,
+    pub version: String,
+}
+
+pub const STEPS: [&str; 5] = ["Lecture de la release", "Vérification de la signature du manifeste",
+    "Téléchargement du binaire", "Contrôle SHA-256 et préparation", "Prêt à installer"];
+
+impl UpdateProgress {
+    /// Pourcentage global (les étapes rapides comptent peu, le téléchargement l'essentiel).
+    pub fn percent(&self) -> u8 {
+        let base = match self.step { 0 | 1 => 0.0, 2 => 5.0, 3 => 10.0, 4 => 95.0, _ => 100.0 };
+        let pct = if self.step == 3 {
+            base + self.total.filter(|t| *t > 0).map(|t| 85.0 * (self.done.min(t) as f64) / t as f64).unwrap_or(0.0)
+        } else { base };
+        pct.round().clamp(0.0, 100.0) as u8
+    }
 }
 
 /// Client créé à chaque appel, dans le thread bloquant (`spawn_blocking`) : un client `reqwest::blocking`
@@ -22,6 +55,10 @@ impl GitHubFetcher {
 
 impl Fetcher for GitHubFetcher {
     fn get(&self, url: &str, accept: &str, max: usize) -> Result<Vec<u8>, String> {
+        self.get_progress(url, accept, max, &|_, _| {})
+    }
+
+    fn get_progress(&self, url: &str, accept: &str, max: usize, progress: &(dyn Fn(usize, Option<usize>) + Sync)) -> Result<Vec<u8>, String> {
         let parsed = url::Url::parse(url).map_err(|_| "URL invalide".to_string())?;
         if parsed.scheme() != "https" { return Err("HTTPS obligatoire".into()); }
         let client = reqwest::blocking::Client::builder()
@@ -43,10 +80,18 @@ impl Fetcher for GitHubFetcher {
                 _ => format!("réponse GitHub {status}"),
             });
         }
-        if resp.content_length().is_some_and(|l| l as usize > max) { return Err("fichier trop volumineux".into()); }
-        let mut out = Vec::new();
-        resp.take(max as u64 + 1).read_to_end(&mut out).map_err(|e| format!("lecture interrompue : {e}"))?;
-        if out.len() > max { return Err("fichier trop volumineux".into()); }
+        let total = resp.content_length().map(|l| l as usize);
+        if total.is_some_and(|l| l > max) { return Err("fichier trop volumineux".into()); }
+        let mut out = Vec::with_capacity(total.unwrap_or(0).min(max));
+        let mut reader = resp.take(max as u64 + 1);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| format!("lecture interrompue : {e}"))?;
+            if n == 0 { break; }
+            out.extend_from_slice(&buf[..n]);
+            if out.len() > max { return Err("fichier trop volumineux".into()); }
+            progress(out.len(), total);
+        }
         Ok(out)
     }
 }

@@ -16,6 +16,8 @@ pub struct Session {
     pub mfa_ok: bool,
     /// Tentatives de code MFA déjà consommées (max. `MAX_MFA_ATTEMPTS`).
     pub mfa_attempts: u8,
+    /// Message de confirmation affiché une seule fois sur la page suivante : (niveau, texte).
+    pub flash: Option<(String, String)>,
 }
 
 impl Session {
@@ -57,7 +59,7 @@ impl SessionStore {
         let mut s = Session {
             id: id.clone(), created: Instant::now(), last_seen: Instant::now(),
             username: ctx.username.clone(), csrf: csrf.clone(),
-            domains: HashMap::new(), active: None,
+            domains: HashMap::new(), active: None, flash: None,
             mfa_ok: false, mfa_attempts: 0,
         };
         s.domains.insert(ctx.domain.clone(), ctx);
@@ -67,6 +69,18 @@ impl SessionStore {
     }
 
     /// Second facteur vérifié : la session devient pleinement authentifiée.
+    /// Message de confirmation pour la prochaine page affichée (`level` : ok | warn | bad).
+    pub fn set_flash(&self, id: &str, level: &str, message: &str) {
+        if let Ok(mut g) = self.guard() {
+            if let Some(s) = g.get_mut(id) { s.flash = Some((level.to_string(), message.chars().take(500).collect())); }
+        }
+    }
+
+    /// Lit et efface le message de confirmation.
+    pub fn take_flash(&self, id: &str) -> Option<(String, String)> {
+        self.guard().ok()?.get_mut(id)?.flash.take()
+    }
+
     pub fn mark_mfa(&self, id: &str) -> Result<()> {
         let mut guard = self.guard()?;
         let s = guard.get_mut(id).ok_or(AdError::Session)?;
@@ -204,7 +218,7 @@ mod tests {
     fn is_expired_checks_idle_and_age_independently() {
         let mut s = Session { id: "i".into(), created: Instant::now(), last_seen: Instant::now(),
             username: "u".into(), csrf: String::new(), domains: HashMap::new(), active: None,
-            mfa_ok: false, mfa_attempts: 0 };
+            mfa_ok: false, mfa_attempts: 0, flash: None };
         let (idle, age) = (Duration::from_secs(1800), DEFAULT_MAX_AGE);
         assert!(!s.is_expired(idle, age));
         if let Some(t) = Instant::now().checked_sub(Duration::from_secs(1801)) { s.last_seen = t; }

@@ -17,11 +17,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
 
+  # Profil release pour les tests ET le binaire : les dépendances ne sont compilées qu'une fois, et le cache
+  # (clé windows-release) est réutilisé par le workflow de publication.
   windows-build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
+        with:
+          shared-key: windows-release
       - run: cargo build --release --locked -p ad-web
+      - run: cargo test --workspace --locked --release

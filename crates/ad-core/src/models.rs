@@ -304,6 +304,8 @@ pub enum Permission {
     ManageUpdates,
     /// Liens, état et héritage des GPO : Admin.
     ManageGpo,
+    /// Corrections proposées par l'audit de sécurité : Admin.
+    FixSecurity,
 }
 
 impl Permission {
@@ -314,7 +316,7 @@ impl Permission {
             Permission::ViewAudit | Permission::ViewSecurity | Permission::ViewM365
             | Permission::ViewReports | Permission::ApiDeleted | Permission::ApiShares
             | Permission::ViewLaps | Permission::ViewBitlocker | Permission::DirectoryDelete | Permission::ManageOu
-            | Permission::ViewHistory | Permission::RevertChanges | Permission::ManageUpdates | Permission::ManageGpo => Role::Admin,
+            | Permission::ViewHistory | Permission::RevertChanges | Permission::ManageUpdates | Permission::ManageGpo | Permission::FixSecurity => Role::Admin,
         }
     }
 }
@@ -654,6 +656,108 @@ impl AccountAlerts {
 pub fn filetime_to_unix(ft: i64) -> Option<i64> {
     if ft <= 0 || ft == i64::MAX { return None; }
     Some(ft / 10_000_000 - 11_644_473_600)
+}
+
+/// Date AD (FILETIME : centaines de ns depuis 1601, en texte) -> `AAAA-MM-JJTHH:MM:SSZ`.
+/// `None` pour 0, « jamais » (`i64::MAX`) ou une valeur illisible. Une date déjà ISO est rendue telle quelle.
+pub fn filetime_to_iso(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() { return None; }
+    if t.contains('-') && t.contains('T') { return Some(t.to_string()); }
+    let v: i64 = t.parse().ok()?;
+    if v <= 0 || v == i64::MAX { return None; }
+    let secs = v / 10_000_000 - 11_644_473_600;
+    chrono::DateTime::from_timestamp(secs, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+/// Statistiques de comptes du tableau de bord (comptes personnes, groupes, ordinateurs, OU).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountStats {
+    pub users_total: usize,
+    pub users_enabled: usize,
+    pub users_disabled: usize,
+    pub users_locked: usize,
+    /// Comptes actifs dont la date d'expiration tombe dans les 30 jours.
+    pub users_expiring: usize,
+    /// Comptes actifs sans connexion depuis 90 jours (lastLogonTimestamp, précision ~14 j).
+    pub users_inactive: usize,
+    pub users_never_logged: usize,
+    pub users_pwd_never_expires: usize,
+    /// Comptes personnes protégés (adminCount=1).
+    pub users_privileged: usize,
+    pub groups_total: usize,
+    /// Groupes sans membre direct (hors objets système ; l'appartenance par groupe principal n'est pas comptée).
+    pub groups_empty: usize,
+    pub computers_total: usize,
+    pub computers_inactive: usize,
+    pub ous_total: usize,
+    /// Au moins un compteur a atteint la limite de lecture.
+    pub truncated: bool,
+}
+
+/// Rapports de comptes (listes cliquables du tableau de bord), avec export CSV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportKind { Expiring, Inactive, NeverLogged, PwdNeverExpires, Privileged, Disabled, Locked, InactiveComputers }
+
+impl ReportKind {
+    pub const ALL: [ReportKind; 8] = [ReportKind::Expiring, ReportKind::Inactive, ReportKind::NeverLogged, ReportKind::PwdNeverExpires,
+        ReportKind::Privileged, ReportKind::Disabled, ReportKind::Locked, ReportKind::InactiveComputers];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.slug() == raw.trim())
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Expiring => "expiring", Self::Inactive => "inactive", Self::NeverLogged => "never-logged",
+            Self::PwdNeverExpires => "pwd-never-expires", Self::Privileged => "privileged", Self::Disabled => "disabled",
+            Self::Locked => "locked", Self::InactiveComputers => "inactive-computers",
+        }
+    }
+
+    pub fn title(self, days: u32) -> String {
+        match self {
+            Self::Expiring => format!("Comptes expirant sous {days} jours"),
+            Self::Inactive => format!("Comptes actifs sans connexion depuis {days} jours"),
+            Self::NeverLogged => "Comptes actifs jamais connectés".into(),
+            Self::PwdNeverExpires => "Comptes dont le mot de passe n'expire jamais".into(),
+            Self::Privileged => "Comptes privilégiés (adminCount=1)".into(),
+            Self::Disabled => "Comptes désactivés".into(),
+            Self::Locked => "Comptes verrouillés".into(),
+            Self::InactiveComputers => format!("Ordinateurs sans connexion depuis {days} jours"),
+        }
+    }
+
+    /// Le paramètre « jours » a-t-il un sens pour ce rapport ?
+    pub fn uses_days(self) -> bool { matches!(self, Self::Expiring | Self::Inactive | Self::InactiveComputers) }
+
+    /// Conseil affiché sous le rapport.
+    pub fn advice(self) -> &'static str {
+        match self {
+            Self::Expiring => "Prolonger les contrats concernés ou préparer les départs.",
+            Self::Inactive => "Désactiver les comptes qui ne sont plus utilisés : ils restent des portes d'entrée.",
+            Self::NeverLogged => "Comptes créés mais jamais utilisés : vérifier qu'ils sont toujours nécessaires.",
+            Self::PwdNeverExpires => "Réserver cette option aux comptes de service, idéalement remplacés par des gMSA.",
+            Self::Privileged => "Limiter au strict nécessaire ; adminCount reste à 1 après un retrait de groupe privilégié.",
+            Self::Disabled => "Supprimer les comptes désactivés depuis longtemps (restaurables depuis la corbeille AD).",
+            Self::Locked => "Déverrouiller depuis la page Comptes verrouillés après vérification avec l'utilisateur.",
+            Self::InactiveComputers => "Désactiver puis supprimer les postes disparus du parc.",
+        }
+    }
+}
+
+/// Ligne d'un rapport de comptes : dates déjà converties en ISO 8601.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountRow {
+    pub dn: String,
+    pub sam_account_name: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub last_logon: Option<String>,
+    pub account_expires: Option<String>,
+    pub pwd_last_set: Option<String>,
+    /// Ordinateur plutôt que compte personne.
+    #[serde(default)] pub computer: bool,
 }
 
 pub fn unix_to_filetime(secs: i64) -> i64 {

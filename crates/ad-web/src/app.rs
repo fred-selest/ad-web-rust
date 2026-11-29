@@ -46,6 +46,12 @@ pub struct AppState {
     pub snapshot_busy: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub updates: Arc<ad_core::update::UpdateStore>,
     pub favorites: Arc<ad_core::favorites::FavoriteStore>,
+    /// Statistiques de comptes par domaine (5 min) : le tableau de bord ne relance pas ~15 recherches à chaque affichage.
+    /// Avancement du téléchargement de mise à jour en cours (barre de progression de /update).
+    pub update_progress: Arc<std::sync::Mutex<crate::updater::UpdateProgress>>,
+    /// Rapport d'audit de sécurité par domaine (5 min) : ~25 recherches LDAP, partagées avec le tableau de bord.
+    pub security_cache: Arc<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, ad_core::security_audit::SecurityReport)>>>,
+    pub stats_cache: Arc<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, ad_core::models::AccountStats)>>>,
     /// Démarrage du processus (durée de fonctionnement affichée par le diagnostic).
     pub started: std::time::Instant,
     pub fetcher: Arc<dyn crate::updater::Fetcher>,
@@ -504,8 +510,117 @@ fn audit_required_net(st: &AppState, csrf: &str, event: &str, actor: &str, domai
 }
 
 /// Journal du résultat (l'action a déjà eu lieu) : un échec est au moins consigné dans les logs serveur.
+/// Un événement de succès connu prépare aussi le message de confirmation de la page suivante.
 fn audit_result(st: &AppState, event: &str, actor: &str, domain: &str, detail: &str) {
+    if let Some(msg) = success_message(event) { note_action("ok", msg); }
     audit_net(st, event, actor, domain, detail, None, None)
+}
+
+tokio::task_local! {
+    /// Message de confirmation produit pendant la requête en cours, repris par `page_context`.
+    static ACTION: std::cell::RefCell<Option<(String, String)>>;
+}
+
+/// Mémorise le message de confirmation de la requête en cours (sans effet hors requête).
+fn note_action(level: &str, msg: &str) {
+    let _ = ACTION.try_with(|a| *a.borrow_mut() = Some((level.to_string(), msg.to_string())));
+}
+
+/// Message affiché après une action réussie, déduit de l'événement d'audit.
+fn success_message(event: &str) -> Option<&'static str> {
+    let base = event.strip_suffix("_ok").unwrap_or(event);
+    Some(match base {
+        "user_disable" => "Compte désactivé.",
+        "user_enable" => "Compte réactivé.",
+        "unlock_user" => "Compte déverrouillé.",
+        "user_edit_form" => "Modifications du compte enregistrées.",
+        "user_create_form" | "user_create" => "Compte créé.",
+        "user_create_groups" => "Compte créé et ajouté aux groupes du modèle.",
+        "user_move" => "Compte déplacé.",
+        "user_delete" => "Compte supprimé (restaurable depuis la corbeille AD si elle est activée).",
+        "group_create" => "Groupe créé.",
+        "group_delete" => "Groupe supprimé.",
+        "group_edit" => "Description du groupe enregistrée.",
+        "group_add_members" => "Membre ajouté au groupe.",
+        "group_remove_members" => "Membre retiré du groupe.",
+        "computer_enable" => "Ordinateur activé.",
+        "computer_disable" => "Ordinateur désactivé.",
+        "computer_move" => "Ordinateur déplacé.",
+        "computer_delete" => "Ordinateur supprimé.",
+        "ou_create" => "Unité d'organisation créée.",
+        "ou_delete" => "Unité d'organisation supprimée.",
+        "ou_edit" => "Description de l'OU enregistrée.",
+        "template_save" => "Modèle enregistré.",
+        "template_delete" => "Modèle supprimé.",
+        "password_audit" => "Audit des mots de passe terminé.",
+        "password_audit_delete" => "Audit supprimé.",
+        "gpo_link" => "Liens de la stratégie mis à jour.",
+        "gpo_status" => "État de la stratégie modifié.",
+        "gpo_inheritance" => "Héritage des stratégies modifié.",
+        "history_revert" => "Changement annulé.",
+        "restore_deleted" => "Objet restauré depuis la corbeille.",
+        "laps_configure" => "Configuration LAPS appliquée.",
+        "laps_refresh" => "Rafraîchissement LAPS demandé.",
+        "update_download" => "Mise à jour téléchargée et vérifiée : prête à installer.",
+        "offboard" => "Départ appliqué.",
+        "offboard_undo" => "Départ annulé.",
+        _ => return None,
+    })
+}
+
+/// Thème choisi (cookie de préférence, non sensible).
+fn theme_of(headers: &header::HeaderMap) -> String {
+    match cookie_value(headers, "adweb_theme").as_deref() { Some("light") => "light".into(), Some("dark") => "dark".into(), _ => "auto".into() }
+}
+
+/// Pose le contexte de page (compte, domaine, rôle, thème, message) pour la mise en page, puis transforme
+/// le message produit par une action réussie suivie d'une redirection en message de la page suivante.
+async fn page_context(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let id = cookie_id(req.headers(), st.config.secure_cookie);
+    let session = id.as_deref().and_then(|i| st.sessions.get(i).ok())
+        .filter(|s| !st.config.mfa_required || s.mfa_ok);
+    let is_get = req.method() == axum::http::Method::GET;
+    let mut ctx = h::PageCtx { theme: theme_of(req.headers()), ..Default::default() };
+    if let Some(s) = &session {
+        if let Some(c) = s.active_context() {
+            ctx.user = s.username.clone();
+            ctx.domain = c.domain.clone();
+            ctx.rank = match c.role { Role::Admin => 2, Role::Operator => 1, _ => 0 };
+        }
+        // Le message n'est consommé que par une page affichée (GET), jamais par une écriture.
+        if is_get { ctx.flash = st.sessions.take_flash(&s.id); }
+    }
+    let resp = h::PAGE.scope(ctx, ACTION.scope(std::cell::RefCell::new(None), async move {
+        let resp = next.run(req).await;
+        let action = ACTION.with(|a| a.borrow_mut().take());
+        (resp, action)
+    })).await;
+    let (resp, action) = resp;
+    if let (Some((lvl, msg)), Some(s)) = (action, &session) {
+        if resp.status().is_redirection() { st.sessions.set_flash(&s.id, &lvl, &msg); }
+    }
+    resp
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ThemeForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub theme: String,
+    #[serde(default)] pub back: String,
+}
+
+/// Choix du thème : cookie de préférence d'un an, retour sur la page d'origine (chemin local uniquement).
+async fn theme_set(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ThemeForm>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&st, &session.id, &f.csrf_token) { return r; }
+    let theme = match f.theme.as_str() { "light" | "dark" | "auto" => f.theme.as_str(), _ => "auto" };
+    let back = if f.back.starts_with('/') && !f.back.starts_with("//") && !f.back.contains(['\\', '\r', '\n']) && f.back.len() < 200 { f.back.as_str() } else { "/dashboard" };
+    let secure = if st.config.secure_cookie { "; Secure" } else { "" };
+    let mut resp = redirect(back);
+    if let Ok(v) = format!("adweb_theme={theme}; Path=/; Max-Age=31536000; SameSite=Strict{secure}").parse() {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp
 }
 
 /// Journal best effort avec IP/résultat (échecs de connexion : aucune action à annuler).
@@ -706,6 +821,9 @@ pub fn router(state: AppState) -> Router {
         .route("/history/revert", post(history_revert))
         .route("/update", get(update_page))
         .route("/diagnostic", get(diagnostic_page))
+        .route("/security/fix", post(security_fix))
+        .route("/theme", post(theme_set))
+        .route("/reports/accounts", get(account_reports))
         .route("/favorites/toggle", post(favorite_toggle))
         .route("/update/download", post(update_download))
         .route("/update/apply", post(update_apply))
@@ -759,6 +877,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/shares/domain", get(api_domain_shares))
         .route("/api/v1/search", get(api_search))
         .fallback(|| async { html(StatusCode::NOT_FOUND, h::message_page("", "Introuvable", "Page inconnue.")) })
+        .layer(middleware::from_fn_with_state(state.clone(), page_context))
         .layer(middleware::from_fn_with_state(state.clone(), rate_limit))
         .layer(middleware::from_fn_with_state(state.clone(), security_headers))
         .with_state(state)
@@ -968,27 +1087,69 @@ async fn logout(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<Socke
 async fn dashboard(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
     let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
     let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
-    let dir = st.directory.clone();
-    let c2 = ctx.clone();
-    // Compteurs exacts (requêtes paginées, sans attributs) : jamais `len()` d'une liste tronquée.
-    let users = count_label(run_blocking(move || dir.count_objects(&c2, ObjectKind::User)).await);
-    let dir = st.directory.clone();
-    let c2 = ctx.clone();
-    let groups = count_label(run_blocking(move || dir.count_objects(&c2, ObjectKind::Group)).await);
-    let dir = st.directory.clone();
-    let c2 = ctx.clone();
-    let computers = count_label(run_blocking(move || dir.count_objects(&c2, ObjectKind::Computer)).await);
-    let dir = st.directory.clone();
-    let c2 = ctx.clone();
-    let score = run_blocking(move || dir.security_snapshot(&c2)).await.map(|s| s.score).unwrap_or(0);
-    let audit = st.audit.tail(6).unwrap_or_default();
+    let stats = account_stats_cached(&st, &ctx).await;
+    let score = match security_report_cached(&st, &ctx, false).await {
+        Ok(r) => Some(r.score),
+        Err(_) => { let (dir, c2) = (st.directory.clone(), ctx.clone()); run_blocking(move || dir.security_snapshot(&c2)).await.ok().map(|s| s.score) }
+    };
+    let audit = st.audit.tail(8).unwrap_or_default();
+    let admin = ctx.role.allows(Permission::ViewSecurity);
     if st.config.history_auto_daily && ctx.role.allows(Permission::ViewHistory)
         && !st.history.taken_today(&ctx.domain).unwrap_or(true) {
         spawn_snapshot(&st, &ctx, &format!("{} (photo quotidienne)", session.username));
     }
-    let update_notice = if ctx.role.allows(Permission::ManageUpdates) { cached_newer_version(&st) } else { None };
-    let favorites = st.favorites.list(&ctx.domain, &session.username).unwrap_or_default();
-    html(StatusCode::OK, h::dashboard_page(&session.csrf, &ctx.domain, &format!("{:?}", ctx.role), &users, &groups, &computers, score, &audit, update_notice.as_deref(), &favorites))
+    let view = h::DashboardView {
+        domain: &ctx.domain, stats: stats.as_ref().ok(), stats_error: stats.as_ref().err().map(String::as_str), score,
+        audit: &audit, admin, writer: ctx.role.can_write(),
+        update: if ctx.role.allows(Permission::ManageUpdates) { cached_newer_version(&st) } else { None },
+        last_pw_audit: if admin { st.pw_audit.list(&ctx.domain, 1).ok().and_then(|v| v.into_iter().next()) } else { None },
+        snapshot_today: if admin { st.history.taken_today(&ctx.domain).ok() } else { None },
+        favorites: st.favorites.list(&ctx.domain, &session.username).unwrap_or_default(),
+    };
+    html(StatusCode::OK, h::dashboard_page(&session.csrf, &view))
+}
+
+/// Statistiques de comptes avec cache de 5 minutes par domaine.
+async fn account_stats_cached(st: &AppState, ctx: &AuthContext) -> std::result::Result<ad_core::models::AccountStats, String> {
+    let key = ctx.domain.to_ascii_lowercase();
+    if let Some((at, s)) = st.stats_cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        if at.elapsed() < std::time::Duration::from_secs(300) { return Ok(s); }
+    }
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    let s = run_blocking(move || dir.account_stats(&c2)).await.map_err(|e| e.to_string())?;
+    if let Ok(mut c) = st.stats_cache.lock() { c.insert(key, (std::time::Instant::now(), s.clone())); }
+    Ok(s)
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AccountReportQuery {
+    #[serde(default)] pub kind: String,
+    #[serde(default)] pub days: String,
+    #[serde(default)] pub format: String,
+}
+
+/// Rapports de comptes (expirants, inactifs, jamais connectés…), page et export CSV.
+async fn account_reports(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<AccountReportQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::DirectoryRead) { Ok(c) => c, Err(r) => return r };
+    let kind = if q.kind.is_empty() { None } else {
+        match ad_core::models::ReportKind::parse(&q.kind) { Some(k) => Some(k),
+            None => return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "Rapport inconnu.") }
+    };
+    let Some(kind) = kind else {
+        let stats = account_stats_cached(&st, &ctx).await.ok();
+        return html(StatusCode::OK, h::account_reports_index(&session.csrf, stats.as_ref()));
+    };
+    let days: u32 = match q.days.trim() { "" => if kind == ad_core::models::ReportKind::Expiring { 30 } else { 90 },
+        v => match v.parse() { Ok(d) if (1..=3650).contains(&d) => d, _ => return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "Nombre de jours : 1 à 3650.") } };
+    let fmt = match parse_format(&q.format) { Ok(f) => f, Err(r) => return r };
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    let limit = if fmt == ApiFormat::Csv { 20_000 } else { LIST_LIMIT };
+    match run_blocking(move || dir.account_report(&c2, kind, days, limit)).await {
+        Ok((rows, _)) if fmt == ApiFormat::Csv => csv_response(&format!("rapport-{}.csv", kind.slug()), csv::account_rows_csv(&rows)),
+        Ok((rows, truncated)) => html(StatusCode::OK, h::account_report_page(&session.csrf, kind, days, &rows, truncated)),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
 }
 
 /// Libellé d'un compteur ; une erreur d'annuaire donne « n/d » (jamais un faux chiffre).
@@ -1421,14 +1582,89 @@ async fn domain_connect(State(st): State<AppState>, headers: header::HeaderMap,
     redirect("/dashboard")
 }
 
-async fn security_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+async fn security_page(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
     let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
     let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c)=>c, Err(r)=>return r };
-    let dir=st.directory.clone();
-    match run_blocking(move || dir.security_snapshot(&ctx)).await {
-        Ok(s)=>html(StatusCode::OK,h::security_page(&session.csrf,&s)),
-        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    match security_report_cached(&st, &ctx, q.get("refresh").is_some_and(|v| v == "1")).await {
+        Ok(r) => html(StatusCode::OK, h::security_page(&session.csrf, &r, ctx.role.allows(Permission::FixSecurity))),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e),
     }
+}
+
+/// Rapport d'audit de sécurité avec cache de 5 minutes par domaine (`fresh` force le recalcul).
+async fn security_report_cached(st: &AppState, ctx: &AuthContext, fresh: bool) -> std::result::Result<ad_core::security_audit::SecurityReport, String> {
+    let key = ctx.domain.to_ascii_lowercase();
+    if !fresh {
+        if let Some((at, r)) = st.security_cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+            if at.elapsed() < std::time::Duration::from_secs(300) { return Ok(r); }
+        }
+    }
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    let findings = run_blocking(move || dir.security_audit(&c2)).await.map_err(|e| e.to_string())?;
+    let r = ad_core::security_audit::SecurityReport::new(findings);
+    if let Ok(mut c) = st.security_cache.lock() { c.insert(key, (std::time::Instant::now(), r.clone())); }
+    Ok(r)
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SecurityFixForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub check: String,
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub all: String,
+    #[serde(default)] pub confirm: String,
+}
+
+/// Correction d'un constat de l'audit : le constat est recalculé (jamais le cache) et l'objet visé doit
+/// encore y figurer ; « tous » ne vise que les objets listés par ce nouveau calcul.
+async fn security_fix(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<SecurityFixForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "security_fix") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "security_fix", Permission::FixSecurity) { return r; }
+    let report = match security_report_cached(&st, &w.ctx, true).await {
+        Ok(r) => r, Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e),
+    };
+    let Some(finding) = report.find(&f.check).cloned() else {
+        return page(StatusCode::NOT_FOUND, &w.session.csrf, "Introuvable", "Contrôle inconnu.");
+    };
+    let Some(fix) = finding.fix else {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Ce constat n'a pas de correction automatique.");
+    };
+    let all = f.all == "1";
+    let targets: Vec<ad_core::security_audit::SecItem> = if all {
+        if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+        finding.items.clone()
+    } else {
+        if fix.destructive() { if let Err(r) = require_confirm(&w, &f.confirm) { return r; } }
+        match finding.items.iter().find(|i| i.dn.eq_ignore_ascii_case(&f.dn)) {
+            Some(i) => vec![i.clone()],
+            None => {
+                audit_result(&st, "security_fix_denied_target", &w.session.username, &w.ctx.domain, &format!("{} : {}", f.check, f.dn));
+                return page(StatusCode::CONFLICT, &w.session.csrf, "Refusé", "Cet objet ne figure plus dans le constat (déjà corrigé ?).");
+            }
+        }
+    };
+    if targets.is_empty() { return redirect("/security"); }
+    let summary = format!("{} [{}] : {} objet(s)", finding.title, fix.label(), targets.len());
+    if let Err(r) = audit_required(&st, &w.session.csrf, "security_fix_attempt", &w.session.username, &w.ctx.domain, &summary) { return r; }
+    let (mut ok, mut failed) = (0usize, Vec::new());
+    for t in &targets {
+        let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), t.dn.clone());
+        match run_blocking(move || dir.security_fix(&c2, fix, &dn)).await {
+            Ok(()) => { ok += 1; audit_net(&st, "security_fix_ok", &w.session.username, &w.ctx.domain, &format!("{} : {}", f.check, t.dn), None, Some(true)); }
+            Err(e) => {
+                audit_net(&st, "security_fix_fail", &w.session.username, &w.ctx.domain, &format!("{} : {} : {e}", f.check, t.dn), None, Some(false));
+                failed.push(format!("{} ({e})", t.label));
+            }
+        }
+    }
+    if let Ok(mut c) = st.security_cache.lock() { c.remove(&w.ctx.domain.to_ascii_lowercase()); }
+    if let Ok(mut c) = st.stats_cache.lock() { c.remove(&w.ctx.domain.to_ascii_lowercase()); }
+    if failed.is_empty() {
+        note_action("ok", &format!("{} : {ok} objet(s) corrigé(s).", fix.label()));
+    } else {
+        note_action("warn", &format!("{} : {ok} corrigé(s), {} échec(s) : {}", fix.label(), failed.len(), failed.join(", ")));
+    }
+    redirect(&format!("/security#{}", f.check))
 }
 
 /// Page `/setup/https` : assistant HTTPS en 3 étapes (générer CSR → importer cert → activer).
@@ -2811,6 +3047,8 @@ async fn update_page(State(st): State<AppState>, headers: header::HeaderMap, Que
         pubkey_set: !st.config.update_pubkey.trim().is_empty(),
         release: &release, newer: !newer.is_empty(), newer_releases: &newer,
         state: &state, has_previous, exe: exe.as_deref(), check_hours: st.config.update_check_hours,
+        progress: st.update_progress.lock().ok().map(|p| p.clone()).filter(|p| p.step > 0),
+        current_is_pending: state.pending.as_ref().is_some_and(|p| p.kind == "install" && p.to == CURRENT_VERSION),
     }))
 }
 
@@ -2822,31 +3060,57 @@ async fn update_download(State(st): State<AppState>, headers: header::HeaderMap,
         Err(m) => return page(StatusCode::CONFLICT, &w.session.csrf, "Mise à jour impossible",
             &format!("AD_UPDATE_PUBKEY non configurée ou invalide ({m}) : aucune installation sans vérification de signature.")),
     };
-    let st2 = st.clone();
-    let by = w.session.username.clone();
-    let res = audited(&st, &w, "update_download", &format!("depuis {CURRENT_VERSION}"), move || {
-        let fail = |m: String| AdError::Directory(m);
-        let rel = fetch_release(&st2).map_err(fail)?;
-        let (Some(mu), Some(su), Some(bu)) = (rel.manifest_url.clone(), rel.signature_url.clone(), rel.binary_url.clone()) else {
-            return Err(fail(format!("release {} incomplète : {}, {} et {} attendus", rel.tag, rel.binary_name,
-                ad_core::update::MANIFEST_ASSET, ad_core::update::SIGNATURE_ASSET)));
-        };
-        let raw = "application/octet-stream";
-        let manifest = st2.fetcher.get(&mu, raw, ad_core::update::MAX_MANIFEST_SIZE).map_err(fail)?;
-        let sig = st2.fetcher.get(&su, raw, 1024).map_err(fail)?;
-        let (m, v) = ad_core::update::verify_manifest_any(&manifest, &sig, &keys, current_version()).map_err(fail)?;
-        if rel.version != Some(v) { return Err(fail(format!("le manifeste annonce {v}, la release est {}", rel.tag))); }
-        let binary = st2.fetcher.get(&bu, raw, m.size).map_err(fail)?;
-        st2.updates.stage(&binary, &m, &by)?;
-        Ok(m.version)
-    }).await;
-    match res {
-        Ok(_) => redirect("/update"),
-        Err(r) => {
-            if let Ok(mut s) = st.updates.state() { s.last_result = "Dernier téléchargement refusé : voir le journal d'audit.".into(); let _ = st.updates.save_state(&s); }
-            r
-        }
+    {
+        let Ok(mut p) = st.update_progress.lock() else { return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", "État de téléchargement indisponible.") };
+        if p.running { return page(StatusCode::CONFLICT, &w.session.csrf, "Refusé", "Un téléchargement est déjà en cours."); }
+        *p = crate::updater::UpdateProgress { step: 1, running: true, ..Default::default() };
     }
+    let detail = format!("depuis {CURRENT_VERSION}");
+    if let Err(r) = audit_required(&st, &w.session.csrf, "update_download_attempt", &w.session.username, &w.ctx.domain, &detail) {
+        if let Ok(mut p) = st.update_progress.lock() { p.running = false; }
+        return r;
+    }
+    // Téléchargement en tâche de fond : la page /update affiche l'avancement et se rafraîchit seule.
+    let (st2, by, domain) = (st.clone(), w.session.username.clone(), w.ctx.domain.clone());
+    tokio::spawn(async move {
+        let st3 = st2.clone();
+        let by2 = by.clone();
+        let res = tokio::task::spawn_blocking(move || -> std::result::Result<String, String> {
+            let set = |f: &dyn Fn(&mut crate::updater::UpdateProgress)| if let Ok(mut p) = st3.update_progress.lock() { f(&mut p) };
+            let rel = fetch_release(&st3)?;
+            let (Some(mu), Some(su), Some(bu)) = (rel.manifest_url.clone(), rel.signature_url.clone(), rel.binary_url.clone()) else {
+                return Err(format!("release {} incomplète : {}, {} et {} attendus", rel.tag, rel.binary_name,
+                    ad_core::update::MANIFEST_ASSET, ad_core::update::SIGNATURE_ASSET));
+            };
+            set(&|p| { p.step = 2; p.version = rel.tag.clone(); });
+            let raw = "application/octet-stream";
+            let manifest = st3.fetcher.get(&mu, raw, ad_core::update::MAX_MANIFEST_SIZE)?;
+            let sig = st3.fetcher.get(&su, raw, 1024)?;
+            let (m, v) = ad_core::update::verify_manifest_any(&manifest, &sig, &keys, current_version())?;
+            if rel.version != Some(v) { return Err(format!("le manifeste annonce {v}, la release est {}", rel.tag)); }
+            set(&|p| { p.step = 3; p.total = Some(m.size); p.done = 0; });
+            let progress_st = st3.clone();
+            let binary = st3.fetcher.get_progress(&bu, raw, m.size, &move |done, _| {
+                if let Ok(mut p) = progress_st.update_progress.lock() { p.done = done; }
+            })?;
+            set(&|p| p.step = 4);
+            st3.updates.stage(&binary, &m, &by2).map_err(|e| e.to_string())?;
+            Ok(m.version)
+        }).await.unwrap_or_else(|e| Err(e.to_string()));
+        match res {
+            Ok(v) => {
+                if let Ok(mut p) = st2.update_progress.lock() { p.step = 5; p.running = false; }
+                audit_result(&st2, "update_download_ok", &by, &domain, &format!("{v} prête à installer"));
+            }
+            Err(e) => {
+                if let Ok(mut p) = st2.update_progress.lock() { p.running = false; p.error = Some(e.clone()); }
+                if let Ok(mut s) = st2.updates.state() { s.last_result = format!("Téléchargement refusé : {e}"); let _ = st2.updates.save_state(&s); }
+                audit_result(&st2, "update_download_fail", &by, &domain, &e);
+            }
+        }
+    });
+    note_action("ok", "Téléchargement lancé : l'avancement s'affiche ci-dessous.");
+    redirect("/update")
 }
 
 async fn update_apply(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ConfirmForm>) -> Response {
@@ -3205,6 +3469,9 @@ mod tests {
             hooks: Arc::new(FakeHooks::new(dir)),
             release_cache: Arc::new(std::sync::Mutex::new(None)),
             favorites: Arc::new(ad_core::favorites::FavoriteStore::new(dir).unwrap()),
+            stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            update_progress: Arc::new(std::sync::Mutex::new(Default::default())),
+            security_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             started: std::time::Instant::now(),
         };
         (state, mock)
@@ -3567,7 +3834,8 @@ mod tests {
         let operator = session_cookie(&st, Role::Operator);
         let (s, page) = get_body(&app, "/dashboard", &operator).await;
         assert_eq!(s, StatusCode::OK);
-        assert!(page.contains("3 utilisateurs") && page.contains("3 groupes") && page.contains("2 ordinateurs"), "{page}");
+        let tile = |n: u32, label: &str| format!(r#"<span class="kpi-n">{n}</span><span class="kpi-l">{label}</span>"#);
+        assert!(page.contains(&tile(3, "Utilisateurs")) && page.contains(&tile(3, "Groupes")) && page.contains(&tile(2, "Ordinateurs")), "{page}");
         for p in ["/users?page=1", "/users?page=abc", "/users?page=0", "/users?page=99&filter=jean"] {
             assert_eq!(status(&app, p, &operator).await, StatusCode::OK, "{p}");
         }
@@ -4360,6 +4628,17 @@ mod tests {
         (st, gh, hooks)
     }
 
+    /// Lance le téléchargement (réponse 303 immédiate) et attend la fin de la tâche de fond.
+    async fn download(app: &Router, st: &AppState, cookie: &str) -> std::result::Result<(), String> {
+        assert_eq!(post(app, st, "/update/download", cookie, &[], None).await.status(), StatusCode::SEE_OTHER);
+        for _ in 0..300 {
+            let p = st.update_progress.lock().unwrap().clone();
+            if !p.running { return match p.error { Some(e) => Err(e), None => Ok(()) }; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("téléchargement sans fin");
+    }
+
     #[tokio::test]
     async fn update_full_cycle_install_restart_and_rollback() {
         let dir = tempfile::tempdir().unwrap();
@@ -4375,8 +4654,12 @@ mod tests {
         let (code, body) = get_body(&app, "/update", &admin).await;
         assert_eq!(code, StatusCode::OK);
         assert!(body.contains("nouvelle version disponible") && body.contains("configurée") && body.contains("Notes &lt;b&gt;gras"), "{body}");
-        assert_eq!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        download(&app, &st, &admin).await.unwrap();
         assert_eq!(st.updates.state().unwrap().staged.unwrap().version, "99.0.0");
+        let p = st.update_progress.lock().unwrap().clone();
+        assert_eq!((p.step, p.percent(), p.done, p.total), (5, 100, b"nouveau-binaire".len(), Some(b"nouveau-binaire".len())));
+        let (_, page) = get_body(&app, "/update", &admin).await;
+        assert!(page.contains("Prête à installer : 99.0.0") && !page.contains("http-equiv=\"refresh\""), "plus d'actualisation une fois prêt");
         assert_eq!(post(&app, &st, "/update/apply", &admin, &[], None).await.status(), StatusCode::BAD_REQUEST, "confirmation exigée");
         let r = post(&app, &st, "/update/apply", &admin, &[("confirm", "1")], None).await;
         assert_eq!(r.status(), StatusCode::OK);
@@ -4528,22 +4811,26 @@ mod tests {
         let admin = session_cookie(&st, Role::Admin);
         // Manifeste modifié après signature.
         publish(&gh, &key, "99.0.0", b"bin", true);
-        assert_ne!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(download(&app, &st, &admin).await.unwrap_err().contains("INVALIDE"));
         assert!(st.updates.state().unwrap().staged.is_none());
         // Signé par une autre clé.
         publish(&gh, &keypair(), "99.0.0", b"bin", false);
-        assert_ne!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(download(&app, &st, &admin).await.is_err());
         // Version plus ancienne, correctement signée : refusée.
         publish(&gh, &key, "0.1.0", b"bin", false);
-        assert_ne!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(download(&app, &st, &admin).await.unwrap_err().contains("postérieure"));
         // Binaire remplacé sur GitHub sans nouveau manifeste.
         publish(&gh, &key, "99.0.0", b"bin", false);
         gh.files.lock().unwrap().insert(format!("{API}/releases/assets/1"), b"pirate".to_vec());
-        assert_ne!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(download(&app, &st, &admin).await.is_err());
         assert!(st.updates.state().unwrap().staged.is_none());
+        let (_, page) = get_body(&app, "/update", &admin).await;
+        assert!(page.contains("Téléchargement interrompu"));
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(log.contains("update_download_fail"));
         // Auto-test en échec : rien n'est remplacé.
         publish(&gh, &key, "99.0.0", b"bin", false);
-        assert_eq!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
+        download(&app, &st, &admin).await.unwrap();
         hooks.self_test_ok.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_ne!(post(&app, &st, "/update/apply", &admin, &[("confirm", "1")], None).await.status(), StatusCode::OK);
         assert_eq!(std::fs::read(&hooks.exe).unwrap(), b"binaire-actuel");
@@ -4660,7 +4947,7 @@ mod tests {
         let (_, page) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode(JEAN)), &reader).await;
         assert!(page.contains("★ Favori"));
         let (_, dash) = get_body(&app, "/dashboard", &reader).await;
-        assert!(dash.contains("<h2>Favoris</h2>") && dash.contains("Jean Dupont"));
+        assert!(dash.contains("★ Favoris") && dash.contains(">👤 Jean Dupont</a>"));
         // Groupe, puis refus hors domaine, type inconnu et sans CSRF.
         let direction = "CN=Direction,CN=Users,DC=selest,DC=local";
         assert_eq!(post(&app, &st, "/favorites/toggle", &reader, &[("dn", direction), ("kind", "group"), ("label", "Direction")], None).await.status(), StatusCode::SEE_OTHER);
@@ -4672,6 +4959,120 @@ mod tests {
         // Retrait.
         post(&app, &st, "/favorites/toggle", &reader, &[("dn", JEAN), ("kind", "user")], None).await;
         assert!(!get_body(&app, "/dashboard", &reader).await.1.contains("Jean Dupont"));
+    }
+
+    #[tokio::test]
+    async fn flash_message_follows_a_successful_action_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        assert_eq!(post(&app, &st, "/users/disable", &operator, &[("dn", JEAN)], None).await.status(), StatusCode::SEE_OTHER);
+        let (_, page) = get_body(&app, "/users", &operator).await;
+        assert!(page.contains(r#"<div class="flash ok" role="status">"#) && page.contains("Compte désactivé."), "message affiché");
+        let (_, again) = get_body(&app, "/users", &operator).await;
+        assert!(!again.contains("Compte désactivé."), "une seule fois");
+        // Une action refusée ne produit pas de message de succès.
+        let r = post(&app, &st, "/users/disable", &operator, &[("dn", "CN=X,DC=autre,DC=local")], None).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(!get_body(&app, "/users", &operator).await.1.contains("flash ok"));
+    }
+
+    #[tokio::test]
+    async fn theme_cookie_and_local_redirect_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let r = post(&app, &st, "/theme", &reader, &[("theme", "dark"), ("back", "/users")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(r.headers()[header::LOCATION], "/users");
+        assert!(r.headers()[header::SET_COOKIE].to_str().unwrap().starts_with("adweb_theme=dark;"));
+        for evil in ["//evil.example", "https://evil.example", "/\\evil"] {
+            let r = post(&app, &st, "/theme", &reader, &[("theme", "dark"), ("back", evil)], None).await;
+            assert_eq!(r.headers()[header::LOCATION], "/dashboard", "{evil}");
+        }
+        let req = HttpRequest::builder().uri("/users").header(header::COOKIE, format!("{reader}; adweb_theme=dark")).body(Body::empty()).unwrap();
+        let body = body_of(app.clone().oneshot(req).await.unwrap()).await;
+        assert!(body.contains(r#"<html lang="fr" data-theme="dark">"#));
+        assert_eq!(post(&app, &st, "/theme", &reader, &[("theme", "dark")], Some("faux")).await.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn navigation_is_filtered_by_role_and_login_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let admin = session_cookie(&st, Role::Admin);
+        let (_, r) = get_body(&app, "/users", &reader).await;
+        assert!(r.contains(r#"href="/users""#) && !r.contains(r#"href="/security""#) && !r.contains(r#"href="/templates""#));
+        assert!(r.contains("Lecture seule") && r.contains("🌐 selest.local"));
+        let (_, a) = get_body(&app, "/users", &admin).await;
+        assert!(a.contains(r#"href="/security""#) && a.contains(r#"href="/diagnostic""#) && a.contains("role admin"));
+        let (_, login) = get_body(&app, "/login", "").await;
+        assert!(login.contains("login-wrap") && !login.contains("class=\"sidebar\""));
+    }
+
+    #[tokio::test]
+    async fn account_reports_page_and_csv() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let (code, index) = get_body(&app, "/reports/accounts", &reader).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(index.contains("kind=pwd-never-expires") && index.contains("Comptes verrouillés"));
+        let (_, locked) = get_body(&app, "/reports/accounts?kind=locked", &reader).await;
+        assert!(locked.contains("Marie Martin") && !locked.contains("Jean Dupont"));
+        let (_, never) = get_body(&app, "/reports/accounts?kind=pwd-never-expires", &reader).await;
+        assert!(never.contains("svc_backup"));
+        let (code, csv) = get_body(&app, "/reports/accounts?kind=disabled&format=csv", &reader).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(csv.trim_start_matches('\u{feff}').starts_with("dn,compte,nom") && csv.contains("mmartin"));
+        assert_eq!(status(&app, "/reports/accounts?kind=bidon", &reader).await, StatusCode::BAD_REQUEST);
+        assert_eq!(status(&app, "/reports/accounts?kind=inactive&days=0", &reader).await, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn security_audit_page_and_server_side_checked_fixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(status(&app, "/security", &operator).await, StatusCode::FORBIDDEN);
+        let (code, page) = get_body(&app, "/security", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(page.contains("Tout utilisateur peut joindre 10 machine(s)") && page.contains("Passer le quota à 0"));
+        assert!(page.contains("Contrôles non vérifiés") && page.contains("LAPS"), "contrôle en échec jamais compté conforme");
+        // Correction simple : l'objet doit figurer dans le constat recalculé.
+        let base = "DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/security/fix", &operator, &[("check", "machine_quota"), ("dn", base)], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "machine_quota"), ("dn", "OU=Autre,DC=selest,DC=local")], None).await.status(), StatusCode::CONFLICT);
+        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "inconnu"), ("dn", base)], None).await.status(), StatusCode::NOT_FOUND);
+        let r = post(&app, &st, "/security/fix", &admin, &[("check", "machine_quota"), ("dn", base)], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let (_, page) = get_body(&app, "/security", &admin).await;
+        assert!(page.contains("Passer le quota à 0 : 1 objet(s) corrigé(s).") && !page.contains("joindre 10 machine(s)"), "message puis constat refermé (cache invalidé)");
+        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "machine_quota"), ("dn", base)], None).await.status(), StatusCode::CONFLICT, "plus rien à corriger");
+        // Correction destructive : confirmation exigée, puis correction de masse.
+        for name in ["Vide-A", "Vide-B"] {
+            post(&app, &st, "/groups/create", &admin, &[("name", name), ("ou", "CN=Users,DC=selest,DC=local")], None).await;
+        }
+        let ga = "CN=Vide-A,CN=Users,DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "empty_groups"), ("dn", ga)], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "empty_groups"), ("all", "1")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "empty_groups"), ("all", "1"), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        let groups = st.directory.list_groups(&ctx_of(&st, &admin), 50).unwrap();
+        assert!(groups.iter().all(|g| !g.name.starts_with("Vide-")) && groups.iter().any(|g| g.name == "Domain Admins"), "groupes privilégiés jamais supprimés");
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(log.contains("security_fix_attempt") && log.contains("security_fix_ok") && log.contains("security_fix_denied_target"));
+        // Le tableau de bord reprend la note de cet audit.
+        let report = st.security_cache.lock().unwrap().get("selest.local").map(|x| x.1.score);
+        let (_, dash) = get_body(&app, "/dashboard", &admin).await;
+        let score = st.security_cache.lock().unwrap().get("selest.local").map(|x| x.1.score).or(report).unwrap();
+        assert!(dash.contains(&format!("Note de sécurité {score} sur 100")));
     }
 
     #[tokio::test]

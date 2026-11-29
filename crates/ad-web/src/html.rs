@@ -10,32 +10,64 @@ const CSS: &str = include_str!("../static/app.css");
 /// Version du binaire, affichée en pied de page et sur le tableau de bord.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Sections de navigation : (libellé, [(URL, libellé)]). L'état actif est posé via `aria-current`.
-const NAV_GROUPS: &[(&str, &[(&str, &str)])] = &[
-    ("Consultation", &[
-        ("/dashboard", "Tableau de bord"), ("/users", "Utilisateurs"), ("/groups", "Groupes"),
-        ("/computers", "Ordinateurs"), ("/ous", "OU"), ("/gpo", "GPO"),
-        ("/alerts", "Alertes"), ("/bitlocker", "BitLocker"), ("/templates", "Modèles"),
+/// Contexte de la page en cours (compte, domaine, rôle, thème, message) : posé par un middleware pour
+/// chaque requête (`PAGE.scope`), lu par la mise en page. Hors requête (tests unitaires) : valeurs vides.
+#[derive(Clone, Debug, Default)]
+pub struct PageCtx {
+    /// Vide = pas de session complète (connexion, MFA) : mise en page sans navigation.
+    pub user: String,
+    pub domain: String,
+    /// 0 = lecture seule, 1 = Operator, 2 = Admin.
+    pub rank: u8,
+    /// `auto` | `light` | `dark`.
+    pub theme: String,
+    /// Message de confirmation de l'action précédente : (niveau, texte).
+    pub flash: Option<(String, String)>,
+}
+
+tokio::task_local! {
+    pub static PAGE: PageCtx;
+}
+
+fn page_ctx() -> PageCtx { PAGE.try_with(Clone::clone).unwrap_or_default() }
+
+/// Sections de navigation : (titre, [(URL, libellé, icône, rang minimal)]). Une entrée n'apparaît
+/// qu'aux rôles qui peuvent l'ouvrir ; l'état actif est posé via `aria-current`.
+const NAV_GROUPS: &[(&str, &[(&str, &str, &str, u8)])] = &[
+    ("Pilotage", &[
+        ("/dashboard", "Tableau de bord", "📊", 0), ("/search", "Recherche", "🔎", 0),
+        ("/reports/accounts", "Rapports de comptes", "📋", 0), ("/alerts", "Alertes", "🔔", 0),
     ]),
-    ("Comptes & journal", &[
-        ("/verrouilles", "Verrouillés"), ("/laps", "LAPS"), ("/corbeille", "Corbeille"),
-        ("/partages", "Partages"), ("/partages/domaine", "Partages AD"), ("/rapports", "Rapports"), ("/search", "Recherche"),
-        ("/audit", "Audit"), ("/history", "Changements"),
+    ("Annuaire", &[
+        ("/users", "Utilisateurs", "👤", 0), ("/groups", "Groupes", "👥", 0), ("/computers", "Ordinateurs", "💻", 0),
+        ("/ous", "Unités d'organisation", "📁", 0), ("/gpo", "Stratégies (GPO)", "📜", 0), ("/templates", "Modèles de comptes", "🧩", 1),
     ]),
-    ("Configuration", &[
-        ("/domains", "Domaines"), ("/security", "Sécurité"), ("/password-policy", "Stratégie mdp"), ("/password-audit", "Audit mdp"), ("/m365", "M365"),
-        ("/setup/https", "Configuration HTTPS"), ("/update", "Mise à jour"), ("/diagnostic", "Diagnostic"),
+    ("Comptes", &[
+        ("/verrouilles", "Comptes verrouillés", "🔒", 0), ("/corbeille", "Corbeille AD", "🗑️", 0),
+        ("/users/offboard/reports", "Départs", "🚪", 1), ("/laps", "LAPS", "🔑", 2), ("/bitlocker", "BitLocker", "🔐", 2),
+    ]),
+    ("Partages & M365", &[
+        ("/partages", "Partages du serveur", "🗂️", 0), ("/partages/domaine", "Partages publiés", "🗄️", 1), ("/m365", "Microsoft 365", "☁️", 2),
+    ]),
+    ("Sécurité", &[
+        ("/security", "Sécurité", "🛡️", 2), ("/password-audit", "Audit des mots de passe", "🔍", 2),
+        ("/password-policy", "Stratégie de mot de passe", "📏", 2), ("/history", "Journal des changements", "🕰️", 2),
+        ("/audit", "Journal d'audit", "📒", 2), ("/rapports", "Exports", "📤", 2),
+    ]),
+    ("Administration", &[
+        ("/domains", "Domaines", "🌐", 0), ("/diagnostic", "Diagnostic", "🩺", 2), ("/update", "Mise à jour", "⬆️", 2),
+        ("/setup/https", "Configuration HTTPS", "🔏", 2),
     ]),
 ];
 
-fn nav_html(active: &str) -> String {
-    NAV_GROUPS.iter().map(|(label, links)| {
-        let items: String = links.iter().map(|(href, text)| {
+fn nav_html(active: &str, rank: u8) -> String {
+    NAV_GROUPS.iter().filter_map(|(label, links)| {
+        let items: String = links.iter().filter(|l| l.3 <= rank).map(|(href, text, ico, _)| {
             let cur = if *href == active { " aria-current=\"page\"" } else { "" };
-            format!("<a href=\"{href}\"{cur}>{text}</a>", href = e(href), cur = cur, text = e(text))
+            format!("<a href=\"{href}\"{cur}><span class=\"nav-ico\" aria-hidden=\"true\">{ico}</span>{text}</a>",
+                href = e(href), cur = cur, ico = ico, text = e(text))
         }).collect();
-        format!("<div class=\"nav-group\"><span class=\"nav-title\">{l}</span>{items}</div>",
-            l = e(label), items = items)
+        (!items.is_empty()).then(|| format!("<div class=\"nav-group\"><span class=\"nav-title\">{l}</span>{items}</div>", l = e(label), items = items))
     }).collect()
 }
 
@@ -43,33 +75,56 @@ pub fn layout(title: &str, csrf: &str, body: &str) -> String {
     layout_at("", title, csrf, body)
 }
 
-/// `path` = chemin de la route active (pour l'état `aria-current` de la navbar).
+const HEAD: &str = "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<meta name=\"color-scheme\" content=\"light dark\"><meta name=\"theme-color\" content=\"#0f1f38\">\
+<meta name=\"description\" content=\"Interface d'administration Active Directory\"><link rel=\"stylesheet\" href=\"/static/app.css\">";
+
+fn flash_html(flash: &Option<(String, String)>) -> String {
+    flash.as_ref().map(|(lvl, msg)| {
+        let lvl = match lvl.as_str() { "warn" => "warn", "bad" => "bad", _ => "ok" };
+        let ico = match lvl { "warn" => "⚠️", "bad" => "⛔", _ => "✅" };
+        format!("<div class=\"flash {lvl}\" role=\"status\"><span aria-hidden=\"true\">{ico}</span><span>{}</span></div>", e(msg))
+    }).unwrap_or_default()
+}
+
+/// `path` = chemin de la route active (pour l'état `aria-current` de la navigation).
 pub fn layout_at(path: &str, title: &str, csrf: &str, body: &str) -> String {
-    let head = "<!doctype html>\n<html lang=\"fr\"><head><meta charset=\"utf-8\">\
-<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-<meta name=\"color-scheme\" content=\"light dark\"><meta name=\"theme-color\" content=\"#10233f\">\
-<meta name=\"description\" content=\"Interface d'administration Active Directory - portage Rust.\">\
-<title>";
-    let mid = "</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head>\
-<body><a class=\"skip-link\" href=\"#main\">Aller au contenu</a>\
-<header><a class=\"brand\" href=\"/dashboard\">AD Web <span>Rust</span></a>\
-<nav aria-label=\"Navigation principale\">";
-    let tail = "</nav>\
-<form method=\"post\" action=\"/logout\" class=\"logout\"><input type=\"hidden\" name=\"csrf_token\" value=\"";
-    let tail2 = "\"><button>Déconnexion</button></form>\
-</header><main id=\"main\"><h1>";
-    let tail3 = "</h1>";
-    let tail4 = "</main><footer>Interface Active Directory - portage Rust v";
-    let tail5 = " · <a href=\"/api/health\">État du service</a></footer></body></html>";
-    let mut out = String::new();
-    out.push_str(head); out.push_str(&e(title));
-    out.push_str(mid); out.push_str(&nav_html(path));
-    out.push_str(tail); out.push_str(&e(csrf));
-    out.push_str(tail2); out.push_str(&e(title));
-    out.push_str(tail3); out.push_str(body);
-    out.push_str(tail4); out.push_str(VERSION);
-    out.push_str(tail5);
-    out
+    let ctx = page_ctx();
+    let theme = match ctx.theme.as_str() { "light" | "dark" => ctx.theme.as_str(), _ => "auto" };
+    let theme_attr = if theme == "auto" { String::new() } else { format!(" data-theme=\"{theme}\"") };
+    let title_e = e(title);
+    if ctx.user.is_empty() {
+        // Connexion / second facteur : écran centré, sans navigation ni information de session.
+        return format!("<!doctype html>\n<html lang=\"fr\"{theme_attr}><head>{HEAD}<title>{title_e} · AD Web</title></head>\
+<body><a class=\"skip-link\" href=\"#main\">Aller au contenu</a><div class=\"login-wrap\"><main id=\"main\">\
+<div class=\"brand\"><span class=\"brand-mark\" aria-hidden=\"true\">AD</span><span>AD Web<small>Administration Active Directory</small></span></div>\
+<h1 class=\"sr-only\">{title_e}</h1>{flash}{body}</main></div></body></html>",
+            flash = flash_html(&ctx.flash));
+    }
+    let role = match ctx.rank { 2 => "<span class=\"role admin\">Admin</span>", 1 => "<span class=\"role\">Operator</span>", _ => "<span class=\"role\">Lecture seule</span>" };
+    let back = if path.is_empty() { "/dashboard" } else { path };
+    let theme_btn = |value: &str, label: &str, title: &str| format!(
+        "<button name=\"theme\" value=\"{value}\" title=\"{title}\" aria-pressed=\"{p}\">{label}</button>",
+        p = if theme == value { "true" } else { "false" });
+    format!("<!doctype html>\n<html lang=\"fr\"{theme_attr}><head>{HEAD}<title>{title_e} · AD Web</title></head><body>\
+<a class=\"skip-link\" href=\"#main\">Aller au contenu</a>\
+<input type=\"checkbox\" id=\"nav-toggle\" class=\"nav-toggle\" aria-label=\"Afficher le menu\">\
+<div class=\"shell\"><aside class=\"sidebar\" aria-label=\"Navigation\">\
+<a class=\"brand\" href=\"/dashboard\"><span class=\"brand-mark\" aria-hidden=\"true\">AD</span><span>AD Web<small>Active Directory</small></span></a>\
+<nav aria-label=\"Navigation principale\">{nav}</nav>\
+<div class=\"side-foot\">v{ver} · <a href=\"/api/health\">état du service</a></div></aside>\
+<div class=\"main-col\"><header class=\"topbar\">\
+<label for=\"nav-toggle\" class=\"menu-btn\" title=\"Menu\">☰</label>\
+<form class=\"qsearch\" method=\"get\" action=\"/search\" role=\"search\"><input name=\"q\" placeholder=\"Rechercher un compte, un groupe, un poste…\" aria-label=\"Recherche rapide\"></form>\
+<div class=\"ctx\"><a class=\"chip\" href=\"/domains\" title=\"Domaine actif\">🌐 {domain}</a>{role}<span class=\"chip\" title=\"Compte connecté\">👤 {user}</span>\
+<form method=\"post\" action=\"/theme\" class=\"theme-switch\" aria-label=\"Thème\"><input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\"><input type=\"hidden\" name=\"back\" value=\"{back}\">{t_auto}{t_light}{t_dark}</form>\
+<form method=\"post\" action=\"/logout\" class=\"logout\"><input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\"><button class=\"btn secondary\">Déconnexion</button></form></div>\
+</header><main id=\"main\"><div class=\"page-head\"><h1>{title_e}</h1></div>{flash}{body}</main>\
+<footer>AD Web Rust v{ver} — interface d'administration Active Directory</footer></div></div>\
+<label for=\"nav-toggle\" class=\"nav-backdrop\" title=\"Fermer le menu\"></label></body></html>",
+        nav = nav_html(path, ctx.rank), ver = VERSION, domain = e(&ctx.domain), user = e(&ctx.user), csrf = e(csrf), back = e(back),
+        t_auto = theme_btn("auto", "Auto", "Suivre le système"), t_light = theme_btn("light", "☀", "Thème clair"),
+        t_dark = theme_btn("dark", "☾", "Thème sombre"), flash = flash_html(&ctx.flash))
 }
 
 pub fn login_page(csrf: &str, error: Option<&str>) -> String {
@@ -87,42 +142,157 @@ pub fn login_page(csrf: &str, error: Option<&str>) -> String {
     layout("Connexion", csrf, &body)
 }
 
-/// Les compteurs sont des libellés déjà formatés (`Count::label()` ou « n/d ») : jamais `len()` d'une liste tronquée.
-#[allow(clippy::too_many_arguments)]
-pub fn dashboard_page(csrf:&str, domain:&str, role:&str, users:&str, groups:&str, computers:&str, score:u8, audit:&[Value], update:Option<&str>, favorites:&[ad_core::favorites::Favorite]) -> String {
-    let rows: String = audit.iter().map(|v| format!("<li><time datetime=\"{ts}\">{ts}</time><code>{ev}</code><span>{detail}</span></li>",
-        ts = e(v.get("ts").and_then(Value::as_str).unwrap_or("")),
-        ev = e(v.get("event").and_then(Value::as_str).unwrap_or("?")),
-        detail = e(v.get("detail").and_then(Value::as_str).unwrap_or("")))).collect();
-    let meter_cls = if score >= 80 { "ok" } else if score >= 50 { "warn" } else { "bad" };
-    let rows_log = if rows.is_empty() {
-        r#"<div class="empty-state"><p>Journal vide.</p><p class="muted">Les écritures (connexions, déverrouillages, départs) apparaîtront ici.</p></div>"#.to_string()
-    } else { format!(r#"<ul class="log">{rows}</ul>"#, rows = rows) };
-    let notice = update.map(|v| format!(r#"<p class="alert" role="status">Mise à jour disponible : version {} (installée : {VERSION}). <a href="/update">Voir et installer</a></p>"#, e(v))).unwrap_or_default();
-    let favs = if favorites.is_empty() { String::new() } else {
-        let items: String = favorites.iter().map(|f| format!("<li><a href=\"{}\">{}</a> <span class=\"muted\">{}</span></li>",
-            e(&f.href()), e(if f.label.is_empty() { &f.dn } else { &f.label }), if f.kind == "group" { "groupe" } else { "compte" })).collect();
-        format!(r#"<div class="card"><h2>Favoris</h2><ul>{items}</ul></div>"#)
-    };
-    let body = notice + &favs + &format!(r#"<div class="grid">
-<div class="card"><div class="card-header"><h2 class="card-title">Domaine actif</h2></div>
-<dl class="props"><dt>Domaine</dt><dd>{domain}</dd><dt>Rôle</dt><dd>{role}</dd></dl></div>
-<a class="kpi" href="/users"><span class="kpi-n">{users} utilisateurs</span><span class="kpi-l">Comptes</span></a>
-<a class="kpi" href="/groups"><span class="kpi-n">{groups} groupes</span><span class="kpi-l">Groupes</span></a>
-<a class="kpi" href="/computers"><span class="kpi-n">{computers} ordinateurs</span><span class="kpi-l">Postes</span></a>
-<div class="card"><div class="card-header"><h2 class="card-title">Sécurité</h2></div>
-<p class="score">{score}/100</p><span class="meter {meter_cls}" role="img" aria-label="Note de sécurité {score} sur 100"><span style="width:{score}%"></span></span>
-<a href="/security">Voir les constats</a></div>
-<div class="card"><div class="card-header"><h2 class="card-title">Version</h2></div>
-<p>{v}</p><p class="muted"><a href="/api/health">État du service</a></p></div></div>
-<form method="get" action="/search" class="search"><input name="q" placeholder="Rechercher (compte, groupe, machine…)" aria-label="Recherche"><button>Rechercher</button></form>
-<div class="card"><div class="card-header"><h2 class="card-title">Journal récent</h2></div>{log}</div>"#,
-        domain=e(domain), role=e(role), users=e(users), groups=e(groups), computers=e(computers),
-        score=score, meter_cls=meter_cls, log=rows_log, v=VERSION);
-    layout_at("/dashboard", "Tableau de bord", csrf, &body)
+/// Données du tableau de bord (toutes facultatives : une source indisponible n'empêche pas l'affichage).
+pub struct DashboardView<'a> {
+    pub domain: &'a str,
+    pub stats: Option<&'a ad_core::models::AccountStats>,
+    pub stats_error: Option<&'a str>,
+    pub score: Option<u8>,
+    pub audit: &'a [Value],
+    pub admin: bool,
+    pub writer: bool,
+    pub update: Option<String>,
+    pub last_pw_audit: Option<ad_core::password_audit::AuditReport>,
+    pub snapshot_today: Option<bool>,
+    pub favorites: Vec<ad_core::favorites::Favorite>,
 }
 
-/// Liens précédent/suivant ; `base` contient déjà `?` + paramètres éventuels (se termine par `?` ou `&`).
+fn report_url(kind: &str) -> String { format!("/reports/accounts?kind={kind}") }
+
+/// Jauge circulaire SVG (attributs de présentation uniquement : compatible CSP sans style en ligne).
+fn gauge_svg(score: u8) -> String {
+    let c = 2.0 * std::f64::consts::PI * 42.0;
+    let len = c * f64::from(score.min(100)) / 100.0;
+    let cls = if score >= 80 { "g-ok" } else if score >= 50 { "g-warn" } else { "g-bad" };
+    format!(r#"<svg width="112" height="112" viewBox="0 0 112 112" role="img" aria-label="Note de sécurité {score} sur 100"><circle class="g-track" cx="56" cy="56" r="42" fill="none" stroke-width="11"/><circle class="{cls}" cx="56" cy="56" r="42" fill="none" stroke-width="11" stroke-linecap="round" stroke-dasharray="{len:.1} {c:.1}" transform="rotate(-90 56 56)"/><text x="56" y="62" text-anchor="middle" font-size="24">{score}</text></svg>"#)
+}
+
+/// Barre horizontale SVG : `part` sur `total`.
+fn bar_svg(part: usize, total: usize, class: &str) -> String {
+    let pct = if total == 0 { 0.0 } else { (part as f64 * 100.0 / total as f64).min(100.0) };
+    format!(r#"<svg viewBox="0 0 100 12" preserveAspectRatio="none" aria-hidden="true"><rect class="b-track" width="100" height="12" rx="6"/><rect class="{class}" width="{pct:.1}" height="12" rx="6"/></svg>"#)
+}
+
+pub fn dashboard_page(csrf:&str, v:&DashboardView) -> String {
+    let n = |x: usize| x.to_string();
+    let notice = v.update.as_ref().map(|ver| format!(r#"<div class="flash warn" role="status"><span aria-hidden="true">⬆️</span><span>Mise à jour disponible : version {} (installée : {VERSION}). <a href="/update">Voir et installer</a></span></div>"#, e(ver))).unwrap_or_default();
+    let (kpis, bars, todo_dir) = match v.stats {
+        None => (format!("<div class=\"alert error\">Statistiques indisponibles : {}</div>", e(v.stats_error.unwrap_or("annuaire injoignable"))), String::new(), String::new()),
+        Some(s) => {
+            let tile = |href: &str, value: usize, label: &str, sub: &str, cls: &str| format!(
+                r#"<a class="kpi {cls}" href="{href}"><span class="kpi-n">{value}</span><span class="kpi-l">{label}</span><span class="kpi-s">{sub}</span></a>"#,
+                href = e(href), label = e(label), sub = e(sub));
+            let warn_if = |x: usize, cls: &'static str| if x > 0 { cls } else { "" };
+            let kpis = format!("<div class=\"kpis\">{}{}{}{}{}{}{}{}</div>{}",
+                tile("/users", s.users_total, "Utilisateurs", &format!("{} actifs", s.users_enabled), ""),
+                tile(&report_url("disabled"), s.users_disabled, "Désactivés", "comptes personnes", ""),
+                tile(&report_url("locked"), s.users_locked, "Verrouillés", "à vérifier", warn_if(s.users_locked, "bad")),
+                tile(&report_url("expiring"), s.users_expiring, "Expirent sous 30 j", "comptes actifs", warn_if(s.users_expiring, "warn")),
+                tile(&report_url("inactive"), s.users_inactive, "Inactifs 90 j", "comptes actifs", warn_if(s.users_inactive, "warn")),
+                tile("/groups", s.groups_total, "Groupes", &format!("{} vides", s.groups_empty), ""),
+                tile("/computers", s.computers_total, "Ordinateurs", &format!("{} inactifs 90 j", s.computers_inactive), ""),
+                tile("/ous", s.ous_total, "Unités d'organisation", "structure", ""),
+                if s.truncated { TRUNC_NOTE } else { "" });
+            let row = |label: &str, x: usize, class: &str, href: String| format!(
+                r#"<li><a href="{href}">{label}</a>{bar}<span class="n">{x}</span></li>"#, href = e(&href), label = e(label), bar = bar_svg(x, s.users_total, class));
+            let bars = format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Répartition des comptes</h2><span class="muted">{total} comptes personnes</span></div><ul class="bars">{}{}{}{}{}{}</ul></div>"#,
+                row("Actifs", s.users_enabled, "b-1", "/users".into()), row("Désactivés", s.users_disabled, "b-2", report_url("disabled")),
+                row("Inactifs 90 j", s.users_inactive, "b-3", report_url("inactive")), row("Jamais connectés", s.users_never_logged, "b-3", report_url("never-logged")),
+                row("Mot de passe permanent", s.users_pwd_never_expires, "b-3", report_url("pwd-never-expires")),
+                row("Privilégiés", s.users_privileged, "b-4", report_url("privileged")), total = s.users_total);
+            let item = |x: usize, label: &str, href: String, bad: bool| {
+                let cls = if x == 0 { "ok" } else if bad { "bad" } else { "warn" };
+                format!(r#"<li><span class="n {cls}">{x}</span><a href="{href}">{label}</a></li>"#, href = e(&href), label = e(label))
+            };
+            let todo = format!("{}{}{}{}",
+                item(s.users_locked, "comptes verrouillés", "/verrouilles".into(), true),
+                item(s.users_expiring, "comptes expirant sous 30 jours", report_url("expiring"), false),
+                item(s.users_inactive, "comptes actifs inactifs depuis 90 jours", report_url("inactive"), false),
+                item(s.users_pwd_never_expires, "mots de passe qui n'expirent jamais", report_url("pwd-never-expires"), false));
+            (kpis, bars, todo)
+        }
+    };
+    let mut todo_admin = String::new();
+    if v.admin {
+        todo_admin.push_str(&match &v.last_pw_audit {
+            Some(a) => format!(r#"<li><span class="n {cls}">{n}</span><a href="/password-audit/report?id={id}">constats ouverts au dernier audit des mots de passe (note {score}/100)</a></li>"#,
+                cls = if a.open_findings() == 0 { "ok" } else if a.score < 50 { "bad" } else { "warn" }, n = a.open_findings(), id = e(&a.id), score = a.score),
+            None => r#"<li><span class="n warn">!</span><a href="/password-audit">aucun audit des mots de passe : en lancer un</a></li>"#.to_string(),
+        });
+        if v.snapshot_today == Some(false) {
+            todo_admin.push_str(r#"<li><span class="n warn">!</span><a href="/history">pas encore de photo du domaine aujourd'hui</a></li>"#);
+        }
+    }
+    let security = match v.score {
+        Some(score) => format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Sécurité</h2>{more}</div><div class="gauge">{g}<div><p class="muted">Note calculée sur les comptes à risque de l'annuaire.</p>{audit}</div></div></div>"#,
+            g = gauge_svg(score), more = if v.admin { r#"<a class="more" href="/security">Détail</a>"# } else { "" },
+            audit = if v.admin { r#"<a class="btn secondary" href="/password-audit">Audit des mots de passe</a>"# } else { "" }),
+        None => String::new(),
+    };
+    let favs = if v.favorites.is_empty() {
+        r#"<p class="muted">Aucun favori : utilisez le bouton ☆ sur la fiche d'un compte ou d'un groupe.</p>"#.to_string()
+    } else {
+        format!("<div class=\"chips\">{}</div>", v.favorites.iter().map(|f| format!("<a class=\"chip\" href=\"{}\">{} {}</a>",
+            e(&f.href()), if f.kind == "group" { "👥" } else { "👤" }, e(if f.label.is_empty() { &f.dn } else { &f.label }))).collect::<String>())
+    };
+    let rows: String = v.audit.iter().rev().map(|x| format!("<li><time>{ts}</time><code>{ev}</code><span>{detail}</span></li>",
+        ts = e(&fmt_date(x.get("ts").and_then(Value::as_str).unwrap_or(""))),
+        ev = e(x.get("event").and_then(Value::as_str).unwrap_or("?")),
+        detail = e(x.get("detail").and_then(Value::as_str).unwrap_or("")))).collect();
+    let journal = if rows.is_empty() { "<p class=\"muted\">Journal vide.</p>".to_string() } else { format!("<ul class=\"log\">{rows}</ul>") };
+    let quick_links: &[(&str, &str, &str, bool)] = &[
+        ("/users", "👤", "Comptes", true), ("/groups", "👥", "Groupes", true), ("/verrouilles", "🔒", "Verrouillés", true),
+        ("/reports/accounts", "📋", "Rapports", true), ("/users/offboard/reports", "🚪", "Départs", v.writer),
+        ("/templates", "🧩", "Modèles", v.writer), ("/history", "🕰️", "Changements", v.admin), ("/diagnostic", "🩺", "Diagnostic", v.admin)];
+    let quick: String = quick_links.iter().filter(|q| q.3).map(|(h, i, l, _)| format!("<a href=\"{h}\"><span aria-hidden=\"true\">{i}</span>{l}</a>")).collect();
+    let body = format!(r#"{notice}{kpis}
+<div class="grid-2"><div>{bars}<div class="card"><div class="card-header"><h2 class="card-title">Actions requises</h2></div><ul class="todo">{todo_dir}{todo_admin}</ul></div>
+<div class="card"><div class="card-header"><h2 class="card-title">Activité récente</h2>{audit_more}</div>{journal}</div></div>
+<div>{security}<div class="card"><div class="card-header"><h2 class="card-title">★ Favoris</h2></div>{favs}</div>
+<div class="card"><div class="card-header"><h2 class="card-title">Accès rapide</h2></div><div class="quick">{quick}</div></div></div></div>"#,
+        audit_more = if v.admin { r#"<a class="more" href="/audit">Journal complet</a>"# } else { "" });
+    layout_at("/dashboard", &format!("Tableau de bord — {}", v.domain), csrf, &body)
+}
+
+/// `AAAA-MM-JJ…` -> `JJ/MM/AAAA` (date seule, pour les tableaux) ; « — » si absente.
+fn fmt_day(raw: Option<&str>) -> String {
+    match raw.and_then(|r| chrono::DateTime::parse_from_rfc3339(r).ok()) {
+        Some(d) => d.format("%d/%m/%Y").to_string(),
+        None => raw.filter(|r| !r.is_empty()).map(str::to_string).unwrap_or_else(|| "—".into()),
+    }
+}
+
+pub fn account_reports_index(csrf:&str, stats:Option<&ad_core::models::AccountStats>) -> String {
+    use ad_core::models::ReportKind;
+    let count = |k: ReportKind| stats.map(|s| match k {
+        ReportKind::Expiring => s.users_expiring, ReportKind::Inactive => s.users_inactive, ReportKind::NeverLogged => s.users_never_logged,
+        ReportKind::PwdNeverExpires => s.users_pwd_never_expires, ReportKind::Privileged => s.users_privileged,
+        ReportKind::Disabled => s.users_disabled, ReportKind::Locked => s.users_locked, ReportKind::InactiveComputers => s.computers_inactive,
+    });
+    let cards: String = ReportKind::ALL.iter().map(|k| {
+        let days = if *k == ReportKind::Expiring { 30 } else { 90 };
+        format!(r#"<a class="kpi" href="{href}"><span class="kpi-n">{n}</span><span class="kpi-l">{t}</span><span class="kpi-s">{a}</span></a>"#,
+            href = e(&report_url(k.slug())), n = count(*k).map(|x| x.to_string()).unwrap_or_else(|| "—".into()), t = e(&k.title(days)), a = e(k.advice()))
+    }).collect();
+    layout_at("/reports/accounts", "Rapports de comptes", csrf, &format!(r#"<p class="muted">Listes exportables en CSV. Les dates de dernière connexion viennent de <code>lastLogonTimestamp</code>, répliqué avec un décalage pouvant atteindre 14 jours.</p><div class="kpis auto">{cards}</div>"#))
+}
+
+pub fn account_report_page(csrf:&str, kind:ad_core::models::ReportKind, days:u32, rows:&[ad_core::models::AccountRow], truncated:bool) -> String {
+    let rows_html: String = rows.iter().map(|r| {
+        let name = if r.computer { e(&r.display_name) } else { format!("<a href=\"/users/detail?dn={}\">{}</a>", urlencode(&r.dn), e(&r.display_name)) };
+        format!("<tr><td data-label=\"Nom\">{name}</td><td data-label=\"Compte\">{}</td><td data-label=\"État\"><span class=\"badge {}\">{}</span></td><td data-label=\"Dernière connexion\">{}</td><td data-label=\"Expiration\">{}</td><td data-label=\"Mot de passe changé\">{}</td></tr>",
+            e(&r.sam_account_name), if r.enabled {"ok"} else {"off"}, if r.enabled {"actif"} else {"désactivé"},
+            e(&fmt_day(r.last_logon.as_deref())), e(&fmt_day(r.account_expires.as_deref())), e(&fmt_day(r.pwd_last_set.as_deref())))
+    }).collect();
+    let days_form = if kind.uses_days() { format!(r#"<form method="get" action="/reports/accounts" class="search"><input type="hidden" name="kind" value="{k}"><input name="days" type="number" min="1" max="3650" value="{days}" aria-label="Nombre de jours"><button>Appliquer</button></form>"#, k = kind.slug()) } else { String::new() };
+    let empty = if rows.is_empty() { r#"<div class="empty-state"><p>Aucun compte concerné.</p></div>"# } else { "" };
+    let body = format!(r#"<p class="muted">{advice}</p>
+<div class="page-actions"><a class="btn secondary" href="/reports/accounts">← Tous les rapports</a><a class="btn" href="/reports/accounts?kind={k}&amp;days={days}&amp;format=csv">Exporter en CSV</a></div><p></p>
+{days_form}{trunc}<div class="card"><div class="card-header"><h2 class="card-title">{n} résultat(s)</h2></div><div class="table-wrap"><table><thead><tr><th scope="col">Nom</th><th scope="col">Compte</th><th scope="col">État</th><th scope="col">Dernière connexion</th><th scope="col">Expiration</th><th scope="col">Mot de passe changé</th></tr></thead><tbody>{rows_html}</tbody></table></div>{empty}</div>"#,
+        advice = e(kind.advice()), k = kind.slug(), n = rows.len(), trunc = if truncated { TRUNC_NOTE } else { "" });
+    layout_at("/reports/accounts", &kind.title(days), csrf, &body)
+}
+
 fn pager(base: &str, page: usize, pages: usize) -> String {
     if pages <= 1 { return String::new(); }
     let prev = if page > 1 { format!("<a href=\"{}page={}\">« Précédent</a> ", e(base), page - 1) } else { String::new() };
@@ -148,7 +318,8 @@ pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_
     let rows: String = users.iter().map(|u| format!(
         "<tr><td data-label=\"Nom\"><a href=\"/users/detail?dn={}\">{}</a></td><td data-label=\"Compte\">{}</td><td data-label=\"Email\">{}</td><td data-label=\"État\"><span class=\"badge {}\">{}</span></td><td data-label=\"Groupes\">{}</td></tr>",
         e(&urlencode(&u.dn)), e(&u.display_name), e(&u.sam_account_name), e(&u.email),
-        if u.enabled {"ok"} else {"off"}, if u.enabled {"actif ✓"} else {"désactivé ✘"}, e(&u.groups.join(", ")))).collect();
+        if u.enabled {"ok"} else {"off"}, if u.enabled {"actif ✓"} else {"désactivé ✘"},
+        e(&u.groups.iter().map(|g| rdn_value(g)).collect::<Vec<_>>().join(", ")))).collect();
     let empty = if users.is_empty() { r#"<div class="empty-state"><p>Aucun compte ne correspond aux critères.</p><p class="muted">Élargissez le filtre ou videz les champs.</p></div>"# } else { "" };
     let trunc = if page.truncated { TRUNC_NOTE } else { "" };
     let base = users_base(q);
@@ -229,7 +400,9 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
         bst=if u.enabled {"ok"} else {"off"}, bsym=if u.enabled {"actif ✓"} else {"inactif ✘"},
         lock=if u.locked {"oui ✘"} else {"non ✓"},
         pne=if u.password_never_expires {"oui"} else {"non"},
-        last=e(u.last_logon.as_deref().unwrap_or("jamais")), grp=e(&u.groups.join(", ")),
+        last=e(&u.last_logon.as_deref().map(fmt_date).unwrap_or_else(|| "jamais".into())),
+        grp=if u.groups.is_empty() { "<span class=\"muted\">aucun</span>".to_string() } else { u.groups.iter().map(|g| if g.contains('=') {
+            format!("<a href=\"/groups/detail?dn={}\">{}</a>", urlencode(g), e(&rdn_value(g))) } else { e(g) }).collect::<Vec<_>>().join(", ") },
         actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite));
     layout_at("/users", "Fiche utilisateur", csrf, &body)
 }
@@ -337,7 +510,7 @@ pub fn computers_page(csrf:&str, computers:&[Computer], truncated:bool, can_writ
             format!("<td data-label=\"Actions\">{toggle}{mv}{del}</td>")
         } else { String::new() };
         format!("<tr><td data-label=\"Nom\">{}</td><td data-label=\"État\"><span class=\"badge {}\">{}</span></td><td data-label=\"Système\">{}</td><td data-label=\"Dernière connexion\">{}</td>{}</tr>",
-            e(&c.name), if c.enabled {"ok"} else {"off"}, if c.enabled {"actif ✓"} else {"désactivé ✘"}, e(&c.os), e(c.last_logon.as_deref().unwrap_or("jamais")), actions)
+            e(&c.name), if c.enabled {"ok"} else {"off"}, if c.enabled {"actif ✓"} else {"désactivé ✘"}, e(&c.os), e(&c.last_logon.as_deref().map(|d| fmt_day(Some(d))).unwrap_or_else(|| "jamais".into())), actions)
     }).collect();
     let empty = if computers.is_empty() { r#"<div class="empty-state"><p>Aucun ordinateur dans ce domaine.</p></div>"# } else { "" };
     let head_actions = if can_write { "<th scope=\"col\">Actions</th>" } else { "" };
@@ -374,27 +547,55 @@ pub fn domains_page(csrf:&str, domains:&[String], active:&str) -> String {
     layout_at("/domains", "Domaines", csrf, &body)
 }
 
-pub fn security_page(csrf:&str, snapshot:&SecuritySnapshot) -> String {
-    let findings: String = snapshot.findings.iter().map(|f| finding_html(f)).collect();
-    let cls = if snapshot.score >= 80 { "ok" } else if snapshot.score >= 50 { "warn" } else { "bad" };
-    let body=format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Note de sécurité</h2></div>
-<p class="score">{score} / 100</p><span class="meter {cls}" role="img" aria-label="Note de sécurité {score} sur 100"><span style="width:{score}%"></span></span></div>
-<div class="grid">{findings}</div>"#, score=snapshot.score, cls=cls, findings=findings);
-    layout_at("/security", "Sécurité", csrf, &body)
+pub fn security_page(csrf:&str, r:&ad_core::security_audit::SecurityReport, can_fix:bool) -> String {
+    use ad_core::models::Severity;
+    let open: Vec<_> = r.findings.iter().filter(|f| f.open()).collect();
+    let count = |s: Severity| open.iter().filter(|f| f.severity == s).count();
+    let failed: Vec<_> = r.findings.iter().filter(|f| f.error.is_some()).collect();
+    let ok: Vec<_> = r.findings.iter().filter(|f| !f.open() && f.error.is_none()).collect();
+    let head = format!(r#"<div class="card"><div class="gauge">{g}<div><h2>Audit de sécurité du domaine</h2>
+<p class="muted">{n} contrôles · {o} constat(s) ouvert(s) : <strong>{c}</strong> critique(s), <strong>{hi}</strong> élevé(s), <strong>{m}</strong> moyen(s), <strong>{l}</strong> faible(s){nv}.</p>
+<p class="muted">Calculé le {date} (cache 5 min). <a href="/security?refresh=1">Relancer l'audit</a></p></div></div></div>"#,
+        g = gauge_svg(r.score), n = r.findings.len(), o = open.len(), c = count(Severity::Critical), hi = count(Severity::High),
+        m = count(Severity::Medium), l = count(Severity::Low), date = e(&fmt_date(&r.created)),
+        nv = if failed.is_empty() { String::new() } else { format!(", {} non vérifié(s)", failed.len()) });
+    let cards: String = open.iter().map(|f| {
+        let items: String = f.items.iter().map(|it| {
+            let act = match (can_fix, f.fix) {
+                (true, Some(fix)) => format!(r#"<form method="post" action="/security/fix" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="check" value="{id}"><input type="hidden" name="dn" value="{dn}">{cf}<button{cls}>{l}</button></form>"#,
+                    c = e(csrf), id = e(&f.id), dn = e(&it.dn), l = e(fix.label()),
+                    cls = if fix.destructive() { " class=\"danger\"" } else { "" },
+                    cf = if fix.destructive() { "<label><input type=\"checkbox\" name=\"confirm\" value=\"1\" required> confirmer</label>" } else { "" }),
+                _ => String::new(),
+            };
+            let link = if it.dn.to_ascii_uppercase().starts_with("CN=") && !it.dn.eq_ignore_ascii_case(&it.label) {
+                format!("<a href=\"/users/detail?dn={}\">{}</a>", urlencode(&it.dn), e(&it.label))
+            } else { e(&it.label) };
+            format!("<tr><td data-label=\"Objet\">{link}</td><td data-label=\"Détail\">{}</td><td data-label=\"Action\">{act}</td></tr>", e(&it.detail))
+        }).collect();
+        let more = if f.count > f.items.len() { format!("<p class=\"muted\">… et {} autre(s) (liste limitée à {}).</p>", f.count - f.items.len(), f.items.len()) } else { String::new() };
+        let bulk = match (can_fix, f.fix) {
+            (true, Some(fix)) if f.items.len() > 1 => format!(r#"<form method="post" action="/security/fix" class="bulk"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="check" value="{id}"><input type="hidden" name="all" value="1"><label><input type="checkbox" name="confirm" value="1" required> confirmer pour les {n} objets listés</label><button{cls}>{l} — tous</button></form>"#,
+                c = e(csrf), id = e(&f.id), n = f.items.len(), l = e(fix.label()), cls = if fix.destructive() { " class=\"danger\"" } else { "" }),
+            _ => String::new(),
+        };
+        let table = if f.items.is_empty() { String::new() } else {
+            format!(r#"<details{open}><summary>{n} objet(s) concerné(s)</summary><div class="table-wrap"><table><thead><tr><th scope="col">Objet</th><th scope="col">Détail</th><th scope="col">Action</th></tr></thead><tbody>{items}</tbody></table></div>{more}{bulk}</details>"#,
+                open = if f.items.len() <= 10 { " open" } else { "" }, n = f.count) };
+        format!(r#"<div class="card finding" id="{id}"><div class="card-header">{sev}<span class="chip">{cat}</span><h3 class="card-title">{t}</h3><span class="more"><strong>{n}</strong></span></div>
+<p><strong>Risque :</strong> {why}</p><p><strong>Correction :</strong> {rem}</p>{table}</div>"#,
+            id = e(&f.id), sev = sev_badge(f.severity), cat = e(&f.category), t = e(&f.title), n = f.count, why = e(&f.why), rem = e(&f.remediation))
+    }).collect();
+    let failed_html = if failed.is_empty() { String::new() } else {
+        format!(r#"<div class="card"><h2>Contrôles non vérifiés</h2><ul>{}</ul><p class="muted">Ces contrôles n'ont pas pu s'exécuter : ils ne sont pas comptés comme conformes.</p></div>"#,
+            failed.iter().map(|f| format!("<li><strong>{}</strong> : {}</li>", e(&f.title), e(f.error.as_deref().unwrap_or("")))).collect::<String>()) };
+    let ok_html = if ok.is_empty() { String::new() } else {
+        format!(r#"<details class="card"><summary>{} contrôle(s) conforme(s)</summary><ul class="todo">{}</ul></details>"#, ok.len(),
+            ok.iter().map(|f| format!("<li><span class=\"n ok\">✓</span>{} <span class=\"chip\">{}</span></li>", e(&f.title), e(&f.category))).collect::<String>()) };
+    let fixes = if can_fix { "" } else { r#"<p class="muted">Les corrections en un clic sont réservées au rôle Admin.</p>"# };
+    layout_at("/security", "Sécurité", csrf, &format!("{head}{fixes}{cards}{failed_html}{ok_html}"))
 }
 
-fn finding_html(f:&Finding)->String {
-    let sev = format!("{:?}", f.severity).to_ascii_lowercase();
-    let (cls, sym) = match sev.as_str() {
-        "critical" => ("bad", "✘"),
-        "high" => ("warn", "▲"),
-        "medium" => ("warn", "◆"),
-        _ => ("off", "·"),
-    };
-    format!(r#"<div class="card"><div class="card-header"><span class="badge {cls}">{sym} {sev}</span><h3 class="card-title">{title}</h3></div>
-<p><strong>Pourquoi :</strong> {why}</p><p><strong>Action :</strong> {action}</p></div>"#,
-        cls=cls, sym=sym, sev=e(&sev), title=e(&f.title), why=e(&f.why), action=e(&f.action))
-}
 
 pub fn m365_page(csrf:&str, licenses:&str, mailboxes:&str, note:&str, upn:&str, org:&str)->String {
     layout_at("/m365", "Microsoft 365", csrf, &format!(r#"<div class="card"><p class="muted">{note}</p></div>
@@ -609,7 +810,7 @@ pub fn password_reset_done_page(csrf:&str, sam:&str, generated:Option<&str>, mus
 fn sev_badge(s: ad_core::models::Severity) -> &'static str {
     use ad_core::models::Severity::*;
     match s { Critical => "<span class=\"badge bad\">critique</span>", High => "<span class=\"badge off\">élevée</span>",
-              Medium => "<span class=\"badge warn\">moyenne</span>", Low => "<span class=\"badge ok\">faible</span>" }
+              Medium => "<span class=\"badge warn\">moyenne</span>", Low => "<span class=\"badge off\">faible</span>" }
 }
 
 pub fn password_audit_page(csrf:&str, history:&[ad_core::password_audit::AuditReport], can_run:bool) -> String {
@@ -738,15 +939,55 @@ pub struct UpdateView<'a> {
     pub state: &'a ad_core::update::UpdateState,
     pub has_previous: bool,
     pub exe: Option<&'a std::path::Path>,
+    /// Téléchargement en cours ou terminé depuis le démarrage.
+    pub progress: Option<crate::updater::UpdateProgress>,
+    /// Cette version vient d'être installée et attend son contrôle de santé.
+    pub current_is_pending: bool,
+}
+
+/// Ajoute une actualisation automatique (meta refresh : aucun script, compatible CSP).
+fn with_refresh(page: String, secs: u32, url: &str) -> String {
+    page.replacen("</title>", &format!("</title><meta http-equiv=\"refresh\" content=\"{secs};url={}\">", e(url)), 1)
+}
+
+/// Carte d'avancement : barre `<progress>` native, pourcentage, étapes.
+fn progress_card(title: &str, value: Option<u8>, steps: &[&str], current: usize, note: &str) -> String {
+    let bar = match value {
+        Some(v) => format!(r#"<progress class="upd" max="100" value="{v}" aria-label="Avancement {v} %">{v} %</progress><p class="pct">{v} %</p>"#),
+        None => r#"<progress class="upd" aria-label="En cours">en cours</progress>"#.to_string(),
+    };
+    let items: String = steps.iter().enumerate().map(|(i, st)| {
+        let (cls, ico) = if i + 1 < current { ("done", "✓") } else if i + 1 == current { ("cur", "●") } else { ("todo", "○") };
+        format!(r#"<li class="{cls}"><span aria-hidden="true">{ico}</span> {}</li>"#, e(st))
+    }).collect();
+    format!(r#"<div class="card progress-card" role="status" aria-live="polite"><h2>{t}</h2>{bar}<ol class="steps">{items}</ol><p class="muted">{n}</p></div>"#,
+        t = e(title), n = e(note))
 }
 
 /// Page de redémarrage : revient seule sur /update (meta refresh, aucun script).
 pub fn restart_page(csrf:&str, message:&str) -> String {
-    layout_at("/update", "Redémarrage en cours", csrf, &format!("<div class=\"card\"><p>{}</p><p><a href=\"/update\">Mise à jour</a></p></div>", e(message)))
-        .replacen("</title>", "</title><meta http-equiv=\"refresh\" content=\"20;url=/update\">", 1)
+    let card = progress_card("Redémarrage du service", None,
+        &["Binaire vérifié et installé", "Arrêt et relance par WinSW", "Contrôle de santé (HTTP et HTTPS)"], 2,
+        "Cette page revient sur Mise à jour dans 20 s ; le service est brièvement indisponible pendant la relance.");
+    with_refresh(layout_at("/update", "Redémarrage en cours", csrf, &format!("<div class=\"flash ok\" role=\"status\"><span>{}</span></div>{card}", e(message))), 20, "/update")
 }
 
 pub fn update_page(csrf:&str, v:&UpdateView) -> String {
+    let (progress, refresh) = if v.current_is_pending {
+        let boots = v.state.pending.as_ref().map(|p| p.boots).unwrap_or(0);
+        (progress_card("Contrôle de santé de la nouvelle version", None,
+            &["Binaire vérifié et installé", "Service relancé", "Contrôle de santé (HTTP et HTTPS)", "Installation confirmée"], 3,
+            &format!("Démarrage n° {boots} sur {} autorisés. Confirmation environ 45 s après le démarrage ; en cas d'échec, retour automatique à la version précédente.",
+                ad_core::update::MAX_UNCONFIRMED_BOOTS)), Some(5))
+    } else {
+        match &v.progress {
+            Some(p) if p.running => (progress_card(&format!("Téléchargement de {}", if p.version.is_empty() { "la mise à jour" } else { &p.version }),
+                Some(p.percent()), &crate::updater::STEPS, p.step,
+                &match (p.step, p.total) { (3, Some(t)) => format!("{} / {}", human_size(p.done), human_size(t)), _ => "Mise à jour de l'avancement toutes les 2 s.".into() }), Some(2)),
+            Some(p) if p.error.is_some() => (format!(r#"<div class="flash bad" role="status"><span>Téléchargement interrompu : {}</span></div>"#, e(p.error.as_deref().unwrap_or(""))), None),
+            _ => (String::new(), None),
+        }
+    };
     let form = |action: &str, label: &str, danger: bool, confirm: bool| format!(
         r#"<form method="post" action="{a}" class="inline"><input type="hidden" name="csrf_token" value="{c}">{cf}<button{cls}>{l}</button></form>"#,
         a=e(action), c=e(csrf), l=e(label), cls=if danger { " class=\"danger\"" } else { "" },
@@ -770,7 +1011,8 @@ pub fn update_page(csrf:&str, v:&UpdateView) -> String {
             };
             let behind = if v.newer_releases.len() > 1 { format!("<p class=\"muted\">{} versions publiées depuis la vôtre ; l'installation passe directement à la plus récente.</p>", v.newer_releases.len()) } else { String::new() };
             let notes = behind + &notes;
-            let dl = if v.newer && signing_ready && missing.is_empty() { form("/update/download", "Télécharger et vérifier", false, false) } else { String::new() };
+            let running = v.progress.as_ref().is_some_and(|p| p.running);
+            let dl = if v.newer && signing_ready && missing.is_empty() && !running && v.state.staged.is_none() { form("/update/download", "Télécharger et vérifier", false, false) } else { String::new() };
             format!(r#"<dl class="props"><dt>Dernière release</dt><dd><a href="{url}" rel="noreferrer">{tag}</a> {status}</dd><dt>Publiée</dt><dd>{date}</dd></dl>{assets}{notes}{dl}"#,
                 url=e(&r.html_url), tag=e(&r.tag), status=status, date=e(&r.published_at), assets=assets, notes=notes, dl=dl)
         }
@@ -785,7 +1027,7 @@ pub fn update_page(csrf:&str, v:&UpdateView) -> String {
     let last = if v.state.last_result.is_empty() { String::new() } else { format!("<p><strong>Dernier résultat :</strong> {}</p>", e(&v.state.last_result)) };
     let rollback = if v.has_previous { format!(r#"<div class="card"><h2>Retour arrière</h2><p>La version précédente est conservée à côté de l'exécutable.</p>{}</div>"#,
         form("/update/rollback", "Revenir à la version précédente", true, true)) } else { String::new() };
-    layout_at("/update", "Mise à jour", csrf, &format!(r#"<div class="card"><dl class="props">
+    let page = layout_at("/update", "Mise à jour", csrf, &format!(r#"{progress}<div class="card"><dl class="props">
 <dt>Version installée</dt><dd>{cur} ({target})</dd><dt>Exécutable</dt><dd><code>{exe}</code></dd><dt>Dépôt</dt><dd><code>{repo}</code></dd><dt>Clé de signature</dt><dd>{key}</dd></dl>
 {pending}{last}</div><div class="card"><h2>Release GitHub</h2>{release}<p><a href="/update?refresh=1">Vérifier maintenant</a></p></div>{staged}{rollback}
 <div class="card"><h2>Fonctionnement</h2><ul>
@@ -799,7 +1041,13 @@ pub fn update_page(csrf:&str, v:&UpdateView) -> String {
         cur=e(v.current), target=e(v.target), exe=e(&v.exe.map(|p| p.display().to_string()).unwrap_or_else(|| "inconnu".into())),
         repo=e(v.repo), key=key, pending=pending, last=last, release=release, staged=staged, rollback=rollback,
         max=ad_core::update::MAX_UNCONFIRMED_BOOTS,
-        check=if v.check_hours == 0 { "désactivée (AD_UPDATE_CHECK_HOURS=0)".to_string() } else { format!("toutes les {} h, bandeau sur le tableau de bord des Admin", v.check_hours) }))
+        check=if v.check_hours == 0 { "désactivée (AD_UPDATE_CHECK_HOURS=0)".to_string() } else { format!("toutes les {} h, bandeau sur le tableau de bord des Admin", v.check_hours) },
+        progress=progress));
+    match refresh { Some(secs) => with_refresh(page, secs, "/update"), None => page }
+}
+
+fn human_size(n: usize) -> String {
+    if n >= 1 << 20 { format!("{:.1} Mo", n as f64 / (1u64 << 20) as f64) } else { format!("{} Ko", n / 1024) }
 }
 
 pub fn bitlocker_page(csrf:&str, rows:&[ad_core::models::BitlockerKey]) -> String {
@@ -838,7 +1086,7 @@ pub fn locked_page(csrf:&str, users:&[ad_core::models::User], can_write:bool) ->
         let action = if can_write {
             format!(r#"<form method="post" action="/verrouilles/unlock" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}"><button>Déverrouiller</button></form>"#, c=e(csrf), dn=e(&u.dn))
         } else { String::new() };
-        format!("<tr><td data-label=\"Nom\">{}</td><td data-label=\"Compte\">{}</td><td data-label=\"Dernière connexion\">{}</td><td data-label=\"Action\">{}</td></tr>", e(&u.display_name), e(&u.sam_account_name), e(u.last_logon.as_deref().unwrap_or("jamais")), action)
+        format!("<tr><td data-label=\"Nom\">{}</td><td data-label=\"Compte\">{}</td><td data-label=\"Dernière connexion\">{}</td><td data-label=\"Action\">{}</td></tr>", e(&u.display_name), e(&u.sam_account_name), e(&u.last_logon.as_deref().map(|d| fmt_day(Some(d))).unwrap_or_else(|| "jamais".into())), action)
     }).collect();
     let empty = if users.is_empty() { r#"<div class="empty-state"><p>Aucun compte verrouillé.</p><p class="muted">Tous les comptes répondent.</p></div>"# } else { "" };
     let all = if can_write && users.len() > 1 { format!(r#"<form method="post" action="/verrouilles/unlock-all"><input type="hidden" name="csrf_token" value="{c}"><button>Tout déverrouiller ({n})</button></form>"#, c=e(csrf), n=users.len()) } else { String::new() };
@@ -996,9 +1244,43 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_prints_exact_labels_and_escapes_them() {
-        let html = dashboard_page("t", "d", "Admin", "plus de 20000 (tronqué)", "3", "<n/d>", 90, &[], None, &[]);
-        assert!(html.contains("plus de 20000 (tronqué) utilisateurs") && html.contains("&lt;n/d&gt;"));
+    fn update_page_shows_progress_and_refreshes_only_while_working() {
+        use crate::updater::UpdateProgress;
+        let release: Result<ad_core::update::ReleaseInfo, String> = Err("hors ligne".into());
+        let state = ad_core::update::UpdateState::default();
+        let base = |progress: Option<UpdateProgress>, pending: bool| UpdateView { current: "1.8.0", target: "linux-x86_64", repo: "o/r",
+            signing_keys: 1, pubkey_set: true, release: &release, newer: false, newer_releases: &[], check_hours: 6, state: &state,
+            has_previous: false, exe: None, progress, current_is_pending: pending };
+        let running = UpdateProgress { step: 3, done: 7 << 20, total: Some(14 << 20), running: true, version: "v1.9.0".into(), ..Default::default() };
+        assert_eq!(running.percent(), 53);
+        let html = update_page("t", &base(Some(running), false));
+        assert!(html.contains(r#"<meta http-equiv="refresh" content="2;url=/update">"#));
+        assert!(html.contains(r#"<progress class="upd" max="100" value="53""#) && html.contains("7.0 Mo / 14.0 Mo") && html.contains("Téléchargement de v1.9.0"));
+        assert!(html.contains(r#"<li class="done">"#) && html.contains(r#"<li class="cur">"#));
+        let health = update_page("t", &base(None, true));
+        assert!(health.contains(r#"content="5;url=/update""#) && health.contains("Contrôle de santé de la nouvelle version"));
+        let idle = update_page("t", &base(None, false));
+        assert!(!idle.contains("http-equiv=\"refresh\"") && !idle.contains("<progress"));
+        assert!(restart_page("t", "ok").contains(r#"content="20;url=/update""#));
+        assert_eq!(UpdateProgress { step: 5, ..Default::default() }.percent(), 100);
+    }
+
+    #[test]
+    fn dashboard_shows_tiles_gauge_and_role_specific_actions() {
+        let stats = ad_core::models::AccountStats { users_total: 120, users_enabled: 100, users_disabled: 20, users_locked: 2,
+            users_expiring: 3, groups_total: 40, groups_empty: 5, truncated: true, ..Default::default() };
+        let base = |admin: bool| DashboardView { domain: "<d>", stats: Some(&stats), stats_error: None, score: Some(72), audit: &[],
+            admin, writer: admin, update: None, last_pw_audit: None, snapshot_today: Some(false), favorites: Vec::new() };
+        let html = dashboard_page("t", &base(true));
+        assert!(html.contains("&lt;d&gt;") && !html.contains("<d>"));
+        assert!(html.contains(r#"<span class="kpi-n">120</span>"#) && html.contains("100 actifs") && html.contains("5 vides"));
+        assert!(html.contains("kpi bad") && html.contains("kpi warn"), "verrouillés et expirants mis en évidence");
+        assert!(html.contains("Résultats tronqués") && html.contains("aria-label=\"Note de sécurité 72 sur 100\""));
+        assert!(html.contains("aucun audit des mots de passe") && html.contains("photo du domaine"));
+        let reader = dashboard_page("t", &base(false));
+        assert!(!reader.contains("aucun audit des mots de passe") && !reader.contains("/diagnostic"));
+        let down = dashboard_page("t", &DashboardView { stats: None, stats_error: Some("<ldap>"), ..base(false) });
+        assert!(down.contains("Statistiques indisponibles : &lt;ldap&gt;"));
     }
 
     #[test]
