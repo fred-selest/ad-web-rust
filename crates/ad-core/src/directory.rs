@@ -110,6 +110,11 @@ pub trait Directory: Send + Sync {
     fn password_audit(&self, _ctx: &AuthContext, _max_age_days: u32) -> Result<Vec<crate::password_audit::AuditFinding>> {
         Err(unsupported("audit des mots de passe"))
     }
+    /// Statistiques de comptes (compteurs par filtres LDAP, sans charger les attributs).
+    fn account_stats(&self, _ctx: &AuthContext) -> Result<crate::models::AccountStats> { Err(unsupported("statistiques de comptes")) }
+    /// Rapport de comptes (au plus `limit` lignes, `truncated` si davantage).
+    fn account_report(&self, _ctx: &AuthContext, _kind: crate::models::ReportKind, _days: u32, _limit: usize)
+        -> Result<(Vec<crate::models::AccountRow>, bool)> { Err(unsupported("rapports de comptes")) }
     /// Photo de l'état du domaine pour le journal des changements (lecture seule).
     fn snapshot(&self, _ctx: &AuthContext) -> Result<crate::history::SnapshotData> { Err(unsupported("photo du domaine")) }
     /// Remplace le gPLink d'une OU ou du domaine (annulation d'un changement de liens). Vide = aucun lien.

@@ -399,7 +399,7 @@ fn user_from_entry(entry: &SearchEntry) -> User {
         enabled: uac & 2 == 0,
         locked: lockout > 0,
         password_never_expires: uac & 0x10000 != 0,
-        last_logon: { let v = attr(entry, "lastLogonTimestamp"); (!v.is_empty()).then_some(v) },
+        last_logon: crate::models::filetime_to_iso(&attr(entry, "lastLogonTimestamp")),
         groups: entry.attrs.get("memberOf").cloned().unwrap_or_default(),
     }
 }
@@ -577,9 +577,8 @@ impl Directory for LdapDirectory {
             &["cn", "userAccountControl", "operatingSystem", "lastLogonTimestamp"], limit)?
             .iter().map(|e| {
                 let uac: u32 = attr(e, "userAccountControl").parse().unwrap_or(0);
-                let last = attr(e, "lastLogonTimestamp");
                 Computer { dn: e.dn.clone(), name: attr(e, "cn"), enabled: uac & 2 == 0,
-                    os: attr(e, "operatingSystem"), last_logon: (!last.is_empty()).then_some(last) }
+                    os: attr(e, "operatingSystem"), last_logon: crate::models::filetime_to_iso(&attr(e, "lastLogonTimestamp")) }
             }).collect())
     }
 
@@ -1244,6 +1243,46 @@ impl Directory for LdapDirectory {
         Ok(policy)
     }
 
+    fn account_stats(&self, ctx: &AuthContext) -> Result<crate::models::AccountStats> {
+        use crate::models::ReportKind::*;
+        let now = chrono::Utc::now().timestamp();
+        let mut truncated = false;
+        let mut count = |filter: &str| -> Result<usize> {
+            let (n, t) = self.scan_paged(ctx, &ctx.base_dn, Scope::Subtree, filter, &["1.1"], MAX_SCAN, |_, _| {})?;
+            truncated |= t;
+            Ok(n)
+        };
+        let users_total = count(USERS_BASE_FILTER)?;
+        let users_disabled = count(&report_filter(Disabled, 0, now))?;
+        let s = crate::models::AccountStats {
+            users_total, users_disabled, users_enabled: users_total.saturating_sub(users_disabled),
+            users_locked: count(&report_filter(Locked, 0, now))?,
+            users_expiring: count(&report_filter(Expiring, 30, now))?,
+            users_inactive: count(&report_filter(Inactive, 90, now))?,
+            users_never_logged: count(&report_filter(NeverLogged, 0, now))?,
+            users_pwd_never_expires: count(&report_filter(PwdNeverExpires, 0, now))?,
+            users_privileged: count(&report_filter(Privileged, 0, now))?,
+            groups_total: count("(objectClass=group)")?,
+            groups_empty: count("(&(objectClass=group)(!(member=*))(!(isCriticalSystemObject=TRUE)))")?,
+            computers_total: count("(objectCategory=computer)")?,
+            computers_inactive: count(&report_filter(InactiveComputers, 90, now))?,
+            ous_total: count("(objectClass=organizationalUnit)")?,
+            truncated: false,
+        };
+        Ok(crate::models::AccountStats { truncated, ..s })
+    }
+
+    fn account_report(&self, ctx: &AuthContext, kind: crate::models::ReportKind, days: u32, limit: usize)
+        -> Result<(Vec<crate::models::AccountRow>, bool)> {
+        let filter = report_filter(kind, days, chrono::Utc::now().timestamp());
+        let mut rows = Vec::new();
+        let (_, truncated) = self.scan_paged(ctx, &ctx.base_dn, Scope::Subtree, &filter,
+            &["sAMAccountName", "displayName", "cn", "userAccountControl", "lastLogonTimestamp", "accountExpires", "pwdLastSet", "objectClass"],
+            limit, |_, e| rows.push(account_row(&SearchEntry::construct(e))))?;
+        rows.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
+        Ok((rows, truncated))
+    }
+
     fn snapshot(&self, ctx: &AuthContext) -> Result<crate::history::SnapshotData> {
         use crate::history::{SnapComputer, SnapGpo, SnapGroup, SnapOu, SnapUser, SnapshotData};
         let mut d = SnapshotData { base_dn: ctx.base_dn.clone(), ..Default::default() };
@@ -1434,6 +1473,40 @@ fn guid_key(e: &SearchEntry) -> String {
     }
 }
 
+const DISABLED: &str = "(userAccountControl:1.2.840.113556.1.4.803:=2)";
+
+/// Filtre LDAP d'un rapport de comptes (`now` en secondes Unix).
+fn report_filter(kind: crate::models::ReportKind, days: u32, now: i64) -> String {
+    use crate::models::ReportKind::*;
+    let before = unix_to_filetime(now - i64::from(days) * 86_400);
+    let active = format!("(!{DISABLED})");
+    match kind {
+        Expiring => format!("(&{}{active})", &expiring_filter(now, days)[2..expiring_filter(now, days).len() - 1]),
+        Inactive => format!("(&{USERS_BASE_FILTER}{active}(lastLogonTimestamp<={before}))"),
+        NeverLogged => format!("(&{USERS_BASE_FILTER}{active}(!(lastLogonTimestamp=*)))"),
+        PwdNeverExpires => format!("(&{USERS_BASE_FILTER}{active}(userAccountControl:1.2.840.113556.1.4.803:=65536))"),
+        Privileged => format!("(&{USERS_BASE_FILTER}(adminCount=1))"),
+        Disabled => format!("(&{USERS_BASE_FILTER}{DISABLED})"),
+        Locked => format!("(&{USERS_BASE_FILTER}(lockoutTime>=1))"),
+        InactiveComputers => format!("(&(objectCategory=computer){active}(lastLogonTimestamp<={before}))"),
+    }
+}
+
+fn account_row(e: &SearchEntry) -> crate::models::AccountRow {
+    use crate::models::filetime_to_iso;
+    let uac: u32 = attr(e, "userAccountControl").parse().unwrap_or(0);
+    let classes = e.attrs.get("objectClass").cloned().unwrap_or_default();
+    crate::models::AccountRow {
+        dn: e.dn.clone(), sam_account_name: attr(e, "sAMAccountName"),
+        display_name: { let n = attr(e, "displayName"); if n.is_empty() { attr(e, "cn") } else { n } },
+        enabled: uac & 2 == 0,
+        last_logon: filetime_to_iso(&attr(e, "lastLogonTimestamp")),
+        account_expires: filetime_to_iso(&attr(e, "accountExpires")),
+        pwd_last_set: filetime_to_iso(&attr(e, "pwdLastSet")),
+        computer: classes.iter().any(|c| c.eq_ignore_ascii_case("computer")),
+    }
+}
+
 /// Comptes actifs dont le mot de passe est plus ancien que `days` (hors « n'expire jamais » et hors pwdLastSet=0).
 fn old_password_filter(now_unix: i64, days: u32) -> String {
     let limit = unix_to_filetime(now_unix - i64::from(days) * 86_400);
@@ -1530,6 +1603,22 @@ mod tests {
         assert!(check_computer_entry(&user).is_err());
         assert!(ou_is_protected_name("OU=Domain Controllers,DC=selest,DC=local"));
         assert!(!ou_is_protected_name("OU=Postes,DC=selest,DC=local"));
+    }
+
+    #[test]
+    fn report_filters_are_balanced_and_exclude_disabled_where_relevant() {
+        use crate::models::ReportKind;
+        for k in ReportKind::ALL {
+            let f = report_filter(k, 30, 1_800_000_000);
+            assert_eq!(f.matches('(').count(), f.matches(')').count(), "{k:?} : {f}");
+            assert!(f.starts_with("(&"), "{k:?} : {f}");
+        }
+        assert!(report_filter(ReportKind::Inactive, 90, 1_800_000_000).contains("(!(userAccountControl:1.2.840.113556.1.4.803:=2))"));
+        assert!(report_filter(ReportKind::Expiring, 30, 1_800_000_000).contains("accountExpires>="));
+        assert_eq!(crate::models::filetime_to_iso("133000000000000000").as_deref(), Some("2022-06-18T04:26:40Z"));
+        assert_eq!(crate::models::filetime_to_iso("0"), None);
+        assert_eq!(crate::models::filetime_to_iso("9223372036854775807"), None);
+        assert_eq!(crate::models::filetime_to_iso("2026-11-25T09:12:00Z").as_deref(), Some("2026-11-25T09:12:00Z"));
     }
 
     #[test]

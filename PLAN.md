@@ -122,6 +122,21 @@ Non repris : sauvegarde/restauration des GPO (contenu SYSVOL via PowerShell `Bac
 Non repris : clés API du Python. Sans session, l'application n'a pas de connexion à l'annuaire ; il faudrait un
 compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 
+## Phase 11 (v1.8.0) — refonte de la présentation et rapports de comptes
+
+1. Mise en page : barre latérale par sections (Pilotage, Annuaire, Comptes, Partages & M365, Sécurité, Administration)
+   filtrée par rôle, barre du haut (recherche rapide, domaine actif, rôle, compte, thème Auto/clair/sombre,
+   déconnexion), menu repliable sur mobile (sans script), écran de connexion dédié.
+2. Messages de confirmation après chaque action (« Compte désactivé. », « Membre ajouté au groupe. »…), déduits
+   des événements de succès du journal d'audit, affichés une seule fois.
+3. Tableau de bord : 8 tuiles cliquables (comptes, désactivés, verrouillés, expirants, inactifs, groupes et groupes
+   vides, ordinateurs et inactifs, OU), répartition des comptes et jauge de sécurité en SVG (compatibles CSP),
+   actions requises, favoris, activité récente, accès rapides ; statistiques en cache 5 min par domaine.
+4. Rapports de comptes `/reports/accounts` (portés de « Expirations » et des statistiques Python) : expirants,
+   inactifs, jamais connectés, mot de passe permanent, privilégiés, désactivés, verrouillés, ordinateurs inactifs ;
+   export CSV.
+5. Correctifs d'affichage sur AD réel : dates de dernière connexion en FILETIME brut, colonne Groupes en DN complets.
+
 ### Reste à porter (par priorité)
 
 - P2 : M365 / boîtes partagées en écriture et envoi des identifiants ou d'alertes par mail : nécessitent Exchange

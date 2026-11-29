@@ -46,6 +46,8 @@ pub struct AppState {
     pub snapshot_busy: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub updates: Arc<ad_core::update::UpdateStore>,
     pub favorites: Arc<ad_core::favorites::FavoriteStore>,
+    /// Statistiques de comptes par domaine (5 min) : le tableau de bord ne relance pas ~15 recherches à chaque affichage.
+    pub stats_cache: Arc<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, ad_core::models::AccountStats)>>>,
     /// Démarrage du processus (durée de fonctionnement affichée par le diagnostic).
     pub started: std::time::Instant,
     pub fetcher: Arc<dyn crate::updater::Fetcher>,
@@ -504,8 +506,117 @@ fn audit_required_net(st: &AppState, csrf: &str, event: &str, actor: &str, domai
 }
 
 /// Journal du résultat (l'action a déjà eu lieu) : un échec est au moins consigné dans les logs serveur.
+/// Un événement de succès connu prépare aussi le message de confirmation de la page suivante.
 fn audit_result(st: &AppState, event: &str, actor: &str, domain: &str, detail: &str) {
+    if let Some(msg) = success_message(event) { note_action("ok", msg); }
     audit_net(st, event, actor, domain, detail, None, None)
+}
+
+tokio::task_local! {
+    /// Message de confirmation produit pendant la requête en cours, repris par `page_context`.
+    static ACTION: std::cell::RefCell<Option<(String, String)>>;
+}
+
+/// Mémorise le message de confirmation de la requête en cours (sans effet hors requête).
+fn note_action(level: &str, msg: &str) {
+    let _ = ACTION.try_with(|a| *a.borrow_mut() = Some((level.to_string(), msg.to_string())));
+}
+
+/// Message affiché après une action réussie, déduit de l'événement d'audit.
+fn success_message(event: &str) -> Option<&'static str> {
+    let base = event.strip_suffix("_ok").unwrap_or(event);
+    Some(match base {
+        "user_disable" => "Compte désactivé.",
+        "user_enable" => "Compte réactivé.",
+        "unlock_user" => "Compte déverrouillé.",
+        "user_edit_form" => "Modifications du compte enregistrées.",
+        "user_create_form" | "user_create" => "Compte créé.",
+        "user_create_groups" => "Compte créé et ajouté aux groupes du modèle.",
+        "user_move" => "Compte déplacé.",
+        "user_delete" => "Compte supprimé (restaurable depuis la corbeille AD si elle est activée).",
+        "group_create" => "Groupe créé.",
+        "group_delete" => "Groupe supprimé.",
+        "group_edit" => "Description du groupe enregistrée.",
+        "group_add_members" => "Membre ajouté au groupe.",
+        "group_remove_members" => "Membre retiré du groupe.",
+        "computer_enable" => "Ordinateur activé.",
+        "computer_disable" => "Ordinateur désactivé.",
+        "computer_move" => "Ordinateur déplacé.",
+        "computer_delete" => "Ordinateur supprimé.",
+        "ou_create" => "Unité d'organisation créée.",
+        "ou_delete" => "Unité d'organisation supprimée.",
+        "ou_edit" => "Description de l'OU enregistrée.",
+        "template_save" => "Modèle enregistré.",
+        "template_delete" => "Modèle supprimé.",
+        "password_audit" => "Audit des mots de passe terminé.",
+        "password_audit_delete" => "Audit supprimé.",
+        "gpo_link" => "Liens de la stratégie mis à jour.",
+        "gpo_status" => "État de la stratégie modifié.",
+        "gpo_inheritance" => "Héritage des stratégies modifié.",
+        "history_revert" => "Changement annulé.",
+        "restore_deleted" => "Objet restauré depuis la corbeille.",
+        "laps_configure" => "Configuration LAPS appliquée.",
+        "laps_refresh" => "Rafraîchissement LAPS demandé.",
+        "update_download" => "Mise à jour téléchargée et vérifiée : prête à installer.",
+        "offboard" => "Départ appliqué.",
+        "offboard_undo" => "Départ annulé.",
+        _ => return None,
+    })
+}
+
+/// Thème choisi (cookie de préférence, non sensible).
+fn theme_of(headers: &header::HeaderMap) -> String {
+    match cookie_value(headers, "adweb_theme").as_deref() { Some("light") => "light".into(), Some("dark") => "dark".into(), _ => "auto".into() }
+}
+
+/// Pose le contexte de page (compte, domaine, rôle, thème, message) pour la mise en page, puis transforme
+/// le message produit par une action réussie suivie d'une redirection en message de la page suivante.
+async fn page_context(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let id = cookie_id(req.headers(), st.config.secure_cookie);
+    let session = id.as_deref().and_then(|i| st.sessions.get(i).ok())
+        .filter(|s| !st.config.mfa_required || s.mfa_ok);
+    let is_get = req.method() == axum::http::Method::GET;
+    let mut ctx = h::PageCtx { theme: theme_of(req.headers()), ..Default::default() };
+    if let Some(s) = &session {
+        if let Some(c) = s.active_context() {
+            ctx.user = s.username.clone();
+            ctx.domain = c.domain.clone();
+            ctx.rank = match c.role { Role::Admin => 2, Role::Operator => 1, _ => 0 };
+        }
+        // Le message n'est consommé que par une page affichée (GET), jamais par une écriture.
+        if is_get { ctx.flash = st.sessions.take_flash(&s.id); }
+    }
+    let resp = h::PAGE.scope(ctx, ACTION.scope(std::cell::RefCell::new(None), async move {
+        let resp = next.run(req).await;
+        let action = ACTION.with(|a| a.borrow_mut().take());
+        (resp, action)
+    })).await;
+    let (resp, action) = resp;
+    if let (Some((lvl, msg)), Some(s)) = (action, &session) {
+        if resp.status().is_redirection() { st.sessions.set_flash(&s.id, &lvl, &msg); }
+    }
+    resp
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ThemeForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub theme: String,
+    #[serde(default)] pub back: String,
+}
+
+/// Choix du thème : cookie de préférence d'un an, retour sur la page d'origine (chemin local uniquement).
+async fn theme_set(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ThemeForm>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&st, &session.id, &f.csrf_token) { return r; }
+    let theme = match f.theme.as_str() { "light" | "dark" | "auto" => f.theme.as_str(), _ => "auto" };
+    let back = if f.back.starts_with('/') && !f.back.starts_with("//") && !f.back.contains(['\\', '\r', '\n']) && f.back.len() < 200 { f.back.as_str() } else { "/dashboard" };
+    let secure = if st.config.secure_cookie { "; Secure" } else { "" };
+    let mut resp = redirect(back);
+    if let Ok(v) = format!("adweb_theme={theme}; Path=/; Max-Age=31536000; SameSite=Strict{secure}").parse() {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp
 }
 
 /// Journal best effort avec IP/résultat (échecs de connexion : aucune action à annuler).
@@ -706,6 +817,8 @@ pub fn router(state: AppState) -> Router {
         .route("/history/revert", post(history_revert))
         .route("/update", get(update_page))
         .route("/diagnostic", get(diagnostic_page))
+        .route("/theme", post(theme_set))
+        .route("/reports/accounts", get(account_reports))
         .route("/favorites/toggle", post(favorite_toggle))
         .route("/update/download", post(update_download))
         .route("/update/apply", post(update_apply))
@@ -759,6 +872,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/shares/domain", get(api_domain_shares))
         .route("/api/v1/search", get(api_search))
         .fallback(|| async { html(StatusCode::NOT_FOUND, h::message_page("", "Introuvable", "Page inconnue.")) })
+        .layer(middleware::from_fn_with_state(state.clone(), page_context))
         .layer(middleware::from_fn_with_state(state.clone(), rate_limit))
         .layer(middleware::from_fn_with_state(state.clone(), security_headers))
         .with_state(state)
@@ -968,27 +1082,67 @@ async fn logout(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<Socke
 async fn dashboard(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
     let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
     let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
-    let dir = st.directory.clone();
-    let c2 = ctx.clone();
-    // Compteurs exacts (requêtes paginées, sans attributs) : jamais `len()` d'une liste tronquée.
-    let users = count_label(run_blocking(move || dir.count_objects(&c2, ObjectKind::User)).await);
-    let dir = st.directory.clone();
-    let c2 = ctx.clone();
-    let groups = count_label(run_blocking(move || dir.count_objects(&c2, ObjectKind::Group)).await);
-    let dir = st.directory.clone();
-    let c2 = ctx.clone();
-    let computers = count_label(run_blocking(move || dir.count_objects(&c2, ObjectKind::Computer)).await);
-    let dir = st.directory.clone();
-    let c2 = ctx.clone();
-    let score = run_blocking(move || dir.security_snapshot(&c2)).await.map(|s| s.score).unwrap_or(0);
-    let audit = st.audit.tail(6).unwrap_or_default();
+    let stats = account_stats_cached(&st, &ctx).await;
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    let score = run_blocking(move || dir.security_snapshot(&c2)).await.ok().map(|s| s.score);
+    let audit = st.audit.tail(8).unwrap_or_default();
+    let admin = ctx.role.allows(Permission::ViewSecurity);
     if st.config.history_auto_daily && ctx.role.allows(Permission::ViewHistory)
         && !st.history.taken_today(&ctx.domain).unwrap_or(true) {
         spawn_snapshot(&st, &ctx, &format!("{} (photo quotidienne)", session.username));
     }
-    let update_notice = if ctx.role.allows(Permission::ManageUpdates) { cached_newer_version(&st) } else { None };
-    let favorites = st.favorites.list(&ctx.domain, &session.username).unwrap_or_default();
-    html(StatusCode::OK, h::dashboard_page(&session.csrf, &ctx.domain, &format!("{:?}", ctx.role), &users, &groups, &computers, score, &audit, update_notice.as_deref(), &favorites))
+    let view = h::DashboardView {
+        domain: &ctx.domain, stats: stats.as_ref().ok(), stats_error: stats.as_ref().err().map(String::as_str), score,
+        audit: &audit, admin, writer: ctx.role.can_write(),
+        update: if ctx.role.allows(Permission::ManageUpdates) { cached_newer_version(&st) } else { None },
+        last_pw_audit: if admin { st.pw_audit.list(&ctx.domain, 1).ok().and_then(|v| v.into_iter().next()) } else { None },
+        snapshot_today: if admin { st.history.taken_today(&ctx.domain).ok() } else { None },
+        favorites: st.favorites.list(&ctx.domain, &session.username).unwrap_or_default(),
+    };
+    html(StatusCode::OK, h::dashboard_page(&session.csrf, &view))
+}
+
+/// Statistiques de comptes avec cache de 5 minutes par domaine.
+async fn account_stats_cached(st: &AppState, ctx: &AuthContext) -> std::result::Result<ad_core::models::AccountStats, String> {
+    let key = ctx.domain.to_ascii_lowercase();
+    if let Some((at, s)) = st.stats_cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        if at.elapsed() < std::time::Duration::from_secs(300) { return Ok(s); }
+    }
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    let s = run_blocking(move || dir.account_stats(&c2)).await.map_err(|e| e.to_string())?;
+    if let Ok(mut c) = st.stats_cache.lock() { c.insert(key, (std::time::Instant::now(), s.clone())); }
+    Ok(s)
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AccountReportQuery {
+    #[serde(default)] pub kind: String,
+    #[serde(default)] pub days: String,
+    #[serde(default)] pub format: String,
+}
+
+/// Rapports de comptes (expirants, inactifs, jamais connectés…), page et export CSV.
+async fn account_reports(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<AccountReportQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::DirectoryRead) { Ok(c) => c, Err(r) => return r };
+    let kind = if q.kind.is_empty() { None } else {
+        match ad_core::models::ReportKind::parse(&q.kind) { Some(k) => Some(k),
+            None => return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "Rapport inconnu.") }
+    };
+    let Some(kind) = kind else {
+        let stats = account_stats_cached(&st, &ctx).await.ok();
+        return html(StatusCode::OK, h::account_reports_index(&session.csrf, stats.as_ref()));
+    };
+    let days: u32 = match q.days.trim() { "" => if kind == ad_core::models::ReportKind::Expiring { 30 } else { 90 },
+        v => match v.parse() { Ok(d) if (1..=3650).contains(&d) => d, _ => return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "Nombre de jours : 1 à 3650.") } };
+    let fmt = match parse_format(&q.format) { Ok(f) => f, Err(r) => return r };
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    let limit = if fmt == ApiFormat::Csv { 20_000 } else { LIST_LIMIT };
+    match run_blocking(move || dir.account_report(&c2, kind, days, limit)).await {
+        Ok((rows, _)) if fmt == ApiFormat::Csv => csv_response(&format!("rapport-{}.csv", kind.slug()), csv::account_rows_csv(&rows)),
+        Ok((rows, truncated)) => html(StatusCode::OK, h::account_report_page(&session.csrf, kind, days, &rows, truncated)),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
 }
 
 /// Libellé d'un compteur ; une erreur d'annuaire donne « n/d » (jamais un faux chiffre).
@@ -3205,6 +3359,7 @@ mod tests {
             hooks: Arc::new(FakeHooks::new(dir)),
             release_cache: Arc::new(std::sync::Mutex::new(None)),
             favorites: Arc::new(ad_core::favorites::FavoriteStore::new(dir).unwrap()),
+            stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             started: std::time::Instant::now(),
         };
         (state, mock)
@@ -3567,7 +3722,8 @@ mod tests {
         let operator = session_cookie(&st, Role::Operator);
         let (s, page) = get_body(&app, "/dashboard", &operator).await;
         assert_eq!(s, StatusCode::OK);
-        assert!(page.contains("3 utilisateurs") && page.contains("3 groupes") && page.contains("2 ordinateurs"), "{page}");
+        let tile = |n: u32, label: &str| format!(r#"<span class="kpi-n">{n}</span><span class="kpi-l">{label}</span>"#);
+        assert!(page.contains(&tile(3, "Utilisateurs")) && page.contains(&tile(3, "Groupes")) && page.contains(&tile(2, "Ordinateurs")), "{page}");
         for p in ["/users?page=1", "/users?page=abc", "/users?page=0", "/users?page=99&filter=jean"] {
             assert_eq!(status(&app, p, &operator).await, StatusCode::OK, "{p}");
         }
@@ -4660,7 +4816,7 @@ mod tests {
         let (_, page) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode(JEAN)), &reader).await;
         assert!(page.contains("★ Favori"));
         let (_, dash) = get_body(&app, "/dashboard", &reader).await;
-        assert!(dash.contains("<h2>Favoris</h2>") && dash.contains("Jean Dupont"));
+        assert!(dash.contains("★ Favoris") && dash.contains(">👤 Jean Dupont</a>"));
         // Groupe, puis refus hors domaine, type inconnu et sans CSRF.
         let direction = "CN=Direction,CN=Users,DC=selest,DC=local";
         assert_eq!(post(&app, &st, "/favorites/toggle", &reader, &[("dn", direction), ("kind", "group"), ("label", "Direction")], None).await.status(), StatusCode::SEE_OTHER);
@@ -4672,6 +4828,79 @@ mod tests {
         // Retrait.
         post(&app, &st, "/favorites/toggle", &reader, &[("dn", JEAN), ("kind", "user")], None).await;
         assert!(!get_body(&app, "/dashboard", &reader).await.1.contains("Jean Dupont"));
+    }
+
+    #[tokio::test]
+    async fn flash_message_follows_a_successful_action_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        assert_eq!(post(&app, &st, "/users/disable", &operator, &[("dn", JEAN)], None).await.status(), StatusCode::SEE_OTHER);
+        let (_, page) = get_body(&app, "/users", &operator).await;
+        assert!(page.contains(r#"<div class="flash ok" role="status">"#) && page.contains("Compte désactivé."), "message affiché");
+        let (_, again) = get_body(&app, "/users", &operator).await;
+        assert!(!again.contains("Compte désactivé."), "une seule fois");
+        // Une action refusée ne produit pas de message de succès.
+        let r = post(&app, &st, "/users/disable", &operator, &[("dn", "CN=X,DC=autre,DC=local")], None).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(!get_body(&app, "/users", &operator).await.1.contains("flash ok"));
+    }
+
+    #[tokio::test]
+    async fn theme_cookie_and_local_redirect_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let r = post(&app, &st, "/theme", &reader, &[("theme", "dark"), ("back", "/users")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(r.headers()[header::LOCATION], "/users");
+        assert!(r.headers()[header::SET_COOKIE].to_str().unwrap().starts_with("adweb_theme=dark;"));
+        for evil in ["//evil.example", "https://evil.example", "/\\evil"] {
+            let r = post(&app, &st, "/theme", &reader, &[("theme", "dark"), ("back", evil)], None).await;
+            assert_eq!(r.headers()[header::LOCATION], "/dashboard", "{evil}");
+        }
+        let req = HttpRequest::builder().uri("/users").header(header::COOKIE, format!("{reader}; adweb_theme=dark")).body(Body::empty()).unwrap();
+        let body = body_of(app.clone().oneshot(req).await.unwrap()).await;
+        assert!(body.contains(r#"<html lang="fr" data-theme="dark">"#));
+        assert_eq!(post(&app, &st, "/theme", &reader, &[("theme", "dark")], Some("faux")).await.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn navigation_is_filtered_by_role_and_login_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let admin = session_cookie(&st, Role::Admin);
+        let (_, r) = get_body(&app, "/users", &reader).await;
+        assert!(r.contains(r#"href="/users""#) && !r.contains(r#"href="/security""#) && !r.contains(r#"href="/templates""#));
+        assert!(r.contains("Lecture seule") && r.contains("🌐 selest.local"));
+        let (_, a) = get_body(&app, "/users", &admin).await;
+        assert!(a.contains(r#"href="/security""#) && a.contains(r#"href="/diagnostic""#) && a.contains("role admin"));
+        let (_, login) = get_body(&app, "/login", "").await;
+        assert!(login.contains("login-wrap") && !login.contains("class=\"sidebar\""));
+    }
+
+    #[tokio::test]
+    async fn account_reports_page_and_csv() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let (code, index) = get_body(&app, "/reports/accounts", &reader).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(index.contains("kind=pwd-never-expires") && index.contains("Comptes verrouillés"));
+        let (_, locked) = get_body(&app, "/reports/accounts?kind=locked", &reader).await;
+        assert!(locked.contains("Marie Martin") && !locked.contains("Jean Dupont"));
+        let (_, never) = get_body(&app, "/reports/accounts?kind=pwd-never-expires", &reader).await;
+        assert!(never.contains("svc_backup"));
+        let (code, csv) = get_body(&app, "/reports/accounts?kind=disabled&format=csv", &reader).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(csv.trim_start_matches('\u{feff}').starts_with("dn,compte,nom") && csv.contains("mmartin"));
+        assert_eq!(status(&app, "/reports/accounts?kind=bidon", &reader).await, StatusCode::BAD_REQUEST);
+        assert_eq!(status(&app, "/reports/accounts?kind=inactive&days=0", &reader).await, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

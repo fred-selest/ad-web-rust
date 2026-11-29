@@ -1,6 +1,6 @@
 //! Export CSV (RFC 4180) avec neutralisation de l'injection de formules tableur.
 
-use crate::models::{AccountAlerts, Computer, Group, User};
+use crate::models::{AccountAlerts, AccountRow, Computer, Group, User};
 
 /// Neutralise une cellule interprétable comme formule (`=`, `+`, `-`, `@`, tabulation, retour chariot
 /// en tête) en la préfixant d'une apostrophe, puis applique les guillemets CSV si nécessaire.
@@ -41,6 +41,12 @@ pub fn users_csv(users: &[User]) -> String {
             yn(u.enabled), yn(u.locked), yn(u.password_never_expires),
             u.last_logon.clone().unwrap_or_default(), u.groups.join(";"),
         ]))
+}
+
+pub fn account_rows_csv(rows: &[AccountRow]) -> String {
+    build(&["dn", "compte", "nom", "actif", "derniere_connexion", "expiration", "mot_de_passe_change"],
+        rows.iter().map(|r| vec![r.dn.clone(), r.sam_account_name.clone(), r.display_name.clone(), yn(r.enabled),
+            r.last_logon.clone().unwrap_or_default(), r.account_expires.clone().unwrap_or_default(), r.pwd_last_set.clone().unwrap_or_default()]))
 }
 
 pub fn alerts_csv(a: &AccountAlerts, soon_days: u32) -> String {

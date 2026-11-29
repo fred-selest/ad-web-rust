@@ -585,6 +585,55 @@ impl Directory for MockDirectory {
         })
     }
 
+    fn account_stats(&self, ctx: &AuthContext) -> Result<crate::models::AccountStats> {
+        use crate::models::ReportKind::*;
+        let n = |k| self.account_report(ctx, k, if k == InactiveComputers || k == Inactive { 90 } else { 30 }, 100_000).map(|(r, _)| r.len());
+        let st = self.state()?;
+        let users = st.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        let groups = st.groups.get(&ctx.domain).into_iter().flatten().count();
+        let empty = st.groups.get(&ctx.domain).into_iter().flatten()
+            .filter(|g| !users.iter().any(|u| u.groups.iter().any(|ug| group_cn(ug) == group_cn(&g.dn)))).count();
+        let (total, disabled) = (users.len(), users.iter().filter(|u| !u.enabled).count());
+        let (computers, ous) = (st.computers.get(&ctx.domain).map(Vec::len).unwrap_or(0), st.ous.get(&ctx.domain).map(Vec::len).unwrap_or(0));
+        drop(st);
+        Ok(crate::models::AccountStats {
+            users_total: total, users_enabled: total - disabled, users_disabled: disabled,
+            users_locked: n(Locked)?, users_expiring: n(Expiring)?, users_inactive: n(Inactive)?, users_never_logged: n(NeverLogged)?,
+            users_pwd_never_expires: n(PwdNeverExpires)?, users_privileged: n(Privileged)?,
+            groups_total: groups, groups_empty: empty, computers_total: computers, computers_inactive: n(InactiveComputers)?,
+            ous_total: ous, truncated: false,
+        })
+    }
+
+    fn account_report(&self, ctx: &AuthContext, kind: crate::models::ReportKind, days: u32, limit: usize)
+        -> Result<(Vec<crate::models::AccountRow>, bool)> {
+        use crate::models::{AccountRow, ReportKind::*};
+        let st = self.state()?;
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(i64::from(days))).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let old = |l: &Option<String>| l.as_ref().is_some_and(|d| *d <= cutoff);
+        let mut rows: Vec<AccountRow> = if kind == InactiveComputers {
+            st.computers.get(&ctx.domain).into_iter().flatten().filter(|c| c.enabled && old(&c.last_logon)).map(|c| AccountRow {
+                dn: c.dn.clone(), sam_account_name: format!("{}$", c.name), display_name: c.name.clone(), enabled: c.enabled,
+                last_logon: c.last_logon.clone(), computer: true, ..Default::default() }).collect()
+        } else {
+            st.users.get(&ctx.domain).ok_or(AdError::Session)?.iter().filter(|u| match kind {
+                Expiring => false,
+                Inactive => u.enabled && old(&u.last_logon),
+                NeverLogged => u.enabled && u.last_logon.is_none(),
+                PwdNeverExpires => u.enabled && u.password_never_expires,
+                Privileged => u.groups.iter().any(|g| group_is_privileged(g, false)),
+                Disabled => !u.enabled,
+                Locked => u.locked,
+                InactiveComputers => false,
+            }).map(|u| AccountRow { dn: u.dn.clone(), sam_account_name: u.sam_account_name.clone(), display_name: u.display_name.clone(),
+                enabled: u.enabled, last_logon: u.last_logon.clone(), ..Default::default() }).collect()
+        };
+        rows.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
+        let truncated = rows.len() > limit;
+        rows.truncate(limit);
+        Ok((rows, truncated))
+    }
+
     fn snapshot(&self, ctx: &AuthContext) -> Result<crate::history::SnapshotData> {
         use crate::history::{SnapComputer, SnapGpo, SnapGroup, SnapOu, SnapUser, SnapshotData};
         let st = self.state()?;
