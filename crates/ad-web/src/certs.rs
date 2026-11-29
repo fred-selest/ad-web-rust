@@ -221,9 +221,18 @@ pub fn probe(host: &str, port: u16) -> Result<CertStatus, String> {
         .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| "nom d'hôte invalide".to_string())?;
     let mut conn = rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
-    let addr = (host, port).to_socket_addrs().map_err(|e| format!("nom introuvable : {e}"))?
-        .next().ok_or("nom introuvable")?;
-    let mut sock = std::net::TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).map_err(|e| format!("connexion impossible : {e}"))?;
+    // Toutes les adresses du nom (IPv6 puis IPv4…) : un service peut n'écouter que sur l'une d'elles.
+    let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| format!("nom introuvable : {e}"))?.collect();
+    if addrs.is_empty() { return Err("nom introuvable".into()); }
+    let mut last = String::new();
+    let mut sock = None;
+    for a in &addrs {
+        match std::net::TcpStream::connect_timeout(a, PROBE_TIMEOUT) {
+            Ok(s) => { sock = Some(s); break; }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    let mut sock = sock.ok_or_else(|| format!("connexion impossible : {last}"))?;
     sock.set_read_timeout(Some(PROBE_TIMEOUT)).ok();
     sock.set_write_timeout(Some(PROBE_TIMEOUT)).ok();
     let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
