@@ -27,6 +27,8 @@ pub const RENEW_DAYS: i64 = 30;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Attente maximale des en-têtes de réponse du service interne.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Contrôle de joignabilité affiché sur la page.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Site {
@@ -200,8 +202,20 @@ pub struct ListenStatus {
     pub http: Option<Result<String, String>>,
 }
 
+/// Trafic relayé d'un site depuis le démarrage d'AD Web.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub requests: u64,
+    /// Requêtes que le relais n'a pas pu servir (service interne injoignable, délai dépassé…).
+    pub errors: u64,
+    pub last_request: Option<String>,
+    /// (date, message) de la dernière erreur du relais.
+    pub last_error: Option<(String, String)>,
+}
+
 pub struct Sites {
     data_dir: PathBuf,
+    traffic: Mutex<HashMap<String, Traffic>>,
     live: RwLock<HashMap<String, Live>>,
     /// Adresse d'écoute HTTPS (`None` : relais désactivé, par ex. dans les tests).
     bind: Option<String>,
@@ -213,7 +227,7 @@ pub struct Sites {
 
 impl Sites {
     pub fn new(data_dir: &Path, bind: Option<String>, http_bind: Option<String>) -> Self {
-        let s = Self { data_dir: data_dir.to_path_buf(), live: RwLock::new(HashMap::new()), bind, http_bind, status: Mutex::new(ListenStatus::default()), handles: Mutex::new(Vec::new()) };
+        let s = Self { data_dir: data_dir.to_path_buf(), traffic: Mutex::new(HashMap::new()), live: RwLock::new(HashMap::new()), bind, http_bind, status: Mutex::new(ListenStatus::default()), handles: Mutex::new(Vec::new()) };
         s.reload();
         s
     }
@@ -265,6 +279,20 @@ impl Sites {
     pub fn stop(&self) {
         if let Ok(mut h) = self.handles.lock() { for x in h.drain(..) { x.shutdown(); } }
         if let Ok(mut st) = self.status.lock() { *st = ListenStatus::default(); }
+    }
+
+    pub fn traffic(&self, name: &str) -> Traffic {
+        self.traffic.lock().ok().and_then(|g| g.get(name).cloned()).unwrap_or_default()
+    }
+
+    fn record(&self, name: &str, error: Option<&str>) {
+        let now = chrono::Local::now().format("%d/%m/%Y %H:%M:%S").to_string();
+        if let Ok(mut g) = self.traffic.lock() {
+            let t = g.entry(name.to_string()).or_default();
+            t.requests += 1;
+            if let Some(e) = error { t.errors += 1; t.last_error = Some((now.clone(), e.chars().take(300).collect())); }
+            t.last_request = Some(now);
+        }
     }
 
     fn upstream(&self, host: &str) -> Option<Upstream> {
@@ -412,14 +440,32 @@ fn rewrite_location(loc: &str, up: &Upstream, host: &str, port: u16) -> Option<S
     None
 }
 
-async fn proxy(State(sites): State<Arc<Sites>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, mut req: Request) -> Response {
+/// Le service interne accepte-t-il les connexions ? Durée de connexion en millisecondes.
+pub async fn probe(upstream: &str) -> Result<u128, String> {
+    let up = parse_upstream(upstream)?;
+    let t = std::time::Instant::now();
+    tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect((up.host.as_str(), up.port))).await
+        .map_err(|_| format!("pas de réponse en {} s", PROBE_TIMEOUT.as_secs()))?
+        .map_err(|e| e.to_string())?;
+    Ok(t.elapsed().as_millis())
+}
+
+async fn proxy(State(sites): State<Arc<Sites>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request) -> Response {
     let host = request_host(req.headers(), req.uri());
     let Some(up) = sites.upstream(&host) else { return plain(StatusCode::NOT_FOUND, "Site inconnu."); };
+    match forward(&sites, peer, req, &host, up).await {
+        Ok(r) => { sites.record(&host, None); r }
+        Err((status, msg)) => { sites.record(&host, Some(&msg)); plain(status, &msg) }
+    }
+}
+
+async fn forward(sites: &Sites, peer: SocketAddr, mut req: Request, host: &str, up: Upstream) -> Result<Response, (StatusCode, String)> {
+    let host = host.to_string();
     let upgrade = req.headers().contains_key(header::UPGRADE);
     let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
     let (mut parts, body) = req.into_parts();
     let pq = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
-    parts.uri = match format!("{}{pq}", up.base).parse() { Ok(u) => u, Err(_) => return plain(StatusCode::BAD_REQUEST, "Chemin invalide.") };
+    parts.uri = match format!("{}{pq}", up.base).parse() { Ok(u) => u, Err(_) => return Err((StatusCode::BAD_REQUEST, "Chemin invalide.".into())) };
     parts.version = axum::http::Version::HTTP_11;
     strip_hop_by_hop(&mut parts.headers, upgrade);
     for n in ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-real-ip", "forwarded"] { parts.headers.remove(n); }
@@ -432,18 +478,18 @@ async fn proxy(State(sites): State<Arc<Sites>>, ConnectInfo(peer): ConnectInfo<S
         Ok(io) => io,
         Err(e) => {
             tracing::warn!(site = %host, upstream = %up.normalized(), error = %e, "service interne injoignable");
-            return plain(StatusCode::BAD_GATEWAY, &format!("Service interne injoignable ({}) : {e}", up.normalized()));
+            return Err((StatusCode::BAD_GATEWAY, format!("Service interne injoignable ({}) : {e}", up.normalized())));
         }
     };
     let (mut sender, conn) = match hyper::client::conn::http1::Builder::new().handshake::<_, Body>(hyper_util::rt::TokioIo::new(io)).await {
         Ok(x) => x,
-        Err(e) => return plain(StatusCode::BAD_GATEWAY, &format!("Service interne : {e}")),
+        Err(e) => return Err((StatusCode::BAD_GATEWAY, format!("Service interne : {e}"))),
     };
     tokio::spawn(async move { let _ = conn.with_upgrades().await; });
     let mut resp = match tokio::time::timeout(RESPONSE_TIMEOUT, sender.send_request(axum::http::Request::from_parts(parts, body))).await {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return plain(StatusCode::BAD_GATEWAY, &format!("Service interne : {e}")),
-        Err(_) => return plain(StatusCode::GATEWAY_TIMEOUT, "Le service interne n'a pas répondu à temps."),
+        Ok(Err(e)) => return Err((StatusCode::BAD_GATEWAY, format!("Service interne : {e}"))),
+        Err(_) => return Err((StatusCode::GATEWAY_TIMEOUT, "Le service interne n'a pas répondu à temps.".into())),
     };
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         if let Some(client) = client_upgrade {
@@ -456,7 +502,7 @@ async fn proxy(State(sites): State<Arc<Sites>>, ConnectInfo(peer): ConnectInfo<S
             });
         }
         let (parts, _) = resp.into_parts();
-        return Response::from_parts(parts, Body::empty());
+        return Ok(Response::from_parts(parts, Body::empty()));
     }
     let (mut parts, body) = resp.into_parts();
     strip_hop_by_hop(&mut parts.headers, false);
@@ -465,7 +511,7 @@ async fn proxy(State(sites): State<Arc<Sites>>, ConnectInfo(peer): ConnectInfo<S
             parts.headers.insert(header::LOCATION, new);
         }
     }
-    Response::from_parts(parts, Body::new(body))
+    Ok(Response::from_parts(parts, Body::new(body)))
 }
 
 /// Adresse IPv4 locale utilisée pour joindre `host` (adresse de ce serveur sur le réseau du domaine).
@@ -574,5 +620,22 @@ mod tests {
         tls.write_all(b"ping").await.unwrap();
         let n = tls.read(&mut b).await.unwrap();
         assert_eq!(&b[..n], b"ping");
+        let t = sites.traffic("os.test.local");
+        assert_eq!((t.requests, t.errors), (3, 0));
+        assert!(probe(&site.upstream).await.is_ok());
+
+        // Service interne arrêté : 502, compté en échec et visible au contrôle.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut list = load(dir.path());
+        list[0].upstream = format!("http://{dead}/");
+        save(dir.path(), &list).unwrap();
+        sites.reload();
+        let r = client.get(format!("{base}/x")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        let t = sites.traffic("os.test.local");
+        assert_eq!((t.requests, t.errors), (4, 1));
+        assert!(t.last_error.unwrap().1.contains("injoignable"));
+        assert!(probe(&list[0].upstream).await.is_err());
+        assert_eq!(sites.traffic("autre.test.local"), Traffic::default());
     }
 }

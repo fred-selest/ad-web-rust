@@ -156,6 +156,16 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.16.0 — suivi des sites locaux
+
+1. Colonne « Adresse interne » : contrôle de connexion au service interne à chaque affichage (en parallèle,
+   3 s au plus) — « joignable » avec la durée, ou « injoignable » avec la raison.
+2. Trafic relayé par site depuis le démarrage : nombre de requêtes, dernière requête, requêtes en échec
+   (service interne injoignable, délai dépassé) et dernière erreur.
+3. **Modifier** l'adresse interne d'un site sans le retirer : certificat et enregistrement DNS conservés,
+   relais rechargé à chaud, audit `sites_edit`, avertissement si la nouvelle adresse ne répond pas.
+4. Texte de « Libérer les ports » : mentionne le proxy KDC.
+
 ## v1.15.1 — proxy KDC
 
 1. « Libérer les ports » arrête et désactive aussi le **proxy KDC** (`KPSSVC`) quand son adresse http.sys

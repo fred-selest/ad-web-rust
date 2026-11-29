@@ -967,6 +967,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sites", get(sites_get))
         .route("/sites/add", post(sites_add))
         .route("/sites/remove", post(sites_remove))
+        .route("/sites/edit", post(sites_edit))
         .route("/sites/renew", post(sites_renew))
         .route("/sites/grant", post(sites_grant))
         .route("/sites/ports/release", post(sites_ports_release))
@@ -2028,12 +2029,19 @@ async fn sites_get(State(st): State<AppState>, headers: header::HeaderMap) -> Re
     let (rows, ip, holders, released) = tokio::task::spawn_blocking(move || {
         let rows: Vec<h::SiteRow> = crate::sites::load(&data).into_iter().map(|s| {
             let cert = crate::sites::cert_days(&data, &s);
-            h::SiteRow { site: s, cert }
+            h::SiteRow { site: s, cert, probe: None, traffic: Default::default() }
         }).collect();
         // Qui tient les ports du relais (IIS, passerelle…) : seulement si une écoute a échoué.
         let holders = if rows.is_empty() || down.is_empty() { Vec::new() } else { crate::ports::holders(&down).describe() };
         (rows, crate::sites::local_ipv4_towards(&host).map(|i| i.to_string()).unwrap_or_default(), holders, crate::ports::load(&data))
     }).await.unwrap_or_default();
+    // Joignabilité des services internes, contrôlée en parallèle (3 s au plus).
+    let mut rows = rows;
+    let probes: Vec<_> = rows.iter().map(|r| { let u = r.site.upstream.clone(); tokio::spawn(async move { crate::sites::probe(&u).await }) }).collect();
+    for (r, p) in rows.iter_mut().zip(probes) {
+        r.probe = p.await.ok();
+        r.traffic = st.sites.traffic(&r.site.name);
+    }
     let view = h::SitesView { rows, status: st.sites.status(), port: st.sites.https_port(), default_ip: ip, domain: ctx.domain.clone(),
         ports_down: st.sites.ports_down(), holders, released, computer: this_computer() };
     html(StatusCode::OK, h::sites_page(&session.csrf, &view, can_edit))
@@ -2102,6 +2110,27 @@ async fn sites_add(State(st): State<AppState>, headers: header::HeaderMap, Form(
     certs_invalidate(&st);
     audit_result(&st, "sites_add", &w.session.username, &w.ctx.domain, &format!("{name} → {} ; {}", site.upstream, notes.join(" ; ")));
     note_action(level, &format!("{name} → {} : {}.", site.upstream, notes.join(" ; ")));
+    redirect("/sites")
+}
+
+/// Change l'adresse interne d'un site (certificat et DNS inchangés).
+async fn sites_edit(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<SitesForm>) -> Response {
+    use crate::sites;
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "sites_edit") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "sites_edit", Permission::ManageUpdates) { return r; }
+    let up = match sites::parse_upstream(&f.upstream) { Ok(u) => u.normalized(), Err(e) => { note_action("warn", &format!("Adresse interne refusée : {e}")); return redirect("/sites"); } };
+    let _g = SITES_STORE.lock().await;
+    let mut list = sites::load(&st.config.data_dir);
+    let Some(site) = list.iter_mut().find(|s| s.name == f.name) else { return redirect("/sites") };
+    if site.upstream == up { note_action("ok", &format!("{} relaie déjà vers {up}.", f.name)); return redirect("/sites"); }
+    let old = std::mem::replace(&mut site.upstream, up.clone());
+    if let Err(e) = sites::save(&st.config.data_dir, &list) {
+        return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &format!("Liste des sites non enregistrée : {e}"));
+    }
+    st.sites.reload();
+    audit_result(&st, "sites_edit", &w.session.username, &w.ctx.domain, &format!("{} : {old} → {up}", f.name));
+    let reach = match sites::probe(&up).await { Ok(_) => String::new(), Err(e) => format!(" (attention : injoignable pour l'instant : {e})") };
+    note_action(if reach.is_empty() { "ok" } else { "warn" }, &format!("{} relaie maintenant vers {up}{reach}.", f.name));
     redirect("/sites")
 }
 
@@ -5269,6 +5298,14 @@ mod tests {
         let (_, body) = get_body(&app, "/sites", &admin).await;
         assert!(body.contains("Relais arrêté : ports rendus à IIS") && body.contains("Libérer les ports 443 et 80 pour AD Web"));
         assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_ports_restore")));
+        // Adresse interne modifiable (opérateur refusé, adresse invalide refusée).
+        assert!(body.contains("/sites/edit") && body.contains("aucune requête depuis le démarrage") && body.contains("joignable"), "{body}");
+        assert_ne!(post(&app, &st, "/sites/edit", &operator, &[("name", "os.selest.local"), ("upstream", "http://10.0.0.9:81/")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/sites/edit", &admin, &[("name", "os.selest.local"), ("upstream", "ftp://x/")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(crate::sites::load(&st.config.data_dir)[0].upstream, "http://192.168.10.7:8770/");
+        assert_eq!(post(&app, &st, "/sites/edit", &admin, &[("name", "os.selest.local"), ("upstream", "127.0.0.1:9/app")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(crate::sites::load(&st.config.data_dir)[0].upstream, "http://127.0.0.1:9/app/");
+        assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_edit")));
     }
 
     #[tokio::test]
