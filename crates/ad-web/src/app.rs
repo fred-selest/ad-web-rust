@@ -5410,12 +5410,14 @@ mod tests {
         // Nom invalide refusé.
         let r = post(&app, &st, "/setup/https", &admin, &[("action","request"),("fqdn","srv")], None).await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-        // Hors Windows, certreq est indisponible : la demande reste en cours avec la raison.
+        // Autorité fictive : hors Windows certreq est absent, sous Windows elle est injoignable.
+        // Dans les deux cas la demande reste en cours avec la raison.
         let r = post(&app, &st, "/setup/https", &admin, &[("action","request"),("fqdn","srvdc2022.selest.local")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert!(has_event(&st, "setup_https_request_fail"));
         let (_, body) = get_body(&app, "/setup/https", &admin).await;
-        assert!(body.contains("Demande en cours") && body.contains("Windows") && body.contains("Recommencer la demande"), "{body}");
+        let reason = if cfg!(windows) { "injoignable" } else { "Windows" };
+        assert!(body.contains("Demande en cours") && body.contains(reason) && body.contains("Recommencer la demande"), "{body}");
         let (code, csr) = get_body(&app, "/setup/https/csr", &admin).await;
         assert_eq!(code, StatusCode::OK);
         assert!(csr.contains("BEGIN CERTIFICATE REQUEST"));
