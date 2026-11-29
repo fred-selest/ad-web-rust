@@ -410,7 +410,7 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
     off_first.extend(default_containers(base_dn).into_iter().take(1));
     let mut move_first = vec![(String::new(), "— Choisir —".to_string())];
     move_first.extend(default_containers(base_dn).into_iter().take(1));
-    let move_opts: String = ou_options(ous, &move_first, "");
+    let move_opts: String = move_options(ous, &move_first, &u.dn);
     let actions = if can_write {
         format!(r#"<div class="grid">{toggle}
 <div class="card"><h2>Réinitialiser le mot de passe</h2><form method="post" action="/users/reset">
@@ -518,6 +518,18 @@ fn default_containers(base_dn: &str) -> Vec<(String, String)> {
 pub fn is_dc_ou(dn: &str) -> bool {
     let u = dn.trim().to_ascii_uppercase();
     u.starts_with("OU=DOMAIN CONTROLLERS,") || u.contains(",OU=DOMAIN CONTROLLERS,")
+}
+
+/// Conteneur parent d'un objet (`CN=x,OU=A,DC=…` -> `OU=A,DC=…`), virgules échappées respectées.
+fn parent_dn(dn: &str) -> String { dn_parts(dn).into_iter().skip(1).collect::<Vec<_>>().join(",") }
+
+/// Destinations de déplacement : toutes sauf l'emplacement actuel de l'objet (déplacement sans effet).
+fn move_options(ous: &[OrganizationalUnit], first: &[(String, String)], object_dn: &str) -> String {
+    let here = parent_dn(object_dn);
+    let keep = |dn: &str| here.is_empty() || !dn.eq_ignore_ascii_case(&here);
+    let first: Vec<(String, String)> = first.iter().filter(|(d, _)| d.is_empty() || keep(d)).cloned().collect();
+    let ous: Vec<OrganizationalUnit> = ous.iter().filter(|o| keep(&o.dn)).cloned().collect();
+    ou_options(&ous, &first, "")
 }
 
 fn ou_options(ous: &[OrganizationalUnit], first: &[(String, String)], selected: &str) -> String {
@@ -675,7 +687,7 @@ pub fn group_detail_page(csrf:&str, g:&ad_core::models::GroupDetail, can_write:b
 /// Nature d'un ordinateur déduite de son emplacement et de son système.
 fn computer_kind(c: &Computer) -> (&'static str, bool) {
     let dn = c.dn.to_ascii_uppercase();
-    if dn.contains("OU=DOMAIN CONTROLLERS,") { ("Contrôleur de domaine", true) }
+    if c.is_dc || dn.contains("OU=DOMAIN CONTROLLERS,") { ("Contrôleur de domaine", true) }
     else if c.os.to_ascii_lowercase().contains("server") { ("Serveur", false) }
     else if c.os.trim().is_empty() { ("Inconnu", false) }
     else { ("Poste de travail", false) }
@@ -684,7 +696,7 @@ fn computer_kind(c: &Computer) -> (&'static str, bool) {
 pub fn computers_page(csrf:&str, computers:&[Computer], truncated:bool, can_write:bool, can_delete:bool, ous:&[OrganizationalUnit], base_dn:&str, q:&str, total:usize) -> String {
     let mut move_first = vec![(String::new(), "— Choisir —".to_string())];
     move_first.extend(default_containers(base_dn).into_iter().skip(1));
-    let move_opts = ou_options(ous, &move_first, "");
+
     let (mut servers, mut stations, mut stale) = (0, 0, 0);
     let rows: String = computers.iter().map(|c| {
         let (kind, is_dc) = computer_kind(c);
@@ -707,7 +719,7 @@ pub fn computers_page(csrf:&str, computers:&[Computer], truncated:bool, can_writ
                 l=if c.enabled {"Désactiver"} else {"Réactiver"},
                 why=if c.enabled {"Désactiver : la machine ne peut plus ouvrir de session sur le domaine."} else {"Réactiver : la machine peut de nouveau ouvrir une session sur le domaine."});
             let mv = format!(r#"<form method="post" action="/computers/move"><input type="hidden" name="csrf_token" value="{t}"><input type="hidden" name="dn" value="{dn}"><label>Déplacer vers<select name="target_ou" required>{opts}</select></label><button>Déplacer</button></form>"#,
-                t=e(csrf), dn=e(&c.dn), opts=move_opts);
+                t=e(csrf), dn=e(&c.dn), opts=move_options(ous, &move_first, &c.dn));
             let del = if can_delete { format!(r#"<form method="post" action="/computers/delete"><input type="hidden" name="csrf_token" value="{t}"><input type="hidden" name="dn" value="{dn}"><p class="hint">Supprimer : la machine devra être réintégrée au domaine pour fonctionner.</p><label><input type="checkbox" name="confirm" value="1" required> Je confirme la suppression</label><button class="danger">Supprimer</button></form>"#,
                 t=e(csrf), dn=e(&c.dn)) } else { String::new() };
             format!("<td data-label=\"Actions\"><details class=\"row-actions\"><summary>Gérer</summary><div class=\"row-panel\">{toggle}{mv}{del}</div></details></td>")
@@ -1717,7 +1729,7 @@ mod tests {
 
     #[test]
     fn computers_page_protects_domain_controllers_and_flags_inactive() {
-        let c = |name: &str, dn: &str, os: &str, last: Option<&str>| Computer { dn: dn.into(), name: name.into(), enabled: true, os: os.into(), last_logon: last.map(Into::into) };
+        let c = |name: &str, dn: &str, os: &str, last: Option<&str>| Computer { dn: dn.into(), name: name.into(), enabled: true, os: os.into(), last_logon: last.map(Into::into), is_dc: false };
         let list = vec![c("DC1", "CN=DC1,OU=Domain Controllers,DC=x", "Windows Server 2022", Some(&chrono::Utc::now().to_rfc3339())),
                         c("PC-OLD", "CN=PC-OLD,OU=Postes,DC=x", "Windows 10 Pro", Some("2020-01-01T00:00:00Z"))];
         let html = computers_page("t", &list, false, true, true, &[], "DC=x", "", 2);
@@ -1725,6 +1737,24 @@ mod tests {
         assert_eq!(html.matches("<summary>Gérer</summary>").count(), 1, "pas d'action sur le DC");
         assert!(html.contains("badge warn") && html.contains("inactif"));
         assert!(!html.contains("OU=Postes") || html.contains("value=\"CN=PC-OLD,OU=Postes,DC=x\""));
+    }
+
+    #[test]
+    fn dc_flag_protects_and_move_never_offers_current_location() {
+        let ou = |n: &str| OrganizationalUnit { dn: format!("OU={n},DC=x"), name: n.into(), description: String::new(), block_inheritance: false };
+        let ous = vec![ou("Postes"), ou("Serveurs")];
+        // Contrôleur rangé hors de « Domain Controllers » : reconnu par userAccountControl.
+        let dc = Computer { dn: "CN=AD2,OU=Serveurs,DC=x".into(), name: "AD2".into(), enabled: true, os: "Windows Server 2022".into(), last_logon: None, is_dc: true };
+        let pc = Computer { dn: "CN=PC1,OU=Postes,DC=x".into(), name: "PC1".into(), enabled: true, os: "Windows 11".into(), last_logon: None, is_dc: false };
+        let html = computers_page("t", &[dc, pc], false, true, true, &ous, "DC=x", "", 2);
+        assert!(html.contains("protégé") && html.matches("<summary>Gérer</summary>").count() == 1, "{html}");
+        let i = html.find("action=\"/computers/move\"").unwrap(); let f = &html[i..i + html[i..].find("</form>").unwrap()];
+        assert!(!f.contains("value=\"OU=Postes,DC=x\"") && f.contains("value=\"OU=Serveurs,DC=x\""), "{f}");
+        // Fiche utilisateur : même règle, virgule échappée comprise.
+        let mut u = sample_user(true); u.dn = r"CN=Dupont\, Jean,OU=Postes,DC=x".into();
+        let h = user_detail_page("t", &u, &[], true, false, false, &ous, "DC=x");
+        let i = h.find("action=\"/users/move\"").unwrap(); let f = &h[i..i + h[i..].find("</form>").unwrap()];
+        assert!(!f.contains("value=\"OU=Postes,DC=x\"") && f.contains("CN=Users,DC=x"), "{f}");
     }
 
     #[test]

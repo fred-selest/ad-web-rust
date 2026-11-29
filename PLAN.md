@@ -156,6 +156,12 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.11.2 — finitions annuaire
+
+1. Contrôleurs de domaine reconnus par `userAccountControl` (RW et RODC), même règle que le garde-fou serveur :
+   un DC rangé hors de l'OU « Domain Controllers » est affiché « protégé », sans actions.
+2. « Déplacer » (comptes et ordinateurs) ne propose plus l'emplacement actuel de l'objet.
+
 ## v1.11.1 — départ d'un collaborateur fiabilisé
 
 1. Le départ vérifie que l'OU de destination existe AVANT toute écriture (sinon refus, aucune modification) :

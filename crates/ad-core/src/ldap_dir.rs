@@ -605,7 +605,8 @@ impl Directory for LdapDirectory {
             .iter().map(|e| {
                 let uac: u32 = attr(e, "userAccountControl").parse().unwrap_or(0);
                 Computer { dn: e.dn.clone(), name: attr(e, "cn"), enabled: uac & 2 == 0,
-                    os: attr(e, "operatingSystem"), last_logon: crate::models::filetime_to_iso(&attr(e, "lastLogonTimestamp")) }
+                    os: attr(e, "operatingSystem"), last_logon: crate::models::filetime_to_iso(&attr(e, "lastLogonTimestamp")),
+                    is_dc: uac & (crate::security_audit::uac::SERVER_TRUST_ACCOUNT | crate::security_audit::uac::PARTIAL_SECRETS_ACCOUNT) != 0 }
             }).collect())
     }
 
