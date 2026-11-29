@@ -87,13 +87,16 @@ En cas de fuite de la clé privée : retirer immédiatement l'ancienne clé de `
 
 ## Publier une version
 
-```bash
-# 1. Monter la version dans Cargo.toml ([workspace.package] version), committer, fusionner.
-git tag v1.4.0
-git push origin v1.4.0
-```
+Monter la version (`[workspace.package] version` du `Cargo.toml`) dans une PR, puis la fusionner dans `main`.
+Le workflow `release` voit qu'aucune release `vX.Y.Z` n'existe pour cette version : il compile, teste, signe,
+puis **crée lui-même le tag** sur le commit compilé et publie la release. Aucun tag à pousser à la main.
 
-Le workflow échoue volontairement si le tag ne correspond pas au `Cargo.toml` ou si le secret est absent.
+Autres déclenchements, équivalents :
+- pousser un tag `vX.Y.Z` (il doit correspondre au `Cargo.toml`) ;
+- onglet Actions › release › **Run workflow** sur `main` (utile si une publication a échoué, par exemple secret absent).
+
+Garde-fous : une version déjà publiée n'est jamais republiée ; un tag existant sur un autre commit que celui
+compilé bloque la publication (message explicite) ; deux fusions rapprochées sont traitées l'une après l'autre.
 
 ## Dépannage
 
@@ -102,6 +105,7 @@ Le workflow échoue volontairement si le tag ne correspond pas au `Cargo.toml` o
 | « AD_UPDATE_PUBKEY non configurée » | Variable absente du XML WinSW : consultation seule. |
 | « signature du manifeste INVALIDE » | Clé publique du serveur différente de la clé de release, ou fichier modifié. |
 | « introuvable (dépôt privé…) » | Dépôt privé sans `AD_UPDATE_TOKEN`, ou aucune release publiée. |
+| Workflow release : « le tag vX existe déjà sur … » | Tag posé sur un autre commit sans release : relancer le workflow sur ce tag, ou monter la version. |
 | Service arrêté après « Installer » | XML WinSW sans `<onfailure action="restart"/>` : `Start-Service ADWebInterface`. |
 | « version X attendue, Y en service » | Le binaire copié n'est pas celui annoncé : utiliser le retour arrière. |
 | « Retour automatique effectué » | La nouvelle version n'a pas passé le contrôle de santé : cause dans le journal d'audit (`update_auto_rollback`) et le journal WinSW. |

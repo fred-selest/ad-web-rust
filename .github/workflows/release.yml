@@ -1,4 +1,12 @@
-# Release signée : déclenchée par un tag vX.Y.Z identique à la version du Cargo.toml.
+# Release signée d'AD Web Rust.
+#
+# Déclenchement :
+#   - push sur main : si la version du Cargo.toml n'a pas encore de release, elle est publiée
+#     automatiquement (le tag vX.Y.Z est créé sur le commit compilé) ;
+#   - push d'un tag vX.Y.Z (identique à la version du Cargo.toml) ;
+#   - lancement manuel (onglet Actions › release › Run workflow).
+# Une version déjà publiée n'est jamais republiée.
+#
 # Publie ad-web.exe, le manifeste ad-web-update.json (version, cible, SHA-256, taille) et sa
 # signature Ed25519 ad-web-update.json.sig (base64), vérifiés par la page /update des serveurs.
 # Secret requis : UPDATE_SIGNING_KEY = clé privée Ed25519 au format PEM (voir docs/mise-a-jour.md).
@@ -6,21 +14,64 @@ name: release
 
 on:
   push:
+    branches: [main]
     tags: ['v*.*.*']
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# Une seule publication à la fois : deux fusions rapprochées ne publient pas deux fois la même version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  build:
-    runs-on: windows-latest
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
-      - name: Tag et version du Cargo.toml identiques
-        shell: bash
+        with:
+          fetch-depth: 0
+      - name: Version à publier
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [ "v$v" != "$GITHUB_REF_NAME" ]; then echo "::error::tag $GITHUB_REF_NAME différent de la version $v"; exit 1; fi
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::version du Cargo.toml invalide : $v"; exit 1; fi
+          tag="v$v"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+            echo "::error::tag $GITHUB_REF_NAME différent de la version $v du Cargo.toml"; exit 1
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::notice::release $tag déjà publiée : rien à faire"
+            echo "publish=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # Tag existant sur un autre commit (publication manuelle ratée ?) : on ne publie pas un binaire
+          # compilé depuis un commit différent de celui du tag.
+          if existing=$(git rev-parse -q --verify "refs/tags/$tag^{commit}"); then
+            if [ "$existing" != "$GITHUB_SHA" ]; then
+              echo "::error::le tag $tag existe déjà sur $existing (≠ $GITHUB_SHA) sans release : relancer le workflow sur le tag, ou monter la version"
+              exit 1
+            fi
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+          echo "::notice::publication de $tag depuis $GITHUB_SHA"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: windows-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace --locked --release
       - run: cargo build --release --locked -p ad-web
@@ -30,7 +81,7 @@ jobs:
         run: |
           out=$(./target/release/ad-web.exe self-test)
           echo "$out"
-          [ "$out" = "ad-web ${GITHUB_REF_NAME#v} OK" ]
+          [ "$out" = "ad-web ${TAG#v} OK" ]
       - uses: actions/upload-artifact@v4
         with:
           name: ad-web-windows
@@ -38,10 +89,13 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [prepare, build]
+    if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -52,7 +106,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$UPDATE_SIGNING_KEY" ]; then echo "::error::secret UPDATE_SIGNING_KEY absent"; exit 1; fi
-          v="${GITHUB_REF_NAME#v}"
+          v="${TAG#v}"
           sha=$(sha256sum ad-web.exe | cut -d' ' -f1)
           size=$(stat -c%s ad-web.exe)
           printf '{"version":"%s","target":"windows-x86_64","file":"ad-web.exe","sha256":"%s","size":%s,"created":"%s"}' \
@@ -72,5 +126,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" ad-web.exe ad-web-update.json ad-web-update.json.sig \
-            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+          # --target : crée le tag sur le commit compilé s'il n'existe pas (publication depuis main).
+          gh release create "$TAG" ad-web.exe ad-web-update.json ad-web-update.json.sig \
+            --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes --target "$GITHUB_SHA"
