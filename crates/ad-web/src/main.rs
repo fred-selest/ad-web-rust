@@ -228,7 +228,13 @@ async fn main() -> anyhow::Result<()> {
         hooks: Arc::new(updater::RealHooks),
         release_cache: Arc::new(std::sync::Mutex::new(None)),
     };
-    app::finish_pending_update(&state);
+    // Suite d'une mise à jour : compteur de démarrages, retour automatique si la nouvelle version ne tient pas.
+    if !app::update_on_boot(&state) {
+        tracing::error!("retour automatique à la version précédente : arrêt pour redémarrage par le gestionnaire de service");
+        std::process::exit(updater::RESTART_EXIT_CODE);
+    }
+    tokio::spawn(app::confirm_update_after(state.clone(), std::time::Duration::from_secs(45)));
+    app::spawn_update_checker(&state);
     // Purge périodique : retire les sessions expirées et ferme leurs connexions LDAP.
     {
         let sessions = state.sessions.clone();

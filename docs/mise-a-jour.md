@@ -20,8 +20,18 @@ sur GitHub. Seul un binaire **signé par la clé de release** est installé.
      renomme l'exécutable courant en `ad-web.exe.old`, copie le nouveau, puis quitte avec le code 75 ;
    - WinSW (`<onfailure action="restart"/>`) relance le service ; au démarrage, la version obtenue est comparée à la
      version attendue et le résultat est journalisé (`update_applied` ou `update_unexpected_version`).
-4. **Retour arrière** : bouton « Revenir à la version précédente » (l'actuel devient `ad-web.exe.failed`,
+4. **Confirmation par contrôle de santé** (45 s après le démarrage) : `/api/health` en HTTP local doit répondre
+   `healthy` avec la nouvelle version, et le port HTTPS doit écouter s'il est configuré. Succès : installation
+   confirmée (`update_applied`). Échec : **retour automatique** à `ad-web.exe.old` puis redémarrage
+   (`update_auto_rollback`).
+5. **Boucle de plantage** : chaque démarrage non confirmé est compté ; au-delà de 3, la version précédente est
+   remise automatiquement avant même d'ouvrir les ports. Sans `.old` disponible, aucun redémarrage en boucle :
+   la page `/update` demande une intervention manuelle.
+6. **Retour arrière manuel** : bouton « Revenir à la version précédente » (l'actuel devient `ad-web.exe.failed`,
    `ad-web.exe.old` reprend sa place, redémarrage).
+7. **Notification** : les releases sont relues toutes les 6 h (`AD_UPDATE_CHECK_HOURS`, 0 = jamais). Une nouvelle
+   version affiche un bandeau sur le tableau de bord des Admin et laisse une trace `update_available` (une fois
+   par version). La page `/update` liste les notes de **toutes** les versions publiées depuis celle installée.
 
 Toutes les étapes sont dans le journal d'audit (`update_download_*`, `update_apply_*`, `update_rollback_*`).
 Le jeton GitHub n'est envoyé qu'à `api.github.com`.
@@ -60,11 +70,20 @@ ou ajouter à la main dans le XML WinSW :
 <onfailure action="restart" delay="5000" />
 ```
 
-Variables facultatives : `AD_UPDATE_REPO` (défaut `fred-selest/ad-web-rust`), `AD_UPDATE_TOKEN`
+Variables facultatives : `AD_UPDATE_CHECK_HOURS` (défaut 6), `AD_UPDATE_REPO` (défaut `fred-selest/ad-web-rust`), `AD_UPDATE_TOKEN`
 (jeton GitHub en lecture seule, **obligatoire si le dépôt est privé** ; à ranger dans Vaultwarden).
 
 Accès sortant HTTPS requis depuis le serveur : `api.github.com` et l'hôte de téléchargement des fichiers
 de release GitHub (`objects.githubusercontent.com` / `release-assets.githubusercontent.com`).
+
+## Changer de clé de signature (rotation)
+
+1. Générer la nouvelle paire (étape 1) et la ranger dans Vaultwarden.
+2. Sur **chaque serveur** : `AD_UPDATE_PUBKEY` = `ancienne,nouvelle` (séparées par une virgule), redémarrer le service.
+3. Remplacer le secret `UPDATE_SIGNING_KEY` par la nouvelle clé privée ; les releases suivantes sont signées avec elle.
+4. Quand tous les serveurs ont installé une release signée par la nouvelle clé : retirer l'ancienne de `AD_UPDATE_PUBKEY`.
+
+En cas de fuite de la clé privée : retirer immédiatement l'ancienne clé de `AD_UPDATE_PUBKEY` sur tous les serveurs.
 
 ## Publier une version
 
@@ -85,3 +104,5 @@ Le workflow échoue volontairement si le tag ne correspond pas au `Cargo.toml` o
 | « introuvable (dépôt privé…) » | Dépôt privé sans `AD_UPDATE_TOKEN`, ou aucune release publiée. |
 | Service arrêté après « Installer » | XML WinSW sans `<onfailure action="restart"/>` : `Start-Service ADWebInterface`. |
 | « version X attendue, Y en service » | Le binaire copié n'est pas celui annoncé : utiliser le retour arrière. |
+| « Retour automatique effectué » | La nouvelle version n'a pas passé le contrôle de santé : cause dans le journal d'audit (`update_auto_rollback`) et le journal WinSW. |
+| « Intervention manuelle requise » | Contrôle de santé raté et aucune version `.old` : remettre l'exécutable sauvegardé à la main. |

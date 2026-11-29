@@ -98,6 +98,17 @@ Porté de `core/gpo.py` (`change_link`, `set_status`, `set_block_inheritance`), 
 
 Non repris : sauvegarde/restauration des GPO (contenu SYSVOL via PowerShell `Backup-GPO`) — renvoi vers GPMC.
 
+## Phase 9 (v1.6.0) — mise à jour plus sûre
+
+1. Confirmation par contrôle de santé 45 s après le démarrage (HTTP `/api/health` avec la bonne version, écoute HTTPS) ;
+   échec = retour automatique à la version précédente.
+2. Compteur de démarrages non confirmés : au-delà de 3 (boucle de plantage), retour automatique avant l'ouverture des ports.
+3. Vérification périodique des releases (`AD_UPDATE_CHECK_HOURS`, défaut 6 h), bandeau Admin sur le tableau de bord,
+   trace `update_available` une fois par version.
+4. Notes de toutes les versions intermédiaires ; brouillons et pré-versions ignorés.
+5. Rotation de clé : plusieurs clés publiques dans `AD_UPDATE_PUBKEY`.
+6. Page de redémarrage qui revient seule sur `/update` (meta refresh, sans script).
+
 ### Reste à porter (par priorité)
 
 - P2 : M365 / boîtes partagées en écriture et envoi des identifiants ou d'alertes par mail : nécessitent Exchange
