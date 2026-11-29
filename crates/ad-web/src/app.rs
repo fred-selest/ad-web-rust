@@ -58,6 +58,8 @@ pub struct AppState {
     pub hooks: Arc<dyn crate::updater::SystemHooks>,
     /// Dernière lecture de la release GitHub (10 min) : la page ne sollicite pas GitHub à chaque affichage.
     pub release_cache: Arc<std::sync::Mutex<Option<(std::time::Instant, std::result::Result<Vec<ad_core::update::ReleaseInfo>, String>)>>>,
+    /// Certificat servi en HTTPS, rechargeable à chaud par `/setup/https` (vide si HTTPS inactif).
+    pub tls: Arc<std::sync::OnceLock<axum_server::tls_rustls::RustlsConfig>>,
     /// Domaine détecté sur le contrôleur configuré (10 min si trouvé, 30 s sinon) : la page de connexion
     /// ne déclenche pas une connexion LDAP par visiteur.
     pub domain_info: Arc<std::sync::Mutex<Option<(std::time::Instant, std::result::Result<ad_core::models::DomainInfo, String>)>>>,
@@ -896,6 +898,7 @@ pub fn router(state: AppState) -> Router {
         .route("/domains/disconnect", post(domain_disconnect))
         .route("/security", get(security_page))
         .route("/setup/https", get(setup_https_get).post(setup_https_post))
+        .route("/setup/https/csr", get(setup_https_csr))
         .route("/m365", get(m365_page))
         .route("/audit", get(audit_page))
         .route("/api/forest", get(api_forest))
@@ -1706,41 +1709,41 @@ async fn security_fix(State(st): State<AppState>, headers: header::HeaderMap, Fo
     redirect(&format!("/security#{}", f.check))
 }
 
-/// Page `/setup/https` : assistant HTTPS en 3 étapes (générer CSR → importer cert → activer).
+/// Page `/setup/https` : état du certificat et un seul bouton (activer ou renouveler).
 async fn setup_https_get(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
     let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
-    if let Err(r) = require_perm(&st, &session, Permission::ViewSecurity) { return r; }
-    let tls_dir = st.config.data_dir.join("tls");
-    let csr_path = tls_dir.join("request.csr");
-    let cert_path = tls_dir.join("cert.pem");
-    let mut state_bits = String::new();
-    if csr_path.exists() { state_bits.push_str("<li>CSR générée : <code>request.csr</code> présent.</li>"); }
-    if cert_path.exists() { state_bits.push_str("<li>Certificat importé : <code>cert.pem</code> présent.</li>"); }
-    if state_bits.is_empty() { state_bits.push_str("<li>Aucun matériau TLS généré pour l'instant.</li>"); }
-    let csr_block = std::fs::read_to_string(&csr_path).unwrap_or_else(|_| "(aucune CSR générée)".into());
-    let tls_line = st.config.tls_bind_addr.clone().unwrap_or_else(|| "non défini (AD_TLS_BIND_ADDR)".into());
-    let body = format!(r#"<div class="card">
-<p><strong>État actuel</strong></p><ul>{state}</ul>
-<p>Écoute HTTPS configurée : <code>{tls}</code></p>
-<p><strong>Étape 1 — Générer la clé et la CSR</strong></p>
-<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}">
-<input type="hidden" name="action" value="generate">
-<label>FQDN<input name="fqdn" value="{fqdn}" required></label>
-<button type="submit">Générer la CSR</button></form>
-<p><strong>CSR courante</strong></p>
-<textarea readonly rows="10" style="width:100%">{csr}</textarea>
-<p><strong>Étape 2 — Importer le certificat délivré</strong></p>
-<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}">
-<input type="hidden" name="action" value="import">
-<label>FQDN attendu<input name="fqdn" value="{fqdn}" required></label>
-<label>Certificat (PEM ou DER base64)<textarea name="cert" rows="10" style="width:100%" required></textarea></label>
-<button type="submit">Importer le certificat</button></form>
-<p><strong>Étape 3 — Activer HTTPS</strong></p>
-<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}">
-<input type="hidden" name="action" value="activate">
-<button type="submit">Activer HTTPS</button></form>
-</div>"#, state = state_bits, tls = security::escape_html(&tls_line), fqdn = security::escape_html(&st.config.ldap_host), c = security::escape_html(&session.csrf), csr = security::escape_html(&csr_block));
-    html(StatusCode::OK, h::layout("Configuration HTTPS", &session.csrf, &body))
+    let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c)=>c, Err(r)=>return r };
+    use crate::https_setup as hs;
+    let (cert_path, _) = hs::target_files(&st.config);
+    let cert = cert_path.exists().then(|| std::fs::read(&cert_path).map_err(|e| e.to_string()).and_then(|b| hs::read_cert_info(&b)));
+    let active = st.config.tls_bind_addr.is_some();
+    let dir = hs::pending_dir(&st.config.data_dir);
+    let pending = hs::load_pending(&dir);
+    let dir2 = st.directory.clone();
+    let cas = run_blocking(move || dir2.enrollment_services(&ctx)).await.unwrap_or_default();
+    let domain = detected_domain(&st).await.ok().map(|d| d.dns_domain);
+    let current_cn = cert.as_ref().and_then(|c| c.as_ref().ok()).map(|c| c.cn.clone()).filter(|_| active);
+    let fqdn = hs::default_fqdn(current_cn.as_deref(), std::env::var("COMPUTERNAME").ok().as_deref(),
+        domain.as_deref(), &st.config.ldap_host);
+    let view = h::HttpsView {
+        active, port: st.config.tls_bind_addr.as_deref().map(hs::port_of).unwrap_or(5443),
+        cert, pending, ca: cas.first().map(|c| c.config_string()), fqdn, template: hs::DEFAULT_TEMPLATE.into(),
+        hot_reload: st.tls.get().is_some(),
+    };
+    html(StatusCode::OK, h::https_page(&session.csrf, &view))
+}
+
+/// Demande en cours, à télécharger pour la soumettre à la main à l'autorité.
+async fn setup_https_csr(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    if let Err(r) = require_perm(&st, &session, Permission::ManageUpdates) { return r; }
+    match std::fs::read_to_string(crate::https_setup::pending_dir(&st.config.data_dir).join("request.csr")) {
+        Ok(csr) => (StatusCode::OK, [
+            (header::CONTENT_TYPE, "application/pkcs10".to_string()),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"ad-web-request.csr\"".to_string()),
+        ], csr).into_response(),
+        Err(_) => page(StatusCode::NOT_FOUND, &session.csrf, "Aucune demande", "Aucune demande de certificat en cours."),
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1748,145 +1751,143 @@ pub struct SetupHttpsForm {
     #[serde(default)] pub csrf_token: String,
     #[serde(default)] pub action: String,
     #[serde(default)] pub fqdn: String,
+    #[serde(default)] pub template: String,
     #[serde(default)] pub cert: String,
 }
 
 async fn setup_https_post(State(st): State<AppState>, headers: header::HeaderMap,
                           Form(f): Form<SetupHttpsForm>) -> Response {
-    let WriteCall { session, .. } = match write_prelude(&st, &headers, &f.csrf_token, "setup_https") { Ok(w)=>w, Err(r)=>return r };
-    let tls_dir = st.config.data_dir.join("tls");
-    let tls_dir_s = tls_dir.display().to_string();
-    match f.action.as_str() {
-        "generate" => {
-            let fqdn = f.fqdn.trim().to_string();
+    use crate::https_setup::{self as hs, Submit};
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "setup_https") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "setup_https", Permission::ManageUpdates) { return r; }
+    let (user, domain) = (w.session.username.clone(), w.ctx.domain.clone());
+    let dir = hs::pending_dir(&st.config.data_dir);
+    let outcome = match f.action.as_str() {
+        "request" => {
+            let fqdn = f.fqdn.trim().trim_end_matches('.').to_ascii_lowercase();
             if !crate::valid_fqdn(&fqdn) {
-                audit_result(&st, "setup_https_generate_denied_fqdn", &session.username, "", &fqdn);
-                return page(StatusCode::BAD_REQUEST, &session.csrf, "FQDN invalide",
-                    "Utiliser un hostname DNS valide (labels alphanumériques séparés par des points, ex. srv.domain.local).");
+                audit_result(&st, "setup_https_request_denied_fqdn", &user, &domain, &fqdn);
+                return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Nom invalide",
+                    "Indiquer le nom complet du serveur, par exemple srvdc2022.selest.local.");
             }
-            match crate::generate_cert_material(&fqdn, &tls_dir_s) {
-                Ok(csr) => {
-                    audit_result(&st, "setup_https_generate_ok", &session.username, "", &fqdn);
-                    html(StatusCode::OK, h::layout("CSR générée", &session.csrf,
-                        &format!("<div class=\"card\"><p>CSR générée pour <code>{}</code>.</p><textarea readonly rows=\"10\" style=\"width:100%\">{}</textarea></div>",
-                            security::escape_html(&fqdn), security::escape_html(&csr))))
-                }
-                Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+            let template = match f.template.trim() { "" => hs::DEFAULT_TEMPLATE.to_string(), t => t.to_string() };
+            if !template.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || template.len() > 64 {
+                return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Modèle invalide", "Nom de modèle de certificat invalide.");
             }
+            let (directory, ctx, d) = (st.directory.clone(), w.ctx.clone(), dir.clone());
+            run_blocking(move || Ok(request_certificate(&*directory, &ctx, &d, &fqdn, &template))).await
+                .unwrap_or_else(|e| Err(e.to_string()))
         }
-        "import" => {
-            let fqdn = f.fqdn.trim().to_string();
-            if !crate::valid_fqdn(&fqdn) {
-                return page(StatusCode::BAD_REQUEST, &session.csrf, "FQDN invalide", "Hostname DNS attendu, ex. srv.domain.local.");
+        "retrieve" => match hs::load_pending(&dir) {
+            Some(p) if !p.request_id.is_empty() && !p.ca.is_empty() => {
+                let d = dir.clone();
+                let r = tokio::task::spawn_blocking(move || hs::certreq_retrieve(&d, &p.ca, &p.request_id)).await
+                    .unwrap_or_else(|e| Submit::Failed(e.to_string()));
+                record_submit(&dir, r)
             }
-            match crate::validate_certificate_pem_or_der(&f.cert, &fqdn) {
-                Ok(summary) => {
-                    let pem = f.cert.trim().to_string();
-                    let to_write = if pem.contains("BEGIN CERTIFICATE") { pem } else {
-                        format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", pem)
-                    };
-                    let _ = std::fs::create_dir_all(&tls_dir);
-                    if let Err(e) = std::fs::write(tls_dir.join("cert.pem"), &to_write) {
-                        return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string());
-                    }
-                    audit_result(&st, "setup_https_import_ok", &session.username, "", &summary);
-                    page(StatusCode::OK, &session.csrf, "Certificat importé", &summary)
-                }
-                Err(e) => {
-                    audit_result(&st, "setup_https_import_fail", &session.username, "", &e.to_string());
-                    page(StatusCode::BAD_REQUEST, &session.csrf, "Certificat refusé", &e.to_string())
-                }
-            }
-        }
-        "activate" => {
-            match activate_https(&st, &tls_dir_s) {
-                Ok(msg) => {
-                    audit_result(&st, "setup_https_activate_ok", &session.username, "", &msg);
-                    page(StatusCode::OK, &session.csrf, "HTTPS activé", &msg)
-                }
-                Err(e) => {
-                    audit_result(&st, "setup_https_activate_fail", &session.username, "", &e.to_string());
-                    page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Activation échouée", &e.to_string())
-                }
-            }
+            _ => Err("aucune demande en attente d'approbation".into()),
+        },
+        "install" => Ok(f.cert.clone()),
+        "cancel" => {
+            hs::cancel_pending(&dir);
+            audit_result(&st, "setup_https_cancel", &user, &domain, "");
+            note_action("ok", "Demande de certificat annulée.");
+            return redirect("/setup/https");
         }
         other => {
-            let d = if other.is_empty() { "(vide)".to_string() } else { other.to_string() };
-            page(StatusCode::BAD_REQUEST, &session.csrf, "Action inconnue", &format!("Action non reconnue : {d}"))
+            let d = if other.is_empty() { "(vide)" } else { other };
+            return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Action inconnue", &format!("Action non reconnue : {d}"));
+        }
+    };
+    let cert_text = match outcome {
+        Ok(t) => t,
+        Err(reason) => {
+            audit_result(&st, "setup_https_request_fail", &user, &domain, &reason);
+            note_action("warn", "Certificat non obtenu automatiquement : voir « Demande en cours » ci-dessous pour la raison et la suite.");
+            return redirect("/setup/https");
+        }
+    };
+    let (cert_path, key_path) = hs::target_files(&st.config);
+    match hs::install(&cert_path, &key_path, &dir, &cert_text) {
+        Ok(done) => {
+            audit_result(&st, "setup_https_install_ok", &user, &domain, &done.summary);
+            if let Some(tls) = st.tls.get() {
+                tls.reload_from_config(done.tls);
+                note_action("ok", "Nouveau certificat installé et déjà en service (sans redémarrage).");
+                return redirect("/setup/https");
+            }
+            // Première activation : HTTPS démarre au prochain lancement (certificat dans <data>/tls).
+            let port = st.config.tls_bind_addr.as_deref().map(hs::port_of).unwrap_or(5443);
+            hs::open_firewall(port);
+            let host = crate::https_setup::read_cert_info(&std::fs::read(&cert_path).unwrap_or_default())
+                .ok().and_then(|c| c.sans.into_iter().next()).unwrap_or_else(|| st.config.ldap_host.clone());
+            st.hooks.restart();
+            html(StatusCode::OK, h::https_restart_page(&w.session.csrf, &format!("https://{host}:{port}/setup/https")))
+        }
+        Err(e) => {
+            audit_result(&st, "setup_https_install_fail", &user, &domain, &e.to_string());
+            note_action("bad", &format!("Certificat refusé : {e}"));
+            redirect("/setup/https")
         }
     }
 }
 
-/// Étape 3 : écrit WinSW.xml (backup horodaté), pare-feu, redémarrage, vérification,
-/// rollback XML en cas d'échec. Sur Linux/mock, fonctionnement en dry-run.
-fn activate_https(st: &AppState, tls_dir: &str) -> anyhow::Result<String> {
-    let cert = std::path::Path::new(tls_dir).join("cert.pem");
-    let key = std::path::Path::new(tls_dir).join("key.pem");
-    anyhow::ensure!(cert.exists() && key.exists(), "cert.pem et key.pem doivent exister dans {tls_dir} avant activation");
-    let xml_path = st.config.data_dir.join("WinSW.xml");
-    let previous = std::fs::read_to_string(&xml_path).unwrap_or_default();
-    if !previous.is_empty() {
-        let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
-        let bak = st.config.data_dir.join(format!("WinSW.xml.{stamp}.bak"));
-        std::fs::copy(&xml_path, &bak)?;
-    }
-    let tls_addr = st.config.tls_bind_addr.clone().unwrap_or_else(|| "0.0.0.0:5443".into());
-    let xml = format!(r#"<service>
-  <id>ad-web-rust</id>
-  <name>AD Web Rust</name>
-  <executable>%BASE%\ad-web.exe</executable>
-  <env name="AD_BIND_ADDR" value="{http}"/>
-  <env name="AD_TLS_BIND_ADDR" value="{tls}"/>
-  <env name="AD_TLS_CERT_FILE" value="{certf}"/>
-  <env name="AD_TLS_KEY_FILE" value="{keyf}"/>
-  <env name="AD_HTTP_REDIRECT" value="true"/>
-  <env name="AD_INSECURE_COOKIE" value="false"/>
-</service>"#,
-        http = st.config.bind_addr, tls = tls_addr,
-        certf = cert.display(), keyf = key.display());
-    std::fs::write(&xml_path, &xml)?;
-    let mut log = vec![format!("WinSW.xml écrit ({}), backup horodaté conservé.", xml_path.display())];
-    if cfg!(windows) {
-        let port = tls_addr.rsplit(':').next().unwrap_or("5443");
-        let _ = std::process::Command::new("netsh").args(["advfirewall", "firewall", "add", "rule",
-            "name=ad-web-https", "dir=in", "action=allow", "protocol=TCP", &format!("localport={port}")]).output();
-        let _ = std::process::Command::new("net").args(["stop", "ad-web-rust"]).output();
-        let _ = std::process::Command::new("net").args(["start", "ad-web-rust"]).output();
-        log.push("règle pare-feu et redémarrage du service émis via netsh/net".into());
-    } else {
-        log.push(format!("dry-run Linux : service non géré (bind {tls_addr} / cert {} / clé {})", cert.display(), key.display()));
-    }
-    let http_ok = {
-        let direct = match &st.config.bind_addr {
-            a if !a.is_empty() => probe_health(&format!("http://{a}/api/health")).is_ok(),
-            _ => false,
-        };
-        // En mock/test, le routeur n'est pas nécessairement bindé : on accepte aussi
-        // l'absence de bind explicite (dry-run) comme une vérification neutre.
-        direct || st.config.bind_addr.is_empty() || st.config.mock
+/// Nouvelle demande soumise à l'autorité d'entreprise : modèle choisi puis modèles de repli.
+/// Renvoie le certificat délivré, ou la raison (la demande reste en cours pour la suite manuelle).
+fn request_certificate(directory: &dyn ad_core::directory::Directory, ctx: &AuthContext, dir: &std::path::Path,
+                       fqdn: &str, template: &str) -> std::result::Result<String, String> {
+    use crate::https_setup::{self as hs, Submit};
+    let mut pending = hs::start_request(dir, fqdn).map_err(|e| e.to_string())?;
+    let cas = directory.enrollment_services(ctx).unwrap_or_default();
+    let Some(ca) = cas.iter().find(|c| c.offers(template)).or(cas.first()) else {
+        pending.error = "aucune autorité de certification d'entreprise trouvée dans l'annuaire".into();
+        let _ = hs::save_pending(dir, &pending);
+        return Err(pending.error);
     };
-    if !http_ok {
-        let _ = std::fs::write(&xml_path, &previous);
-        anyhow::bail!("vérification /api/health HTTP échouée — WinSW.xml restauré");
+    let mut tried = vec![template.to_string()];
+    tried.extend(hs::FALLBACK_TEMPLATES.iter().map(|t| t.to_string()).filter(|t| !t.eq_ignore_ascii_case(template)));
+    let candidates: Vec<String> = tried.into_iter().filter(|t| ca.templates.is_empty() || ca.offers(t)).collect();
+    pending.ca = ca.config_string();
+    let mut errors = Vec::new();
+    for t in &candidates {
+        pending.template = t.clone();
+        match hs::certreq_submit(dir, &pending.ca, t) {
+            Submit::Issued(cert) => return Ok(cert),
+            Submit::Pending(id) => {
+                pending.request_id = id.clone();
+                pending.error = format!("demande n° {id} en attente d'approbation sur {}", pending.ca);
+                let _ = hs::save_pending(dir, &pending);
+                return Err(pending.error);
+            }
+            Submit::Failed(reason) => {
+                // Sans certreq, inutile d'essayer les autres modèles.
+                let stop = !cfg!(windows);
+                errors.push((t.clone(), reason));
+                if stop { break; }
+            }
+        }
     }
-    let https_note = match &st.config.tls_bind_addr {
-        Some(a) => match probe_health(&format!("https://{}/api/health", a)) {
-            Ok(_) => "HTTPS vérifié.".to_string(),
-            Err(e) => format!("HTTPS non vérifié ({e})."),
-        },
-        None => "HTTPS non configuré.".to_string(),
+    pending.template.clear();
+    let same = errors.windows(2).all(|w| w[0].1 == w[1].1);
+    pending.error = match errors.first() {
+        None => format!("{} ne propose aucun modèle de certificat serveur", pending.ca),
+        Some((_, reason)) if same => reason.clone(),
+        _ => errors.iter().map(|(t, r)| format!("{t} : {r}")).collect::<Vec<_>>().join(" ; "),
     };
-    log.push(format!("sonde /api/health HTTP : OK ; {https_note}"));
-    Ok(log.join(" "))
+    let _ = hs::save_pending(dir, &pending);
+    Err(pending.error)
 }
 
-fn probe_health(url: &str) -> anyhow::Result<()> {
-    // Sonde hors runtime tokio : le client blocking est appelé depuis un contexte
-    // où le runtime courant est déjà actif (activate_https tourne dans le handler).
-    let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(2)).build()?;
-    let r = client.get(url).send()?;
-    anyhow::ensure!(r.status().is_success(), "sonde {url} : HTTP {}", r.status());
-    Ok(())
+/// Résultat d'une récupération : certificat, ou raison enregistrée dans la demande en cours.
+fn record_submit(dir: &std::path::Path, r: crate::https_setup::Submit) -> std::result::Result<String, String> {
+    use crate::https_setup::{self as hs, Submit};
+    let reason = match r {
+        Submit::Issued(cert) => return Ok(cert),
+        Submit::Pending(id) => format!("demande n° {id} toujours en attente d'approbation"),
+        Submit::Failed(reason) => reason,
+    };
+    if let Some(mut p) = hs::load_pending(dir) { p.error = reason.clone(); let _ = hs::save_pending(dir, &p); }
+    Err(reason)
 }
 
 async fn m365_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
@@ -3508,6 +3509,7 @@ mod tests {
             hooks: Arc::new(FakeHooks::new(dir)),
             release_cache: Arc::new(std::sync::Mutex::new(None)),
             domain_info: Arc::new(std::sync::Mutex::new(None)),
+            tls: Arc::new(std::sync::OnceLock::new()),
             favorites: Arc::new(ad_core::favorites::FavoriteStore::new(dir).unwrap()),
             stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             update_progress: Arc::new(std::sync::Mutex::new(Default::default())),
@@ -5175,44 +5177,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn setup_https_generate_then_import_then_activate_flow() {
+    async fn setup_https_single_button_flow_with_manual_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let st = test_state(dir.path(), "");
         let app = router(st.clone());
         let admin = session_cookie(&st, Role::Admin);
-        // Étape 1 : générer la CSR.
-        let r = post(&app, &st, "/setup/https", &admin,
-            &[("action","generate"),("fqdn","srvdc2022.selest.local")], None).await;
+        // Page initiale : un seul bouton, autorité trouvée dans l'annuaire, aucun champ technique visible.
+        let (code, body) = get_body(&app, "/setup/https", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Activer HTTPS") && body.contains("dc-demo.selest.local\\SELEST-DEMO-CA"), "{body}");
+        assert!(!body.contains("Demande en cours"));
+        // Nom invalide refusé.
+        let r = post(&app, &st, "/setup/https", &admin, &[("action","request"),("fqdn","srv")], None).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        // Hors Windows, certreq est indisponible : la demande reste en cours avec la raison.
+        let r = post(&app, &st, "/setup/https", &admin, &[("action","request"),("fqdn","srvdc2022.selest.local")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert!(has_event(&st, "setup_https_request_fail"));
+        let (_, body) = get_body(&app, "/setup/https", &admin).await;
+        assert!(body.contains("Demande en cours") && body.contains("Windows") && body.contains("Recommencer la demande"), "{body}");
+        let (code, csr) = get_body(&app, "/setup/https/csr", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(csr.contains("BEGIN CERTIFICATE REQUEST"));
+        // Certificat d'une autre clé : refusé, la demande reste.
+        let (other, _) = test_certificate_for("srvdc2022.selest.local");
+        let r = post(&app, &st, "/setup/https", &admin, &[("action","install"),("cert", other.as_str())], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert!(has_event(&st, "setup_https_install_fail"));
+        let pending = crate::https_setup::pending_dir(dir.path());
+        assert!(pending.join("key.pem").exists());
+        // Certificat délivré pour la demande : installé, première activation -> redémarrage puis HTTPS.
+        let key = std::fs::read_to_string(pending.join("key.pem")).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["srvdc2022.selest.local".to_string()]).unwrap();
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let cert = params.self_signed(&rcgen::KeyPair::from_pem(&key).unwrap()).unwrap().pem();
+        let r = post(&app, &st, "/setup/https", &admin, &[("action","install"),("cert", cert.as_str())], None).await;
         assert_eq!(r.status(), StatusCode::OK);
         let body = body_of(r).await;
-        assert!(body.contains("CERTIFICATE") && body.contains("srvdc2022.selest.local"), "{body}");
-        let tls = dir.path().join("tls");
-        assert!(tls.join("request.csr").exists() && tls.join("key.pem").exists());
-        // Étape 2 : importer un certificat invalide -> 400.
-        let r2 = post(&app, &st, "/setup/https", &admin,
-            &[("action","import"),("fqdn","srvdc2022.selest.local"),("cert","pas du pem")], None).await;
-        assert_eq!(r2.status(), StatusCode::BAD_REQUEST);
-        // Étape 2 bis : certificat valide émis par rcgen (SAN + EKU serverAuth).
-        let (pem, _) = test_certificate_for("srvdc2022.selest.local");
-        let r3 = post(&app, &st, "/setup/https", &admin,
-            &[("action","import"),("fqdn","srvdc2022.selest.local"),("cert", pem.as_str())], None).await;
-        assert_eq!(r3.status(), StatusCode::OK);
-        assert!(tls.join("cert.pem").exists());
-        // Certificat au mauvais FQDN -> refus.
-        let (pem2, _) = test_certificate_for("autre.local");
-        let r4 = post(&app, &st, "/setup/https", &admin,
-            &[("action","import"),("fqdn","srvdc2022.selest.local"),("cert", pem2.as_str())], None).await;
-        assert_eq!(r4.status(), StatusCode::BAD_REQUEST);
-        // Étape 3 : activer (dry-run Linux : la sonde HTTP échoue hors serveur -> rollback XML).
-        let r5 = post(&app, &st, "/setup/https", &admin, &[("action","activate")], None).await;
-        let body5 = body_of(r5).await;
-        assert!(body5.contains("HTTPS") || body5.contains("WinSW"), "{body5}");
-        // Action inconnue -> 400.
-        let r6 = post(&app, &st, "/setup/https", &admin, &[("action","ztrop")], None).await;
-        assert_eq!(r6.status(), StatusCode::BAD_REQUEST);
-        // Journal d'audit : les événements setup_https sont tracés.
-        assert!(has_event(&st, "setup_https_generate_ok"));
-        assert!(has_event(&st, "setup_https_import_ok"));
+        assert!(body.contains("https://srvdc2022.selest.local:5443/setup/https"), "{body}");
+        assert!(dir.path().join("tls/cert.pem").exists() && !pending.exists());
+        assert!(has_event(&st, "setup_https_install_ok"));
+        // Au prochain démarrage, la configuration active HTTPS d'elle-même.
+        let mut cfg = (*st.config).clone();
+        cfg.apply_tls_defaults(false);
+        assert_eq!(cfg.tls_bind_addr.as_deref(), Some("0.0.0.0:5443"));
+        // Annulation d'une nouvelle demande.
+        let _ = post(&app, &st, "/setup/https", &admin, &[("action","request"),("fqdn","srvdc2022.selest.local")], None).await;
+        assert!(pending.exists());
+        let r = post(&app, &st, "/setup/https", &admin, &[("action","cancel")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert!(!pending.exists());
+        let r = post(&app, &st, "/setup/https", &admin, &[("action","ztrop")], None).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -5224,6 +5240,9 @@ mod tests {
         let operator = session_cookie(&st, Role::Operator);
         assert_eq!(status(&app, "/setup/https", &reader).await, StatusCode::FORBIDDEN);
         assert_eq!(status(&app, "/setup/https", &operator).await, StatusCode::FORBIDDEN);
+        assert_eq!(status(&app, "/setup/https/csr", &operator).await, StatusCode::FORBIDDEN);
+        let r = post(&app, &st, "/setup/https", &operator, &[("action","request"),("fqdn","srvdc2022.selest.local")], None).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
         let admin = session_cookie(&st, Role::Admin);
         assert_eq!(status(&app, "/setup/https", &admin).await, StatusCode::OK);
     }

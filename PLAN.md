@@ -156,6 +156,23 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.10.0 — assistant HTTPS en un bouton
+
+1. `/setup/https` : une carte d'état (HTTPS actif ou non, nom du certificat, émetteur, date d'expiration avec
+   badge à 30 jours, autorité trouvée dans l'annuaire) et un seul bouton « Activer HTTPS » ou « Renouveler le
+   certificat ». Nom du serveur et modèle passent dans « Options avancées » (défaut : nom du certificat actuel,
+   sinon `COMPUTERNAME` + domaine détecté).
+2. Le bouton génère clé + CSR (`<data>/tls/pending`), trouve l'AC d'entreprise (`pKIEnrollmentService` sous
+   `CN=Enrollment Services,…,CN=Configuration`), soumet avec `certreq` (WebServer, puis DomainController et Machine
+   si refusé : le service tourne en compte machine), vérifie nom + EKU serverAuth + correspondance de clé, puis
+   installe (anciens fichiers gardés en `.bak` horodaté).
+3. Renouvellement rechargé à chaud (`RustlsConfig::reload_from_config`) : aucune coupure. Première activation :
+   aucun XML modifié ; sans `AD_TLS_*`, un certificat présent dans `<data>/tls` active HTTPS sur 5443 avec
+   redirection HTTP (sauf `AD_HTTP_REDIRECT` explicite) ; règle pare-feu, un redémarrage, page rouverte en https.
+4. Repli si l'AC refuse ou met en attente : raison affichée, « Vérifier si le certificat est délivré »
+   (`certreq -retrieve`), téléchargement de la CSR, collage du certificat, annulation.
+5. Supprimé : l'ancienne activation qui réécrivait un WinSW.xml (mauvais nom de service, variables perdues).
+
 ## v1.9.0 — connexion avec détection du domaine
 
 1. Page `/login` : domaine, contrôleur (et s'il répond) et chiffrement (LDAPS/StartTLS) affichés, lus sur le contrôleur

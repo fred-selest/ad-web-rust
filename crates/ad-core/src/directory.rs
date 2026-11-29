@@ -59,6 +59,8 @@ pub trait Directory: Send + Sync {
     fn discover(&self, _server: &str, _port: u16, _ssl: bool, _start_tls: bool) -> Result<crate::models::DomainInfo> {
         Err(crate::AdError::Directory("détection du domaine non disponible".into()))
     }
+    /// Autorités de certification d'entreprise (services d'inscription publiés dans la configuration).
+    fn enrollment_services(&self, _ctx: &AuthContext) -> Result<Vec<crate::models::CertAuthority>> { Ok(Vec::new()) }
     /// Vue forêt (domaines crossRef, niveaux fonctionnels, approbations). Lecture seule.
     fn forest_snapshot(&self, _ctx: &AuthContext, _limit: usize) -> Result<crate::forest::ForestSnapshot> {
         Ok(crate::forest::ForestSnapshot::default())

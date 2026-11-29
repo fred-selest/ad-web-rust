@@ -3,6 +3,7 @@ mod app;
 mod html;
 mod updater;
 mod diagnostic;
+mod https_setup;
 
 use ad_core::{audit::AuditLog, config::Config, directory::Directory, ldap_dir::LdapDirectory,
               login_guard::LoginGuard, m365::M365Client, mock_dir::MockDirectory, offboarding::OffboardStore,
@@ -16,14 +17,7 @@ use axum_server::tls_rustls::RustlsConfig;
 fn build_tls_config(config: &Config) -> anyhow::Result<RustlsConfig> {
     let cert = config.tls_cert_file.as_ref().ok_or_else(|| anyhow::anyhow!("AD_TLS_CERT_FILE manquant"))?;
     let key = config.tls_key_file.as_ref().ok_or_else(|| anyhow::anyhow!("AD_TLS_KEY_FILE manquant"))?;
-    let certs = rustls_pemfile::certs(&mut BufReader::new(std::fs::File::open(cert)?))
-        .collect::<Result<Vec<_>, _>>()?;
-    let key = rustls_pemfile::private_key(&mut BufReader::new(std::fs::File::open(key)?))?
-        .ok_or_else(|| anyhow::anyhow!("clé privée TLS illisible"))?;
-    let cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
-    Ok(RustlsConfig::from_config(Arc::new(cfg)))
+    Ok(RustlsConfig::from_config(https_setup::server_config(&std::fs::read(cert)?, &std::fs::read(key)?)?))
 }
 
 /// Redirige le clair vers HTTPS, sauf les sondes de santé.
@@ -229,6 +223,7 @@ async fn main() -> anyhow::Result<()> {
         hooks: Arc::new(updater::RealHooks),
         release_cache: Arc::new(std::sync::Mutex::new(None)),
         domain_info: Arc::new(std::sync::Mutex::new(None)),
+        tls: Arc::new(std::sync::OnceLock::new()),
         favorites: Arc::new(ad_core::favorites::FavoriteStore::new(&config.data_dir)?),
         stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         update_progress: Arc::new(std::sync::Mutex::new(Default::default())),
@@ -268,6 +263,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("AD Web Rust écoute sur {} (mock={})", config.bind_addr, config.mock);
     if let Some(addr) = config.tls_bind_addr.clone() {
         let tls = build_tls_config(&config)?;
+        let _ = state.tls.set(tls.clone());
         let tls_addr: SocketAddr = addr.parse()?;
         let https_router = router.clone();
         tokio::spawn(async move {

@@ -980,6 +980,99 @@ fn progress_card(title: &str, value: Option<u8>, steps: &[&str], current: usize,
         t = e(title), n = e(note))
 }
 
+/// Données de la page `/setup/https`.
+pub struct HttpsView {
+    /// Écoute HTTPS en service.
+    pub active: bool,
+    pub port: u16,
+    /// Certificat servi (ou installé, en attente de redémarrage) ; `None` si aucun fichier.
+    pub cert: Option<Result<crate::https_setup::CertInfo, String>>,
+    pub pending: Option<crate::https_setup::Pending>,
+    /// Autorité d'entreprise trouvée dans l'annuaire (`serveur\autorité`).
+    pub ca: Option<String>,
+    /// Nom proposé pour le certificat.
+    pub fqdn: String,
+    pub template: String,
+    /// Le certificat peut être remplacé sans redémarrage.
+    pub hot_reload: bool,
+}
+
+pub fn https_page(csrf: &str, v: &HttpsView) -> String {
+    let c = e(csrf);
+    let state = if v.active { format!("<span class=\"badge ok\">🔒 Actif (port {})</span>", v.port) }
+        else { "<span class=\"badge warn\">Inactif : le site est servi en HTTP non chiffré</span>".to_string() };
+    let cert_rows = match &v.cert {
+        None => "<dt>Certificat</dt><dd class=\"muted\">aucun</dd>".to_string(),
+        Some(Err(err)) => format!("<dt>Certificat</dt><dd><span class=\"badge bad\">illisible</span> {}</dd>", e(err)),
+        Some(Ok(i)) => {
+            let (cls, txt) = if i.days < 0 { ("bad", "expiré".to_string()) }
+                else if i.days <= 30 { ("warn", format!("dans {} jour(s) : à renouveler", i.days)) }
+                else { ("ok", format!("dans {} jours", i.days)) };
+            let names = if i.sans.is_empty() { i.cn.clone() } else { i.sans.join(", ") };
+            format!("<dt>Certificat pour</dt><dd>{}</dd><dt>Délivré par</dt><dd>{}</dd><dt>Expire le</dt><dd>{} <span class=\"badge {cls}\">{}</span></dd>",
+                e(&names), e(&i.issuer), e(&i.not_after), e(&txt))
+        }
+    };
+    let ca = match &v.ca {
+        Some(ca) => format!("<code>{}</code>", e(ca)),
+        None => "<span class=\"badge warn\">aucune trouvée</span> <span class=\"hint\">le certificat devra être obtenu à la main</span>".to_string(),
+    };
+    let waiting = if !v.active && matches!(v.cert, Some(Ok(_))) {
+        "<div class=\"alert\">Un certificat est installé : HTTPS démarrera au prochain redémarrage du service.</div>"
+    } else { "" };
+    let expiring = matches!(&v.cert, Some(Ok(i)) if i.days <= 30);
+    let (button, explain) = if v.pending.is_some() {
+        ("Recommencer la demande", "Abandonne la demande en cours et en soumet une nouvelle à l'autorité.")
+    } else if v.active {
+        ("Renouveler le certificat", if v.hot_reload {
+            "Demande un nouveau certificat à l'autorité de l'annuaire et le met en service immédiatement, sans coupure. L'ancien est conservé en copie de sauvegarde."
+        } else { "Demande un nouveau certificat à l'autorité de l'annuaire ; il sera utilisé au prochain redémarrage du service." })
+    } else {
+        ("Activer HTTPS", "Demande un certificat à l'autorité de l'annuaire, l'installe puis redémarre le service une fois (quelques secondes) : la page s'ouvrira ensuite en https://.")
+    };
+    let btn_class = if v.active && !expiring && v.pending.is_none() { " class=\"btn secondary\"" } else { "" };
+    let main = format!(r#"<div class="card"><h2>État</h2>{waiting}<dl class="props"><dt>HTTPS</dt><dd>{state}</dd>{cert_rows}<dt>Autorité de certification</dt><dd>{ca}</dd></dl>
+<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="request">
+<p><button type="submit"{btn_class}>{button}</button></p><p class="hint">{explain}</p>
+<details><summary>Options avancées</summary>
+<label>Nom du serveur dans le certificat<input name="fqdn" value="{fqdn}" required></label><p class="hint">Nom complet utilisé dans l'adresse du site (par défaut, celui de ce serveur).</p>
+<label>Modèle de certificat<input name="template" value="{tpl}"></label><p class="hint">Modèle de l'autorité à utiliser en premier ; DomainController et Machine sont essayés ensuite.</p>
+</details></form></div>"#,
+        fqdn = e(&v.fqdn), tpl = e(&v.template));
+    let pending = match &v.pending {
+        None => String::new(),
+        Some(p) => {
+            let reason = if p.error.is_empty() { String::new() } else { format!("<div class=\"alert error\">{}</div>", e(&p.error)) };
+            let retrieve = if p.request_id.is_empty() { String::new() } else { format!(
+                r#"<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="retrieve"><button type="submit">Vérifier si le certificat est délivré</button></form><p class="hint">Une fois la demande n° {} approuvée sur l'autorité.</p>"#, e(&p.request_id)) };
+            format!(r#"<div class="card"><h2>Demande en cours</h2>{reason}
+<p>Certificat demandé pour <strong>{fqdn}</strong> le {created}{via}.</p>{retrieve}
+<h3>Terminer à la main</h3><ol>
+<li><a href="/setup/https/csr" download>Télécharger la demande</a> (fichier .csr).</li>
+<li>La faire signer par l'autorité, par exemple sur le serveur de certificats : <code>certreq -submit -attrib "CertificateTemplate:WebServer" ad-web-request.csr cert.cer</code></li>
+<li>Coller ci-dessous le contenu du certificat obtenu.</li></ol>
+<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="install">
+<label>Certificat (texte commençant par -----BEGIN CERTIFICATE-----)<textarea name="cert" rows="8" required></textarea></label>
+<button type="submit">Installer le certificat</button></form>
+<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="cancel"><p><button type="submit" class="btn secondary">Annuler la demande</button></p></form></div>"#,
+                fqdn = e(&p.fqdn), created = e(&p.created),
+                via = if p.ca.is_empty() { String::new() } else { format!(" auprès de <code>{}</code>{}", e(&p.ca),
+                    if p.template.is_empty() { String::new() } else { format!(" (modèle {})", e(&p.template)) }) })
+        }
+    };
+    layout_at("/setup/https", "Configuration HTTPS", csrf, &format!("{main}{pending}"))
+}
+
+/// Après la première installation : redémarrage puis ouverture de la page en HTTPS.
+pub fn https_restart_page(csrf: &str, url: &str) -> String {
+    let card = progress_card("Activation de HTTPS", None,
+        &["Certificat obtenu et vérifié", "Redémarrage du service", "Ouverture en HTTPS"], 2,
+        "Cette page s'ouvre en HTTPS dans 20 s. Si elle ne répond pas, utiliser le lien ci-dessous.");
+    with_refresh(layout_at("/setup/https", "Activation de HTTPS", csrf, &format!(
+        "<div class=\"flash ok\" role=\"status\"><span>Certificat installé. Le service redémarre pour activer HTTPS.</span></div>{card}<p><a href=\"{u}\">{u}</a></p>",
+        u = e(url))), 20, url)
+}
+
 /// Page de redémarrage : revient seule sur /update (meta refresh, aucun script).
 pub fn restart_page(csrf:&str, message:&str) -> String {
     let card = progress_card("Redémarrage du service", None,
