@@ -125,6 +125,49 @@ impl LdapDirectory {
         &self.contexts
     }
 
+    /// Zones DNS intégrées à l'AD (nom, DN) : partitions DomainDnsZones et ForestDnsZones, puis CN=System.
+    fn dns_zones(&self, ctx: &AuthContext) -> Vec<(String, String)> {
+        let forest_root = self.search_entries(ctx, "", Scope::Base, "(objectClass=*)", &["rootDomainNamingContext"], 1)
+            .ok().and_then(|v| v.first().map(|e| attr(e, "rootDomainNamingContext"))).filter(|c| !c.is_empty())
+            .unwrap_or_else(|| ctx.base_dn.clone());
+        let mut out = Vec::new();
+        for root in [format!("CN=MicrosoftDNS,DC=DomainDnsZones,{}", ctx.base_dn), format!("CN=MicrosoftDNS,DC=ForestDnsZones,{forest_root}"),
+                     format!("CN=MicrosoftDNS,CN=System,{}", ctx.base_dn)] {
+            let Ok(zones) = self.search_entries(ctx, &root, Scope::OneLevel, "(objectClass=dnsZone)", &["name"], 50) else { continue };
+            for z in zones {
+                let name = attr(&z, "name").to_ascii_lowercase();
+                if name.is_empty() || name.starts_with('_') || name.starts_with("..") || name.ends_with(".arpa") || name == "rootdnsservers" { continue; }
+                if !out.iter().any(|(n, _): &(String, String)| *n == name) { out.push((name, z.dn.clone())); }
+            }
+        }
+        out
+    }
+
+    /// Nœud DNS de `fqdn` : DN, état actuel (supprimé ?, enregistrements bruts) s'il existe, série de la zone.
+    #[allow(clippy::type_complexity)]
+    fn dns_node(&self, ctx: &AuthContext, fqdn: &str) -> Result<(String, Option<(bool, Vec<Vec<u8>>)>, u32)> {
+        let zones = self.dns_zones(ctx);
+        let names: Vec<String> = zones.iter().map(|(n, _)| n.clone()).collect();
+        let (zone, node) = crate::dns::split_zone(fqdn, &names)
+            .ok_or_else(|| AdError::NotFound(format!("aucune zone DNS de l'annuaire ne contient {fqdn}")))?;
+        if node == "@" || !node.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+            return Err(AdError::Directory(format!("nom DNS non modifiable ici : {fqdn}")));
+        }
+        let zone_dn = zones.iter().find(|(n, _)| n == zone).map(|(_, d)| d.clone()).unwrap_or_default();
+        let read = |dn: &str| -> Option<(bool, Vec<Vec<u8>>)> {
+            let shared = self.conn(&ctx.id).ok()?;
+            let mut conn = Self::lock_conn(&shared).ok()?;
+            let (entries, _) = conn.with_timeout(self.op_timeout).search(dn, Scope::Base, "(objectClass=dnsNode)", vec!["dnsRecord", "dNSTombstoned"]).ok()?.success().ok()?;
+            let e = SearchEntry::construct(entries.into_iter().next()?);
+            let mut recs: Vec<Vec<u8>> = e.bin_attrs.get("dnsRecord").cloned().unwrap_or_default();
+            recs.extend(e.attrs.get("dnsRecord").cloned().unwrap_or_default().into_iter().map(String::into_bytes));
+            Some((attr(&e, "dNSTombstoned").eq_ignore_ascii_case("TRUE"), recs))
+        };
+        let serial = read(&format!("DC=@,{zone_dn}")).and_then(|(_, r)| r.iter().filter_map(|x| crate::dns::decode(x)).find_map(|x| x.soa_serial())).unwrap_or(1);
+        let dn = format!("DC={node},{zone_dn}");
+        Ok((dn.clone(), read(&dn), serial))
+    }
+
     pub fn search_entries(
         &self,
         ctx: &AuthContext,
@@ -1062,6 +1105,47 @@ impl Directory for LdapDirectory {
     /// `cn`/`name`, `uNCName` (chemin), `description`, `hostComputer` (lecture seule).
     fn forest_snapshot(&self, ctx: &AuthContext, limit: usize) -> Result<crate::forest::ForestSnapshot> {
         crate::forest::read_forest(ctx, self, limit)
+    }
+
+    fn dns_add_a(&self, ctx: &AuthContext, fqdn: &str, ip: std::net::Ipv4Addr) -> Result<crate::dns::Change> {
+        use crate::dns;
+        let (dn, existing, serial) = self.dns_node(ctx, fqdn)?;
+        let ours = dns::encode_a(ip, dns::DEFAULT_TTL, serial);
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        match existing {
+            None => {
+                let attrs: Vec<(Vec<u8>, HashSet<Vec<u8>>)> = vec![
+                    (b"objectClass".to_vec(), HashSet::from([b"top".to_vec(), b"dnsNode".to_vec()])),
+                    (b"dnsRecord".to_vec(), HashSet::from([ours])),
+                ];
+                conn.with_timeout(self.op_timeout).add(&dn, attrs)?.success()?;
+                Ok(dns::Change::Created)
+            }
+            Some((tombstoned, records)) => {
+                let live: Vec<dns::Record> = if tombstoned { Vec::new() } else { records.iter().filter_map(|r| dns::decode(r)).filter(|r| r.rtype != 0).collect() };
+                if live.iter().any(|r| r.ipv4() == Some(ip)) { return Ok(dns::Change::Present); }
+                if !live.is_empty() { return Ok(dns::Change::Conflict(live.iter().map(dns::Record::describe).collect())); }
+                // Nœud vide ou supprimé (tombstone) : il est réutilisé.
+                conn.with_timeout(self.op_timeout).modify(&dn, vec![
+                    Mod::Replace(b"dnsRecord".to_vec(), HashSet::from([ours])),
+                    Mod::Replace(b"dNSTombstoned".to_vec(), HashSet::from([b"FALSE".to_vec()])),
+                ])?.success()?;
+                Ok(dns::Change::Created)
+            }
+        }
+    }
+
+    fn dns_remove_a(&self, ctx: &AuthContext, fqdn: &str, ip: std::net::Ipv4Addr) -> Result<bool> {
+        use crate::dns;
+        let (dn, existing, _) = self.dns_node(ctx, fqdn)?;
+        let Some((false, records)) = existing else { return Ok(false) };
+        let live: Vec<dns::Record> = records.iter().filter_map(|r| dns::decode(r)).collect();
+        if live.len() != 1 || live[0].ipv4() != Some(ip) { return Ok(false); }
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).delete(&dn)?.success()?;
+        Ok(true)
     }
 
     fn host_names(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<String>> {

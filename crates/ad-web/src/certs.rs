@@ -220,12 +220,18 @@ impl rustls::client::danger::ServerCertVerifier for ReadOnly {
 /// Connexion TLS à `host:port` et lecture du certificat présenté (bloquant, borné par `PROBE_TIMEOUT`).
 pub fn probe(host: &str, port: u16) -> Result<CertStatus, String> { probe_timeout(host, port, PROBE_TIMEOUT) }
 
-fn probe_timeout(host: &str, port: u16, timeout: Duration) -> Result<CertStatus, String> {
+/// Client TLS qui accepte tout certificat présenté (lecture des certificats, relais vers un service
+/// interne au certificat auto-signé). La signature de la poignée de main reste contrôlée.
+pub(crate) fn accept_any_client_config() -> Result<rustls::ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+    Ok(rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions().map_err(|e| e.to_string())?
         .dangerous().with_custom_certificate_verifier(Arc::new(ReadOnly(provider)))
-        .with_no_client_auth();
+        .with_no_client_auth())
+}
+
+fn probe_timeout(host: &str, port: u16, timeout: Duration) -> Result<CertStatus, String> {
+    let config = accept_any_client_config()?;
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| "nom d'hôte invalide".to_string())?;
     let mut conn = rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
     // Toutes les adresses du nom (IPv6 puis IPv4…) : un service peut n'écouter que sur l'une d'elles.

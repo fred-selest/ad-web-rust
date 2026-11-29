@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ad-core"
-version = "1.13.0"
+version = "1.14.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "ad-web"
-version = "1.13.0"
+version = "1.14.0"
 dependencies = [
  "ad-core",
  "anyhow",
@@ -38,6 +38,9 @@ dependencies = [
  "axum-server",
  "base64 0.22.1",
  "chrono",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "rcgen",
  "reqwest",
  "ring",
@@ -47,6 +50,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tower-http",
  "tracing",

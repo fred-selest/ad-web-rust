@@ -61,6 +61,7 @@ const NAV_GROUPS: &[(&str, &[(&str, &str, &str, u8)])] = &[
     ("Administration", &[
         ("/domains", "Domaines", "🌐", 0), ("/diagnostic", "Diagnostic", "🩺", 2), ("/update", "Mise à jour", "⬆️", 2),
         ("/setup/https", "Configuration HTTPS", "🔏", 2), ("/certificats", "Certificats", "📜", 2),
+        ("/sites", "Sites locaux", "🔀", 2),
     ]),
 ];
 
@@ -1682,6 +1683,73 @@ pub fn certs_page(csrf: &str, list: &[crate::certs::CertStatus], age_secs: u64, 
 <form method="post" action="/certificats/refresh" class="inline"><input type="hidden" name="csrf_token" value="{c}"><button class="btn secondary">Vérifier maintenant</button></form></div>
 <div class="table-wrap"><table><thead><tr><th scope="col">Service</th><th scope="col">État</th><th scope="col">Noms</th><th scope="col">Émetteur</th><th scope="col">Expire le</th><th scope="col">Action</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}
 <p class="muted">Dernière vérification {when} · contrôle automatique toutes les 6 h · alerte {w} jours avant l'expiration.</p></div>{add}"#, w = crate::certs::WARN_DAYS))
+}
+
+pub struct SiteRow {
+    pub site: crate::sites::Site,
+    /// Jours restants et date d'expiration du certificat installé.
+    pub cert: Option<(i64, String)>,
+}
+
+pub struct SitesView {
+    pub rows: Vec<SiteRow>,
+    pub status: crate::sites::ListenStatus,
+    pub port: u16,
+    /// Adresse IPv4 de ce serveur, proposée pour l'enregistrement DNS.
+    pub default_ip: String,
+    pub domain: String,
+}
+
+/// Page `/sites` : services internes publiés en HTTPS (certificat de l'autorité, enregistrement DNS, relais).
+pub fn sites_page(csrf: &str, v: &SitesView, can_edit: bool) -> String {
+    let c = e(csrf);
+    let port = if v.port == 443 { String::new() } else { format!(":{}", v.port) };
+    let rows: String = v.rows.iter().map(|r| {
+        let s = &r.site;
+        let cert = match (&r.cert, s.error.is_empty()) {
+            (Some((d, until)), true) if *d < 0 => format!(r#"<span class="badge bad">expiré le {}</span>"#, e(until)),
+            (Some((d, until)), true) if *d <= crate::sites::RENEW_DAYS => format!(r#"<span class="badge warn">expire le {} ({d} j)</span>"#, e(until)),
+            (Some((_, until)), true) => format!(r#"<span class="badge ok">valide jusqu'au {}</span>"#, e(until)),
+            (cur, false) => format!(r#"{}<span class="badge {}">{}</span><br><span class="muted">{}</span>"#,
+                cur.as_ref().map(|(_, u)| format!("<span class=\"badge ok\">valide jusqu'au {}</span> ", e(u))).unwrap_or_default(),
+                if s.request_id.is_empty() { "bad" } else { "warn" },
+                if s.request_id.is_empty() { "non obtenu" } else { "en attente d'approbation" }, e(&s.error)),
+            (None, true) => r#"<span class="badge warn">aucun certificat</span>"#.to_string(),
+        };
+        let dns = if s.dns_ip.is_empty() { r#"<span class="muted">non géré ici</span>"#.to_string() } else { format!("A {} <span class=\"muted\">(créé par AD Web)</span>", e(&s.dns_ip)) };
+        let actions = if can_edit {
+            let n = e(&s.name);
+            format!(r#"<form method="post" action="/sites/renew" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="name" value="{n}"><button class="btn secondary">{t}</button></form>
+<form method="post" action="/sites/remove" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="name" value="{n}"><button class="btn secondary">Retirer</button></form>"#,
+                t = if r.cert.is_some() && s.error.is_empty() { "Renouveler" } else { "Obtenir le certificat" })
+        } else { String::new() };
+        format!(r#"<tr><td data-label="Site"><a href="https://{n}{port}/" target="_blank" rel="noopener"><strong>{n}</strong></a></td><td data-label="Adresse interne"><code>{u}</code></td><td data-label="Certificat">{cert}</td><td data-label="DNS">{dns}</td><td data-label="Action">{actions}</td></tr>"#,
+            n = e(&s.name), u = e(&s.upstream))
+    }).collect();
+    let empty = if v.rows.is_empty() { r#"<div class="empty-state"><p>Aucun site publié.</p><p class="muted">Ajoutez un service interne ci-dessous : AD Web lui donne un nom en HTTPS avec un certificat de l'autorité du domaine.</p></div>"# } else { "" };
+    let status = match &v.status.https {
+        Some(Ok(addr)) => {
+            let http = match &v.status.http {
+                Some(Ok(_)) => " · redirection HTTP → HTTPS active".to_string(),
+                Some(Err(err)) => format!(" · pas de redirection HTTP ({})", e(err)),
+                None => String::new(),
+            };
+            format!(r#"<p class="muted">Relais en service sur {}{http}.</p>"#, e(addr))
+        }
+        Some(Err(err)) => format!(r#"<div class="alert">Relais HTTPS arrêté : {}</div>"#, e(err)),
+        None => r#"<p class="muted">Le relais démarre avec le premier site.</p>"#.to_string(),
+    };
+    let add = if can_edit { format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Publier un service</h2></div>
+<form method="post" action="/sites/add"><input type="hidden" name="csrf_token" value="{c}">
+<label>Nom du site<input name="name" required placeholder="os.{d}" autocomplete="off"></label>
+<label>Adresse interne<input name="upstream" required placeholder="http://192.168.10.7:8770/" autocomplete="off"></label>
+<label class="check"><input type="checkbox" name="dns" value="1" checked> Créer l'enregistrement DNS (zone de l'annuaire) vers ce serveur :</label>
+<label>Adresse IPv4 de ce serveur<input name="ip" value="{ip}" placeholder="192.168.10.252" autocomplete="off"></label>
+<button type="submit">Publier</button></form>
+<p class="hint">AD Web demande un certificat à l'autorité du domaine (modèle WebServer) : il est approuvé par les postes du domaine et renouvelé automatiquement 30 jours avant l'expiration. Le compte de ce serveur doit avoir le droit « Inscrire » sur ce modèle. Les requêtes reçues sur le port {p} pour ce nom sont relayées vers l'adresse interne (WebSocket compris) ; un service interne en HTTPS est contacté sans vérifier son certificat.</p></div>"#,
+        d = e(&v.domain), ip = e(&v.default_ip), p = v.port) } else { String::new() };
+    layout_at("/sites", "Sites locaux", csrf, &format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Sites publiés</h2></div>{status}
+<div class="table-wrap"><table><thead><tr><th scope="col">Site</th><th scope="col">Adresse interne</th><th scope="col">Certificat</th><th scope="col">DNS</th><th scope="col">Action</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>{add}"#))
 }
 
 pub fn locked_page(csrf:&str, users:&[ad_core::models::User], can_write:bool) -> String {

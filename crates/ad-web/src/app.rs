@@ -67,6 +67,8 @@ pub struct AppState {
     pub domain_info: Arc<std::sync::Mutex<Option<(std::time::Instant, std::result::Result<ad_core::models::DomainInfo, String>)>>>,
     /// Dernière vérification des certificats (page `/certificats`, alertes, tableau de bord).
     pub cert_cache: Arc<std::sync::Mutex<CertCache>>,
+    /// Sites locaux publiés en HTTPS par le relais intégré.
+    pub sites: Arc<crate::sites::Sites>,
 }
 
 /// Résultat de la dernière vérification des certificats et dernière synthèse journalisée.
@@ -962,6 +964,10 @@ pub fn router(state: AppState) -> Router {
         .route("/certificats/remove", post(certs_remove))
         .route("/certificats/refresh", post(certs_refresh))
         .route("/certificats/discover", post(certs_discover))
+        .route("/sites", get(sites_get))
+        .route("/sites/add", post(sites_add))
+        .route("/sites/remove", post(sites_remove))
+        .route("/sites/renew", post(sites_renew))
         .route("/m365", get(m365_page))
         .route("/m365/connect", post(m365_connect_post))
         .route("/audit", get(audit_page))
@@ -1843,6 +1849,14 @@ pub(crate) async fn check_certs(st: &AppState) -> Vec<crate::certs::CertStatus> 
             let port = if c.ldap_ssl { c.ldap_port } else { 636 };
             probes.push(("Contrôleur de domaine (LDAPS)".to_string(), cs::Target { host: c.ldap_host.clone(), port, label: String::new(), auto: false }, false));
         }
+        for s in crate::sites::load(&c.data_dir) {
+            let p = s.cert_path(&c.data_dir);
+            if p.exists() {
+                let mut st = cs::from_pem_file(&p, &s.name).unwrap_or_else(|e| cs::CertStatus { error: Some(e), ..Default::default() });
+                st.label = format!("Site local {}", s.name);
+                builtin.push(st);
+            }
+        }
         for t in cs::load_targets(&c.data_dir) {
             let label = if t.label.is_empty() { t.host.clone() } else { t.label.clone() };
             probes.push((label, t, true));
@@ -1995,6 +2009,180 @@ async fn certs_refresh(State(st): State<AppState>, headers: header::HeaderMap, F
     if let Err(r) = check_csrf(&st, &id, &f.csrf_token) { return r; }
     certs_invalidate(&st);
     redirect("/certificats")
+}
+
+/// Sérialise les modifications de la liste des sites.
+static SITES_STORE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Page `/sites` : services internes publiés en HTTPS par AD Web.
+async fn sites_get(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c)=>c, Err(r)=>return r };
+    let can_edit = ctx.role.allows(Permission::ManageUpdates) && ctx.role.can_write();
+    let data = st.config.data_dir.clone();
+    let host = st.config.ldap_host.clone();
+    let (rows, ip) = tokio::task::spawn_blocking(move || {
+        let rows: Vec<h::SiteRow> = crate::sites::load(&data).into_iter().map(|s| {
+            let cert = crate::sites::cert_days(&data, &s);
+            h::SiteRow { site: s, cert }
+        }).collect();
+        (rows, crate::sites::local_ipv4_towards(&host).map(|i| i.to_string()).unwrap_or_default())
+    }).await.unwrap_or_default();
+    let view = h::SitesView { rows, status: st.sites.status(), port: st.sites.https_port(), default_ip: ip, domain: ctx.domain.clone() };
+    html(StatusCode::OK, h::sites_page(&session.csrf, &view, can_edit))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SitesForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub name: String,
+    #[serde(default)] pub upstream: String,
+    #[serde(default)] pub dns: String,
+    #[serde(default)] pub ip: String,
+}
+
+/// Autorité proposant le modèle des sites (sinon la première trouvée).
+async fn site_ca(st: &AppState, ctx: &AuthContext) -> String {
+    let (dir, ctx) = (st.directory.clone(), ctx.clone());
+    let cas = run_blocking(move || dir.enrollment_services(&ctx)).await.unwrap_or_default();
+    cas.iter().find(|c| c.offers(crate::sites::TEMPLATE)).or(cas.first()).map(|c| c.config_string()).unwrap_or_default()
+}
+
+async fn sites_add(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<SitesForm>) -> Response {
+    use crate::sites;
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "sites_add") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "sites_add", Permission::ManageUpdates) { return r; }
+    let name = f.name.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !sites::valid_name(&name) {
+        note_action("warn", "Nom invalide : indiquer le nom complet, par exemple os.selest.local.");
+        return redirect("/sites");
+    }
+    let up = match sites::parse_upstream(&f.upstream) { Ok(u) => u, Err(e) => { note_action("warn", &format!("Adresse interne refusée : {e}")); return redirect("/sites"); } };
+    let want_dns = f.dns == "1";
+    let ip: Option<std::net::Ipv4Addr> = if want_dns {
+        match f.ip.trim().parse() { Ok(ip) => Some(ip), Err(_) => { note_action("warn", "Adresse IPv4 de ce serveur invalide (enregistrement DNS)."); return redirect("/sites"); } }
+    } else { None };
+    let _g = SITES_STORE.lock().await;
+    let mut list = sites::load(&st.config.data_dir);
+    if list.iter().any(|s| s.name == name) { note_action("warn", &format!("{name} est déjà publié.")); return redirect("/sites"); }
+    if list.len() >= sites::MAX_SITES { note_action("warn", &format!("Limite de {} sites atteinte.", sites::MAX_SITES)); return redirect("/sites"); }
+    let mut site = sites::Site { name: name.clone(), upstream: up.normalized(), ca: site_ca(&st, &w.ctx).await,
+        created: chrono::Local::now().format("%d/%m/%Y %H:%M").to_string(), ..Default::default() };
+    let mut notes = Vec::new();
+    let mut level = "ok";
+    if let Some(ip) = ip {
+        let (dir, ctx, n) = (st.directory.clone(), w.ctx.clone(), name.clone());
+        match run_blocking(move || dir.dns_add_a(&ctx, &n, ip)).await {
+            Ok(ad_core::dns::Change::Created) => { site.dns_ip = ip.to_string(); notes.push(format!("DNS : {name} → {ip} créé (actif sous 3 min environ)")); }
+            Ok(ad_core::dns::Change::Present) => notes.push(format!("DNS : {name} → {ip} existait déjà")),
+            Ok(ad_core::dns::Change::Conflict(v)) => { level = "warn"; notes.push(format!("DNS non modifié : {name} existe déjà ({}) ; le faire pointer vers {ip}", v.join(", "))); }
+            Err(e) => { level = "warn"; notes.push(format!("DNS non créé : {e}")); }
+        }
+    }
+    let data = st.config.data_dir.clone();
+    let (site, cert) = tokio::task::spawn_blocking(move || { let r = sites::obtain_cert(&data, &mut site); (site, r) }).await
+        .unwrap_or_else(|e| (sites::Site { name: name.clone(), ..Default::default() }, Err(e.to_string())));
+    match &cert {
+        Ok(_) => notes.push("certificat délivré par l'autorité".into()),
+        Err(e) => { level = "warn"; notes.push(format!("certificat non obtenu : {e}")); }
+    }
+    list.push(site.clone());
+    if let Err(e) = sites::save(&st.config.data_dir, &list) {
+        return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &format!("Liste des sites non enregistrée : {e}"));
+    }
+    st.sites.reload();
+    st.sites.ensure_listening();
+    certs_invalidate(&st);
+    audit_result(&st, "sites_add", &w.session.username, &w.ctx.domain, &format!("{name} → {} ; {}", site.upstream, notes.join(" ; ")));
+    note_action(level, &format!("{name} → {} : {}.", site.upstream, notes.join(" ; ")));
+    redirect("/sites")
+}
+
+async fn sites_remove(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<SitesForm>) -> Response {
+    use crate::sites;
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "sites_remove") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "sites_remove", Permission::ManageUpdates) { return r; }
+    let _g = SITES_STORE.lock().await;
+    let mut list = sites::load(&st.config.data_dir);
+    let Some(pos) = list.iter().position(|s| s.name == f.name) else { return redirect("/sites") };
+    let site = list.remove(pos);
+    if let Err(e) = sites::save(&st.config.data_dir, &list) {
+        return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &format!("Liste des sites non enregistrée : {e}"));
+    }
+    sites::remove_files(&st.config.data_dir, &site.name);
+    st.sites.reload();
+    certs_invalidate(&st);
+    let mut dns = String::new();
+    if let Ok(ip) = site.dns_ip.parse::<std::net::Ipv4Addr>() {
+        let (dir, ctx, n) = (st.directory.clone(), w.ctx.clone(), site.name.clone());
+        dns = match run_blocking(move || dir.dns_remove_a(&ctx, &n, ip)).await {
+            Ok(true) => format!(" ; enregistrement DNS {} → {ip} retiré", site.name),
+            Ok(false) => " ; enregistrement DNS modifié entre-temps, conservé".into(),
+            Err(e) => format!(" ; enregistrement DNS non retiré : {e}"),
+        };
+    }
+    audit_result(&st, "sites_remove", &w.session.username, &w.ctx.domain, &format!("{}{dns}", site.name));
+    note_action("ok", &format!("{} n'est plus publié{dns}.", site.name));
+    redirect("/sites")
+}
+
+async fn sites_renew(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<SitesForm>) -> Response {
+    use crate::sites;
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "sites_renew") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "sites_renew", Permission::ManageUpdates) { return r; }
+    let _g = SITES_STORE.lock().await;
+    let mut list = sites::load(&st.config.data_dir);
+    let Some(pos) = list.iter().position(|s| s.name == f.name) else { return redirect("/sites") };
+    if list[pos].ca.is_empty() { list[pos].ca = site_ca(&st, &w.ctx).await; }
+    let (data, mut site) = (st.config.data_dir.clone(), list[pos].clone());
+    let (site, r) = tokio::task::spawn_blocking(move || { let r = sites::obtain_cert(&data, &mut site); (site, r) }).await
+        .unwrap_or_else(|e| (list[pos].clone(), Err(e.to_string())));
+    list[pos] = site;
+    let _ = sites::save(&st.config.data_dir, &list);
+    st.sites.reload();
+    st.sites.ensure_listening();
+    certs_invalidate(&st);
+    match r {
+        Ok(summary) => { audit_result(&st, "sites_renew_ok", &w.session.username, &w.ctx.domain, &format!("{} : {summary}", f.name)); note_action("ok", &format!("Certificat de {} installé et en service.", f.name)); }
+        Err(e) => { audit_result(&st, "sites_renew_fail", &w.session.username, &w.ctx.domain, &format!("{} : {e}", f.name)); note_action("warn", &format!("Certificat de {} non obtenu : {e}", f.name)); }
+    }
+    redirect("/sites")
+}
+
+/// Renouvellement automatique (toutes les 12 h) des certificats de sites à moins de 30 jours de l'expiration,
+/// et récupération des demandes approuvées entre-temps. Aucune session n'est nécessaire (certreq, compte du service).
+pub fn spawn_site_renewer(st: &AppState) {
+    let st = st.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(12 * 3600));
+        loop {
+            tick.tick().await;
+            let _g = SITES_STORE.lock().await;
+            let data = st.config.data_dir.clone();
+            let done = tokio::task::spawn_blocking(move || {
+                let mut list = crate::sites::load(&data);
+                let mut log = Vec::new();
+                for s in list.iter_mut() {
+                    let due = crate::sites::cert_days(&data, s).map_or(!s.ca.is_empty(), |(d, _)| d < crate::sites::RENEW_DAYS);
+                    if !due || s.ca.is_empty() { continue; }
+                    let r = crate::sites::obtain_cert(&data, s);
+                    log.push((s.name.clone(), r));
+                }
+                if !log.is_empty() { let _ = crate::sites::save(&data, &list); }
+                log
+            }).await.unwrap_or_default();
+            if done.is_empty() { continue; }
+            st.sites.reload();
+            certs_invalidate(&st);
+            for (name, r) in done {
+                match r {
+                    Ok(_) => audit_result(&st, "sites_renew_ok", "système", "", &name),
+                    Err(e) => audit_result(&st, "sites_renew_fail", "système", "", &format!("{name} : {e}")),
+                }
+            }
+        }
+    });
 }
 
 /// Page `/setup/https` : état du certificat et un seul bouton (activer ou renouveler).
@@ -4033,6 +4221,7 @@ mod tests {
             release_cache: Arc::new(std::sync::Mutex::new(None)),
             domain_info: Arc::new(std::sync::Mutex::new(None)),
             cert_cache: Default::default(),
+            sites: Arc::new(crate::sites::Sites::new(dir, None, None)),
             tls: Arc::new(std::sync::OnceLock::new()),
             favorites: Arc::new(ad_core::favorites::FavoriteStore::new(dir).unwrap()),
             stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -4889,6 +5078,51 @@ mod tests {
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert!(crate::certs::load_targets(&st.config.data_dir).is_empty());
         assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("certs_discover")));
+    }
+
+    #[tokio::test]
+    async fn local_sites_are_admin_only_create_dns_and_keep_failed_certificates_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, mock) = build_state(dir.path(), "", 1000, 1000);
+        let app = router(st.clone());
+        let (reader, operator, admin) = (session_cookie(&st, Role::ReadOnly), session_cookie(&st, Role::Operator), session_cookie(&st, Role::Admin));
+        for c in [&reader, &operator] { assert_ne!(get_body(&app, "/sites", c).await.0, StatusCode::OK); }
+        let (code, body) = get_body(&app, "/sites", &admin).await;
+        assert!(code == StatusCode::OK && body.contains("Publier un service") && body.contains("Aucun site publié"));
+        let form = [("name", "OS.selest.local"), ("upstream", "http://192.168.10.7:8770/"), ("dns", "1"), ("ip", "192.168.10.252")];
+        let r = post(&app, &st, "/sites/add", &operator, &form, None).await;
+        assert_ne!(r.status(), StatusCode::SEE_OTHER);
+        assert!(crate::sites::load(&st.config.data_dir).is_empty());
+        for bad in [[("name", "os"), ("upstream", "http://x/"), ("dns", ""), ("ip", "")], [("name", "os.selest.local"), ("upstream", "ftp://x/"), ("dns", ""), ("ip", "")],
+                    [("name", "os.selest.local"), ("upstream", "http://x/"), ("dns", "1"), ("ip", "pas-une-ip")]] {
+            assert_eq!(post(&app, &st, "/sites/add", &admin, &bad, None).await.status(), StatusCode::SEE_OTHER);
+        }
+        assert!(crate::sites::load(&st.config.data_dir).is_empty());
+        // Hors Windows, certreq est absent : le site est enregistré, l'erreur affichée, le DNS créé.
+        assert_eq!(post(&app, &st, "/sites/add", &admin, &form, None).await.status(), StatusCode::SEE_OTHER);
+        let saved = crate::sites::load(&st.config.data_dir);
+        assert_eq!(saved.len(), 1);
+        assert_eq!((saved[0].name.as_str(), saved[0].upstream.as_str(), saved[0].dns_ip.as_str(), saved[0].ca.as_str()),
+            ("os.selest.local", "http://192.168.10.7:8770/", "192.168.10.252", "dc-demo.selest.local\\SELEST-DEMO-CA"));
+        assert!(!saved[0].error.is_empty());
+        assert_eq!(mock.dns_a("os.selest.local"), vec![std::net::Ipv4Addr::new(192, 168, 10, 252)]);
+        assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_add")));
+        let (_, body) = get_body(&app, "/sites", &admin).await;
+        assert!(body.contains("os.selest.local") && body.contains("non obtenu") && body.contains("Obtenir le certificat") && body.contains("créé par AD Web"));
+        // Doublon refusé ; nom déjà utilisé dans le DNS : rien n'est écrasé.
+        assert_eq!(post(&app, &st, "/sites/add", &admin, &form, None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(crate::sites::load(&st.config.data_dir).len(), 1);
+        let clash = [("name", "intranet.selest.local"), ("upstream", "http://10.0.0.5/"), ("dns", "1"), ("ip", "192.168.10.252")];
+        assert_eq!(post(&app, &st, "/sites/add", &admin, &clash, None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(mock.dns_a("intranet.selest.local"), vec![std::net::Ipv4Addr::new(192, 168, 10, 20)]);
+        assert!(crate::sites::load(&st.config.data_dir).iter().any(|s| s.name == "intranet.selest.local" && s.dns_ip.is_empty()));
+        assert_eq!(post(&app, &st, "/sites/renew", &admin, &[("name", "os.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
+        // Retrait : site, fichiers et enregistrement DNS créé par AD Web.
+        assert_eq!(post(&app, &st, "/sites/remove", &admin, &[("name", "os.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(mock.dns_a("os.selest.local").is_empty());
+        assert_eq!(crate::sites::load(&st.config.data_dir).len(), 1);
+        assert_eq!(post(&app, &st, "/sites/remove", &admin, &[("name", "intranet.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(mock.dns_a("intranet.selest.local"), vec![std::net::Ipv4Addr::new(192, 168, 10, 20)]);
     }
 
     #[tokio::test]

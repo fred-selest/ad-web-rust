@@ -64,6 +64,13 @@ pub trait Directory: Send + Sync {
     /// Noms d'hôtes connus de l'annuaire (enregistrements des zones DNS intégrées à l'AD et `dNSHostName`
     /// des ordinateurs), candidats à la détection des services HTTPS/TLS. Lecture seule.
     fn host_names(&self, _ctx: &AuthContext, _limit: usize) -> Result<Vec<String>> { Ok(Vec::new()) }
+    /// Crée l'enregistrement A `fqdn` → `ip` dans la zone DNS intégrée à l'AD qui contient ce nom.
+    /// Un nom qui porte déjà d'autres enregistrements n'est pas modifié (`Change::Conflict`).
+    fn dns_add_a(&self, _ctx: &AuthContext, _fqdn: &str, _ip: std::net::Ipv4Addr) -> Result<crate::dns::Change> {
+        Err(crate::AdError::Directory("écriture DNS non disponible".into()))
+    }
+    /// Retire l'enregistrement A `fqdn` → `ip` s'il est le seul du nom ; `false` si rien n'a été retiré.
+    fn dns_remove_a(&self, _ctx: &AuthContext, _fqdn: &str, _ip: std::net::Ipv4Addr) -> Result<bool> { Ok(false) }
     /// Domaines utilisables dans l'UPN des comptes : domaine DNS de l'annuaire puis suffixes UPN
     /// supplémentaires de la forêt (`uPNSuffixes` de `CN=Partitions`).
     fn upn_suffixes(&self, ctx: &AuthContext) -> Result<Vec<String>> { Ok(vec![ctx.domain.to_ascii_lowercase()]) }
