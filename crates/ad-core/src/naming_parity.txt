@@ -1,0 +1,90 @@
+L|initial_surname|Fred|DUPONT|fdupont
+L|initial_dot_surname|Fred|DUPONT|f.dupont
+L|first_dot_surname|Fred|DUPONT|fred.dupont
+L|first_surname|Fred|DUPONT|freddupont
+L|surname_initial|Fred|DUPONT|dupontf
+L|surname_dot_first|Fred|DUPONT|dupont.fred
+D|first_surname|Fred|DUPONT|Fred DUPONT
+D|first_upper_surname|Fred|DUPONT|Fred DUPONT
+D|upper_surname_first|Fred|DUPONT|DUPONT Fred
+D|surname_first|Fred|DUPONT|DUPONT Fred
+L|initial_surname|Élodie|Le Gall-Kervéan|elegall-kervean
+L|initial_dot_surname|Élodie|Le Gall-Kervéan|e.legall-kervean
+L|first_dot_surname|Élodie|Le Gall-Kervéan|elodie.legall-kervea
+L|first_surname|Élodie|Le Gall-Kervéan|elodielegall-kervean
+L|surname_initial|Élodie|Le Gall-Kervéan|legall-kerveane
+L|surname_dot_first|Élodie|Le Gall-Kervéan|legall-kervean.elodi
+D|first_surname|Élodie|Le Gall-Kervéan|Élodie Le Gall-Kervéan
+D|first_upper_surname|Élodie|Le Gall-Kervéan|Élodie LE GALL-KERVÉAN
+D|upper_surname_first|Élodie|Le Gall-Kervéan|LE GALL-KERVÉAN Élodie
+D|surname_first|Élodie|Le Gall-Kervéan|Le Gall-Kervéan Élodie
+L|initial_surname|Lætitia|D'Arc|ldarc
+L|initial_dot_surname|Lætitia|D'Arc|l.darc
+L|first_dot_surname|Lætitia|D'Arc|laetitia.darc
+L|first_surname|Lætitia|D'Arc|laetitiadarc
+L|surname_initial|Lætitia|D'Arc|darcl
+L|surname_dot_first|Lætitia|D'Arc|darc.laetitia
+D|first_surname|Lætitia|D'Arc|Lætitia D'Arc
+D|first_upper_surname|Lætitia|D'Arc|Lætitia D'ARC
+D|upper_surname_first|Lætitia|D'Arc|D'ARC Lætitia
+D|surname_first|Lætitia|D'Arc|D'Arc Lætitia
+L|initial_surname||Dupont|dupont
+L|initial_dot_surname||Dupont|dupont
+L|first_dot_surname||Dupont|dupont
+L|first_surname||Dupont|dupont
+L|surname_initial||Dupont|dupont
+L|surname_dot_first||Dupont|dupont
+D|first_surname||Dupont|Dupont
+D|first_upper_surname||Dupont|DUPONT
+D|upper_surname_first||Dupont|DUPONT
+D|surname_first||Dupont|Dupont
+L|initial_surname|Maximilien-Alexandre|Dupont|mdupont
+L|initial_dot_surname|Maximilien-Alexandre|Dupont|m.dupont
+L|first_dot_surname|Maximilien-Alexandre|Dupont|maximilien-alexandre
+L|first_surname|Maximilien-Alexandre|Dupont|maximilien-alexandre
+L|surname_initial|Maximilien-Alexandre|Dupont|dupontm
+L|surname_dot_first|Maximilien-Alexandre|Dupont|dupont.maximilien-al
+D|first_surname|Maximilien-Alexandre|Dupont|Maximilien-Alexandre Dupont
+D|first_upper_surname|Maximilien-Alexandre|Dupont|Maximilien-Alexandre DUPONT
+D|upper_surname_first|Maximilien-Alexandre|Dupont|DUPONT Maximilien-Alexandre
+D|surname_first|Maximilien-Alexandre|Dupont|Dupont Maximilien-Alexandre
+L|initial_surname|Anne|Xxxxxxxxxxxxxxxxxxxxxxxxx|axxxxxxxxxxxxxxxxxxx
+L|initial_dot_surname|Anne|Xxxxxxxxxxxxxxxxxxxxxxxxx|a.xxxxxxxxxxxxxxxxxx
+L|first_dot_surname|Anne|Xxxxxxxxxxxxxxxxxxxxxxxxx|anne.xxxxxxxxxxxxxxx
+L|first_surname|Anne|Xxxxxxxxxxxxxxxxxxxxxxxxx|annexxxxxxxxxxxxxxxx
+L|surname_initial|Anne|Xxxxxxxxxxxxxxxxxxxxxxxxx|xxxxxxxxxxxxxxxxxxxx
+L|surname_dot_first|Anne|Xxxxxxxxxxxxxxxxxxxxxxxxx|xxxxxxxxxxxxxxxxxxxx
+D|first_surname|Anne|Xxxxxxxxxxxxxxxxxxxxxxxxx|Anne Xxxxxxxxxxxxxxxxxxxxxxxxx
+D|first_upper_surname|Anne|Xxxxxxxxxxxxxxxxxxxxxxxxx|Anne XXXXXXXXXXXXXXXXXXXXXXXXX
+D|upper_surname_first|Anne|Xxxxxxxxxxxxxxxxxxxxxxxxx|XXXXXXXXXXXXXXXXXXXXXXXXX Anne
+D|surname_first|Anne|Xxxxxxxxxxxxxxxxxxxxxxxxx|Xxxxxxxxxxxxxxxxxxxxxxxxx Anne
+L|initial_surname|  Jean  Paul |de la Fontaine|jdelafontaine
+L|initial_dot_surname|  Jean  Paul |de la Fontaine|j.delafontaine
+L|first_dot_surname|  Jean  Paul |de la Fontaine|jeanpaul.delafontain
+L|first_surname|  Jean  Paul |de la Fontaine|jeanpauldelafontaine
+L|surname_initial|  Jean  Paul |de la Fontaine|delafontainej
+L|surname_dot_first|  Jean  Paul |de la Fontaine|delafontaine.jeanpau
+D|first_surname|  Jean  Paul |de la Fontaine|Jean Paul de la Fontaine
+D|first_upper_surname|  Jean  Paul |de la Fontaine|Jean Paul DE LA FONTAINE
+D|upper_surname_first|  Jean  Paul |de la Fontaine|DE LA FONTAINE Jean Paul
+D|surname_first|  Jean  Paul |de la Fontaine|de la Fontaine Jean Paul
+L|initial_surname|Zoë|Müller-|zmuller
+L|initial_dot_surname|Zoë|Müller-|z.muller
+L|first_dot_surname|Zoë|Müller-|zoe.muller
+L|first_surname|Zoë|Müller-|zoemuller
+L|surname_initial|Zoë|Müller-|mullerz
+L|surname_dot_first|Zoë|Müller-|muller.zoe
+D|first_surname|Zoë|Müller-|Zoë Müller-
+D|first_upper_surname|Zoë|Müller-|Zoë MÜLLER-
+D|upper_surname_first|Zoë|Müller-|MÜLLER- Zoë
+D|surname_first|Zoë|Müller-|Müller- Zoë
+L|initial_surname|||
+L|initial_dot_surname|||
+L|first_dot_surname|||
+L|first_surname|||
+L|surname_initial|||
+L|surname_dot_first|||
+D|first_surname|||
+D|first_upper_surname|||
+D|upper_surname_first|||
+D|surname_first|||

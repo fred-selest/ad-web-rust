@@ -133,6 +133,9 @@ impl MockDirectory {
 }
 
 impl Directory for MockDirectory {
+    fn upn_suffixes(&self, ctx: &AuthContext) -> Result<Vec<String>> {
+        Ok(vec![ctx.domain.to_ascii_lowercase(), "selest-demo.fr".into()])
+    }
     fn enrollment_services(&self, _ctx: &AuthContext) -> Result<Vec<crate::models::CertAuthority>> {
         Ok(vec![crate::models::CertAuthority { name: "SELEST-DEMO-CA".into(), host: "dc-demo.selest.local".into(),
             templates: vec!["WebServer".into(), "Machine".into()] }])

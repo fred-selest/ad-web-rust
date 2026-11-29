@@ -8,6 +8,7 @@ use serde_json::Value;
 const CSS: &str = include_str!("../static/app.css");
 pub const FAVICON_ICO: &[u8] = include_bytes!("../static/favicon.ico");
 pub const FAVICON_SVG: &str = include_str!("../static/favicon.svg");
+pub const NAMING_JS: &str = include_str!("../static/naming.js");
 pub const TOUCH_ICON: &[u8] = include_bytes!("../static/apple-touch-icon.png");
 
 /// Version du binaire, affichée en pied de page et sur le tableau de bord.
@@ -59,7 +60,7 @@ const NAV_GROUPS: &[(&str, &[(&str, &str, &str, u8)])] = &[
     ]),
     ("Administration", &[
         ("/domains", "Domaines", "🌐", 0), ("/diagnostic", "Diagnostic", "🩺", 2), ("/update", "Mise à jour", "⬆️", 2),
-        ("/setup/https", "Configuration HTTPS", "🔏", 2),
+        ("/setup/https", "Configuration HTTPS", "🔏", 2), ("/certificats", "Certificats", "📜", 2),
     ]),
 ];
 
@@ -177,6 +178,8 @@ pub struct DashboardView<'a> {
     pub last_pw_audit: Option<ad_core::password_audit::AuditReport>,
     pub snapshot_today: Option<bool>,
     pub favorites: Vec<ad_core::favorites::Favorite>,
+    /// Synthèse de la dernière vérification des certificats (administrateurs, `None` si pas encore faite).
+    pub certs: Option<crate::certs::Summary>,
 }
 
 fn report_url(kind: &str) -> String { format!("/reports/accounts?kind={kind}") }
@@ -243,6 +246,10 @@ pub fn dashboard_page(csrf:&str, v:&DashboardView) -> String {
         });
         if v.snapshot_today == Some(false) {
             todo_admin.push_str(r#"<li><span class="n warn">!</span><a href="/history">pas encore de photo du domaine aujourd'hui</a></li>"#);
+        }
+        if let Some(c) = v.certs.as_ref().filter(|c| c.problems() > 0) {
+            todo_admin.push_str(&format!(r#"<li><span class="n {cls}">{n}</span><a href="/certificats">{txt}</a></li>"#,
+                cls = if c.expired + c.unreachable > 0 { "bad" } else { "warn" }, n = c.problems(), txt = e(&cert_problem_text(c))));
         }
     }
     let security = match v.score {
@@ -335,7 +342,27 @@ fn users_base(q: &UserSearch) -> String {
     base
 }
 
-pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_dn:&str, can_write:bool, templates:&[ad_core::templates::UserTemplate], ous:&[OrganizationalUnit]) -> String {
+/// Règle de nommage du domaine et domaines disponibles pour l'UPN (formulaire de création, page Modèles).
+#[derive(Clone, Debug, Default)]
+pub struct NamingView {
+    pub rule: ad_core::naming::NamingRule,
+    /// Domaine DNS de l'annuaire en premier, puis suffixes UPN de la forêt.
+    pub suffixes: Vec<String>,
+}
+
+impl NamingView {
+    /// Domaine proposé : celui de la règle s'il existe encore, sinon le domaine de l'annuaire.
+    pub fn default_suffix(&self) -> String {
+        let r = self.rule.upn_suffix.to_ascii_lowercase();
+        if !r.is_empty() && self.suffixes.contains(&r) { r } else { self.suffixes.first().cloned().unwrap_or_default() }
+    }
+    fn suffix_options(&self) -> String {
+        let d = self.default_suffix();
+        self.suffixes.iter().map(|x| format!("<option value=\"{v}\"{sel}>@{v}</option>", v = e(x), sel = if *x == d { " selected" } else { "" })).collect()
+    }
+}
+
+pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_dn:&str, can_write:bool, templates:&[ad_core::templates::UserTemplate], ous:&[OrganizationalUnit], naming:&NamingView) -> String {
     let users = &page.items;
     let rows: String = users.iter().map(|u| {
         let (cls, label) = if !u.enabled { ("off", "désactivé") } else if u.locked { ("warn", "verrouillé") } else { ("ok", "actif") };
@@ -370,19 +397,25 @@ pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_
         } else { format!(r#"<label>Modèle<select name="template"><option value="">Aucun</option>{options}</select><span class="hint">Applique l'emplacement, le service, la fonction et les groupes du modèle.</span></label>"#) };
         let auto = vec![(String::new(), "Automatique (celui du modèle, sinon Utilisateurs)".to_string())];
         let mut first = auto; first.extend(default_containers(base_dn).into_iter().take(1));
-        format!(r#"<details class="card create"><summary>＋ Créer un compte</summary><form method="post" action="/users/create">
+        let rule = &naming.rule;
+        let domain_field = if naming.suffixes.len() > 1 {
+            format!(r#"<label>Domaine<select name="upn_suffix">{}</select><span class="hint">Partie après @ de l'identifiant de connexion (UPN).</span></label>"#, naming.suffix_options())
+        } else { format!(r#"<input type="hidden" name="upn_suffix" value="{}">"#, e(&naming.default_suffix())) };
+        format!(r#"<details class="card create"><summary>＋ Créer un compte</summary><form method="post" action="/users/create" data-naming data-login="{lp}" data-display="{dp}" data-domain="{dom}">
 <input type="hidden" name="csrf_token" value="{c}">
 <div class="form-grid"><fieldset><legend>Identité</legend>
 <label>Prénom<input name="given_name" autocomplete="off"></label>
 <label>Nom<input name="surname" autocomplete="off"></label>
-<label>Nom affiché<input name="display_name" autocomplete="off"><span class="hint">Vide : « Prénom Nom ».</span></label>
+<label>Nom affiché<input name="display_name" autocomplete="off"><span class="hint">Rempli automatiquement (« {dex} »), modifiable.</span></label>
 <label>E-mail<input name="email" type="email" autocomplete="off"></label></fieldset>
 <fieldset><legend>Connexion</legend>
-<label>Identifiant de connexion<input name="sam" required maxlength="20" placeholder="ex. jdupont" autocomplete="off"><span class="hint">20 caractères max. : lettres, chiffres, point, tiret.</span></label>
+<label>Identifiant de connexion<input name="sam" maxlength="20" placeholder="ex. {lex}" autocomplete="off"><span class="hint">Proposé selon la <a href="/templates#nommage">règle de nommage</a> ({lex}), modifiable. 20 caractères max. : lettres, chiffres, point, tiret.</span></label>
+{domain_field}<p class="hint" data-upn-preview aria-live="polite"></p>
 <label>Mot de passe initial<input name="password" type="password" minlength="12" required autocomplete="new-password"><span class="hint">12 caractères minimum, à communiquer à la personne.</span></label></fieldset>
 <fieldset><legend>Rattachement</legend>{tpl}
 <label>Emplacement (OU)<select name="target_ou">{where}</select></label></fieldset></div>
-<button>Créer le compte</button></form></details>"#, c=e(csrf), tpl=tpl, where=ou_options(ous, &first, ""))
+<button>Créer le compte</button></form></details><script src="/static/naming.js" defer></script>"#, c=e(csrf), tpl=tpl, where=ou_options(ous, &first, ""),
+            lp=rule.login.code(), dp=rule.display.code(), lex=rule.login.example(), dex=rule.display.example(), dom=e(&naming.default_suffix()))
     };
     let body=format!(r#"{intro}{filters}{create}{trunc}<div class="card"><div class="card-header"><h2 class="card-title">{total} compte(s){plus}</h2><span class="muted">domaine {domain}</span></div>
 <div class="table-wrap"><table><thead><tr><th scope="col">Nom / identifiant</th><th scope="col">E-mail</th><th scope="col">Emplacement</th><th scope="col">État</th><th scope="col">Groupes</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>{pager}"#,
@@ -1133,7 +1166,7 @@ pub fn gpo_detail_page(csrf:&str, d:&ad_core::models::GpoDetail, targets:Option<
         uc=part(d.user_config_enabled), cc=part(d.computer_config_enabled), links=links, manage=manage))
 }
 
-pub fn templates_page(csrf:&str, templates:&[ad_core::templates::UserTemplate], base_dn:&str, editing:Option<&ad_core::templates::UserTemplate>, ous:&[OrganizationalUnit]) -> String {
+pub fn templates_page(csrf:&str, templates:&[ad_core::templates::UserTemplate], base_dn:&str, editing:Option<&ad_core::templates::UserTemplate>, ous:&[OrganizationalUnit], naming:&NamingView, can_edit_rule:bool) -> String {
     let rows: String = templates.iter().map(|t| {
         let job = [t.department.as_str(), t.title.as_str()].iter().filter(|s| !s.trim().is_empty()).copied().collect::<Vec<_>>().join(" · ");
         format!(r#"<tr><td data-label="Modèle"><strong>{n}</strong><div class="sub">{d}</div></td><td data-label="Emplacement">{ou}</td><td data-label="Service · fonction">{job}</td><td data-label="Groupes ajoutés">{g}</td><td data-label="Actions"><a class="btn secondary" href="/templates?id={idu}">Modifier</a>
@@ -1166,8 +1199,43 @@ pub fn templates_page(csrf:&str, templates:&[ad_core::templates::UserTemplate], 
     };
     let list = format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{n} modèle(s)</h2></div><div class="table-wrap"><table><thead><tr><th scope="col">Modèle</th><th scope="col">Emplacement</th><th scope="col">Service · fonction</th><th scope="col">Groupes ajoutés</th><th scope="col">Actions</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>"#, n=templates.len());
     let body = if editing.is_some() { format!("{form}{list}") } else { format!("{list}{form}") };
+    let body = format!("{}{body}", naming_card(csrf, naming, can_edit_rule));
     layout_at("/templates", "Modèles de comptes", csrf, &format!("{}{body}",
         intro("Un modèle pré-remplit la création d'un compte (Utilisateurs → « Créer un compte ») : emplacement, service, fonction et groupes. Idéal pour les arrivées sur un même profil de poste.")))
+}
+
+/// Carte « Règle de nommage » (page Modèles) : modifiable par un administrateur, en lecture pour les autres.
+fn naming_card(csrf: &str, n: &NamingView, can_edit: bool) -> String {
+    use ad_core::naming::{DisplayPattern, LoginPattern};
+    let r = &n.rule;
+    let summary = format!("Identifiant <code>{}</code> · nom affiché « {} » · domaine <code>@{}</code>",
+        e(r.login.example()), e(r.display.example()), e(&n.default_suffix()));
+    let body = if !can_edit {
+        format!("<p>{summary}</p><p class=\"hint\">Modifiable par un administrateur.</p>")
+    } else {
+        let lo: String = LoginPattern::ALL.iter().map(|p| format!("<option value=\"{}\"{}>{}</option>", p.code(),
+            if *p == r.login { " selected" } else { "" }, e(&format!("{} (Fred Dupont → {})", login_label(*p), p.example())))).collect();
+        let dop: String = DisplayPattern::ALL.iter().map(|p| format!("<option value=\"{}\"{}>{}</option>", p.code(),
+            if *p == r.display { " selected" } else { "" }, e(p.example()))).collect();
+        format!(r#"<p>{summary}</p><form method="post" action="/naming/save"><input type="hidden" name="csrf_token" value="{c}">
+<div class="form-grid"><fieldset><legend>Format</legend>
+<label>Identifiant de connexion<select name="login">{lo}</select></label>
+<label>Nom affiché<select name="display">{dop}</select></label></fieldset>
+<fieldset><legend>Domaine</legend><label>Domaine proposé par défaut<select name="upn_suffix">{so}</select><span class="hint">Pour ajouter un domaine (ex. le domaine public de l'entreprise) : suffixes UPN de « Domaines et approbations Active Directory ».</span></label></fieldset></div>
+<button>Enregistrer la règle</button></form>
+<p class="hint">Appliquée aux comptes créés ensuite, jamais aux comptes existants. Accents, espaces et apostrophes sont retirés de l'identifiant.</p>"#,
+            c = e(csrf), so = n.suffix_options())
+    };
+    format!(r#"<div class="card" id="nommage"><div class="card-header"><h2 class="card-title">Règle de nommage des comptes</h2></div>{body}</div>"#)
+}
+
+fn login_label(p: ad_core::naming::LoginPattern) -> &'static str {
+    use ad_core::naming::LoginPattern as L;
+    match p {
+        L::InitialSurname => "Initiale du prénom + nom", L::InitialDotSurname => "Initiale du prénom . nom",
+        L::FirstDotSurname => "Prénom . nom", L::FirstSurname => "Prénom + nom",
+        L::SurnameInitial => "Nom + initiale du prénom", L::SurnameDotFirst => "Nom . prénom",
+    }
 }
 
 /// Résultat d'une réinitialisation : un mot de passe **généré** est affiché une seule fois (page `no-store`).
@@ -1540,14 +1608,77 @@ pub fn own_password_page(csrf:&str, error:Option<&str>)->String {
 <p class="muted">12 à 128 caractères, sans caractère de contrôle. LDAPS exigé.</p></div>"#, err=err, c=e(csrf)))
 }
 
-pub fn alerts_page(csrf:&str, a:&ad_core::models::AccountAlerts) -> String {
+pub fn alerts_page(csrf:&str, a:&ad_core::models::AccountAlerts, certs:&[crate::certs::CertStatus]) -> String {
     let ul = |v:&[String]| if v.is_empty() { "<p class=\"muted\">(aucun)</p>".to_string() }
         else { format!("<ul>{}</ul>", v.iter().map(|s|format!("<li>{}</li>", e(s))).collect::<String>()) };
-    layout_at("/users", "Alertes de comptes", csrf, &format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Comptes désactivés</h2></div>{d}
+    let bad: Vec<&crate::certs::CertStatus> = certs.iter().filter(|c| c.level() != crate::certs::Level::Good).collect();
+    let cert_card = if bad.is_empty() { String::new() } else {
+        format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Certificats à traiter</h2><a class="more" href="/certificats">Détail</a></div><ul>{}</ul></div>"#,
+            bad.iter().map(|c| format!("<li><span class=\"badge {}\">{}</span> {}</li>", cert_badge(c).0, e(&cert_badge(c).1), e(&cert_name(c)))).collect::<String>())
+    };
+    layout_at("/users", "Alertes de comptes", csrf, &format!(r#"{cert_card}<div class="card"><div class="card-header"><h2 class="card-title">Comptes désactivés</h2></div>{d}
 <div class="card-header"><h2 class="card-title">Comptes verrouillés</h2></div>{l}
 <div class="card-header"><h2 class="card-title">Expirations proches</h2></div>{x}
 <p class="muted">{s} · <a href="/alerts/export?format=csv">Exporter en CSV</a></p></div>"#,
         d=ul(&a.disabled), l=ul(&a.locked), x=ul(&a.expiring), s=e(&a.summary())))
+}
+
+fn cert_problem_text(c: &crate::certs::Summary) -> String {
+    let mut parts = Vec::new();
+    if c.expired > 0 { parts.push(format!("{} expiré(s)", c.expired)); }
+    if c.expiring > 0 { parts.push(format!("{} expire(nt) sous {} jours", c.expiring, crate::certs::WARN_DAYS)); }
+    if c.unreachable > 0 { parts.push(format!("{} injoignable(s)", c.unreachable)); }
+    if c.name_mismatch > 0 { parts.push(format!("{} au nom incorrect", c.name_mismatch)); }
+    format!("certificats : {}", parts.join(", "))
+}
+
+fn cert_name(c: &crate::certs::CertStatus) -> String {
+    let host = c.addr.rsplit_once(':').map(|x| x.0).unwrap_or("");
+    if c.addr.is_empty() { c.label.clone() } else if c.label.is_empty() || c.label == host { c.addr.clone() } else { format!("{} ({})", c.label, c.addr) }
+}
+
+/// Classe et texte du badge d'état d'un certificat.
+fn cert_badge(c: &crate::certs::CertStatus) -> (&'static str, String) {
+    if c.error.is_some() { ("bad", "injoignable".into()) }
+    else if c.days < 0 { ("bad", format!("expiré depuis {} j", -c.days)) }
+    else if c.days <= crate::certs::WARN_DAYS { ("warn", format!("expire dans {} j", c.days)) }
+    else if !c.name_ok { ("warn", "nom absent du certificat".into()) }
+    else { ("ok", format!("{} j", c.days)) }
+}
+
+/// Page `/certificats` : liste en lecture seule, ajout/retrait de cibles pour les administrateurs.
+pub fn certs_page(csrf: &str, list: &[crate::certs::CertStatus], age_secs: u64, can_edit: bool) -> String {
+    let c = e(csrf);
+    let rows: String = list.iter().map(|s| {
+        let (cls, txt) = cert_badge(s);
+        let names = if s.sans.is_empty() { s.cn.clone() } else { s.sans.join(", ") };
+        let detail = match &s.error {
+            Some(err) => format!("<td data-label=\"Détail\" colspan=\"3\" class=\"muted\">{}</td>", e(err)),
+            None => format!("<td data-label=\"Noms\">{}</td><td data-label=\"Émetteur\">{}{}</td><td data-label=\"Expire le\">{}</td>",
+                e(&names), e(&s.issuer), if s.self_signed { " <span class=\"badge warn\">auto-signé</span>" } else { "" }, e(&s.not_after)),
+        };
+        let action = if s.addr.is_empty() && s.label.starts_with("AD Web") {
+            r#"<a href="/setup/https">Renouveler…</a>"#.to_string()
+        } else if s.custom && can_edit {
+            format!(r#"<form method="post" action="/certificats/remove" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="addr" value="{a}"><button class="btn secondary">Retirer</button></form>"#, a = e(&s.addr))
+        } else { String::new() };
+        format!(r#"<tr><td data-label="Service"><strong>{label}</strong><br><span class="muted">{addr}</span></td><td data-label="État"><span class="badge {cls}">{txt}</span>{name}</td>{detail}<td data-label="Action">{action}</td></tr>"#,
+            label = e(&s.label), addr = e(if s.addr.is_empty() { "fichier local" } else { &s.addr }), txt = e(&txt),
+            name = if s.error.is_none() && !s.name_ok && s.days <= crate::certs::WARN_DAYS { " <span class=\"badge warn\">nom absent du certificat</span>" } else { "" })
+    }).collect();
+    let empty = if list.is_empty() { r#"<div class="empty-state"><p>Aucun certificat suivi.</p><p class="muted">Ajoutez les services HTTPS à surveiller ci-dessous.</p></div>"# } else { "" };
+    let when = if age_secs < 60 { "à l'instant".to_string() } else { format!("il y a {} min", age_secs / 60) };
+    let sum = crate::certs::Summary::of(list);
+    let banner = if sum.problems() == 0 { String::new() } else { format!("<div class=\"alert\">{}</div>", e(&cert_problem_text(&sum))) };
+    let add = if can_edit { format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Ajouter des services</h2></div>
+<form method="post" action="/certificats/add"><input type="hidden" name="csrf_token" value="{c}">
+<label>Un service par ligne : <code>nom[:port] libellé</code> (port 443 par défaut)<textarea name="targets" rows="5" required placeholder="truenas.selest.local:444 Interface TrueNAS&#10;www.exemple.fr Site public"></textarea></label>
+<button type="submit">Ajouter</button></form>
+<p class="hint">AD Web se connecte au service et lit le certificat présenté, sans l'approuver ni envoyer de données. Le certificat du contrôleur (LDAPS) et celui d'AD Web sont suivis d'office.</p></div>"#) } else { String::new() };
+    layout_at("/certificats", "Certificats", csrf, &format!(r#"{banner}<div class="card"><div class="card-header"><h2 class="card-title">Certificats suivis</h2>
+<form method="post" action="/certificats/refresh" class="inline"><input type="hidden" name="csrf_token" value="{c}"><button class="btn secondary">Vérifier maintenant</button></form></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">Service</th><th scope="col">État</th><th scope="col">Noms</th><th scope="col">Émetteur</th><th scope="col">Expire le</th><th scope="col">Action</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}
+<p class="muted">Dernière vérification {when} · contrôle automatique toutes les 6 h · alerte {w} jours avant l'expiration.</p></div>{add}"#, w = crate::certs::WARN_DAYS))
 }
 
 pub fn locked_page(csrf:&str, users:&[ad_core::models::User], can_write:bool) -> String {
@@ -1674,12 +1805,12 @@ mod tests {
     fn users_page_shows_total_truncation_and_pager() {
         let page = Page { items: vec![sample_user(true)], total: 20_000, truncated: true, page: 2, per_page: 50 };
         let text = |t: &str| UserSearch { text: t.into(), ..Default::default() };
-        let html = users_page("t", &page, "d", &text("a&b"), "DC=d", true, &[], &[]);
+        let html = users_page("t", &page, "d", &text("a&b"), "DC=d", true, &[], &[], &NamingView::default());
         assert!(html.contains("20000 compte(s) au moins"));
         assert!(html.contains("Résultats tronqués"));
         assert!(html.contains("filter=a%26b&amp;page=1") && html.contains("filter=a%26b&amp;page=3"));
         let single = Page { items: vec![sample_user(true)], total: 1, truncated: false, page: 1, per_page: 50 };
-        let html = users_page("t", &single, "d", &text(""), "DC=d", true, &[], &[]);
+        let html = users_page("t", &single, "d", &text(""), "DC=d", true, &[], &[], &NamingView::default());
         assert!(!html.contains("Résultats tronqués") && !html.contains("Suivant"));
     }
 
@@ -1688,7 +1819,7 @@ mod tests {
         let page = Page { items: vec![sample_user(true)], total: 120, truncated: false, page: 2, per_page: 50 };
         let q = UserSearch { text: String::new(), state: UserState::Locked,
             ou: "OU=A\"><b>,DC=x".into(), group: "Compta & Paie".into() };
-        let html = users_page("t", &page, "d", &q, "DC=d", true, &[], &[]);
+        let html = users_page("t", &page, "d", &q, "DC=d", true, &[], &[], &NamingView::default());
         assert!(html.contains("state=locked&amp;ou=OU%3DA%22%3E%3Cb%3E%2CDC%3Dx&amp;group=Compta%20%26%20Paie&amp;page=3"), "{html}");
         assert!(html.contains("<option value=\"locked\" selected>"));
         assert!(!html.contains("<b>") && html.contains("OU=A&quot;&gt;&lt;b&gt;,DC=x"));
@@ -1802,7 +1933,7 @@ mod tests {
         let stats = ad_core::models::AccountStats { users_total: 120, users_enabled: 100, users_disabled: 20, users_locked: 2,
             users_expiring: 3, groups_total: 40, groups_empty: 5, truncated: true, ..Default::default() };
         let base = |admin: bool| DashboardView { domain: "<d>", stats: Some(&stats), stats_error: None, score: Some(72), audit: &[],
-            admin, writer: admin, update: None, last_pw_audit: None, snapshot_today: Some(false), favorites: Vec::new() };
+            admin, writer: admin, update: None, last_pw_audit: None, snapshot_today: Some(false), favorites: Vec::new(), certs: None };
         let html = dashboard_page("t", &base(true));
         assert!(html.contains("&lt;d&gt;") && !html.contains("<d>"));
         assert!(html.contains(r#"<span class="kpi-n">120</span>"#) && html.contains("100 actifs") && html.contains("5 vides"));

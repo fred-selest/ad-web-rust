@@ -934,7 +934,8 @@ impl Directory for LdapDirectory {
             return Err(AdError::Directory("cet identifiant existe déjà".into()));
         }
         let dn = format!("CN={},{ou}", escape_dn_value(&user.display_name));
-        let upn = format!("{}@{}", user.sam, ctx.domain);
+        let suffix = if user.upn_suffix.is_empty() { ctx.domain.as_str() } else { user.upn_suffix.as_str() };
+        let upn = format!("{}@{suffix}", user.sam);
         let mut attrs: Vec<(&str, HashSet<&str>)> = vec![
             ("objectClass", HashSet::from(["top", "person", "organizationalPerson", "user"])),
             ("sAMAccountName", HashSet::from([user.sam.as_str()])),
@@ -1061,6 +1062,20 @@ impl Directory for LdapDirectory {
     /// `cn`/`name`, `uNCName` (chemin), `description`, `hostComputer` (lecture seule).
     fn forest_snapshot(&self, ctx: &AuthContext, limit: usize) -> Result<crate::forest::ForestSnapshot> {
         crate::forest::read_forest(ctx, self, limit)
+    }
+
+    fn upn_suffixes(&self, ctx: &AuthContext) -> Result<Vec<String>> {
+        let config_nc = self.search_entries(ctx, "", Scope::Base, "(objectClass=*)", &["configurationNamingContext"], 1)
+            .ok().and_then(|v| v.first().map(|e| attr(e, "configurationNamingContext")))
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| format!("CN=Configuration,{}", ctx.base_dn));
+        let mut out = vec![ctx.domain.to_ascii_lowercase()];
+        let found = self.search_entries(ctx, &format!("CN=Partitions,{config_nc}"), Scope::Base, "(objectClass=*)", &["uPNSuffixes"], 1)?;
+        for s in found.first().and_then(|e| e.attrs.get("uPNSuffixes")).cloned().unwrap_or_default() {
+            let s = s.trim().to_ascii_lowercase();
+            if crate::naming::valid_suffix(&s) && !out.contains(&s) { out.push(s); }
+        }
+        Ok(out)
     }
 
     fn enrollment_services(&self, ctx: &AuthContext) -> Result<Vec<crate::models::CertAuthority>> {

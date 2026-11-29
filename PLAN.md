@@ -156,6 +156,23 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.12.0 — suivi des certificats, règle de nommage
+
+1. Page **Certificats** (Administration, administrateurs) : certificat d'AD Web, LDAPS du contrôleur et services
+   ajoutés à la main (`nom[:port] libellé`, 100 au plus, fichier `certificats.json`). Pour chacun : noms, émetteur,
+   date d'expiration, auto-signé, nom contacté absent du certificat, service injoignable.
+2. Lecture seule : poignée de main TLS sans approbation du certificat, aucune donnée envoyée, 6 s max par service,
+   vérifications en parallèle. Renouvellement d'AD Web via le lien vers `/setup/https`.
+3. Vérification automatique toutes les 6 h ; alerte à 30 jours dans « Actions requises » du tableau de bord et
+   sur la page Alertes ; une ligne d'audit `alert_certificates` seulement quand la situation change.
+4. **Règle de nommage** des comptes, par domaine (page Modèles, modifiable par un administrateur) : identifiant
+   (`fdupont`, `f.dupont`, `fred.dupont`, `freddupont`, `dupontf`, `dupont.fred` ; accents et apostrophes retirés,
+   20 caractères), nom affiché (`Fred Dupont`, `Fred DUPONT`, `DUPONT Fred`, `Dupont Fred`) et domaine UPN par défaut.
+5. Création d'un compte : nom affiché et identifiant remplis en direct depuis le prénom et le nom (script
+   `static/naming.js`, compatible CSP), modifiables ; choix du domaine (domaine de l'annuaire + suffixes UPN de la
+   forêt), domaine non déclaré refusé. Sans script, le serveur applique la règle aux champs vides. Le script et le
+   serveur sont vérifiés identiques sur 90 cas (`naming_parity.txt`).
+
 ## v1.11.2 — finitions annuaire
 
 1. Contrôleurs de domaine reconnus par `userAccountControl` (RW et RODC), même règle que le garde-fou serveur :

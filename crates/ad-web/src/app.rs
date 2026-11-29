@@ -65,6 +65,15 @@ pub struct AppState {
     /// Domaine détecté sur le contrôleur configuré (10 min si trouvé, 30 s sinon) : la page de connexion
     /// ne déclenche pas une connexion LDAP par visiteur.
     pub domain_info: Arc<std::sync::Mutex<Option<(std::time::Instant, std::result::Result<ad_core::models::DomainInfo, String>)>>>,
+    /// Dernière vérification des certificats (page `/certificats`, alertes, tableau de bord).
+    pub cert_cache: Arc<std::sync::Mutex<CertCache>>,
+}
+
+/// Résultat de la dernière vérification des certificats et dernière synthèse journalisée.
+#[derive(Default)]
+pub struct CertCache {
+    pub at: Option<(std::time::Instant, Vec<crate::certs::CertStatus>)>,
+    pub notified: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,6 +227,52 @@ pub struct UserCreateForm {
     #[serde(default)] pub email: String,
     #[serde(default)] pub target_ou: String,
     #[serde(default)] pub password: String,
+    #[serde(default)] pub upn_suffix: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct NamingForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub login: String,
+    #[serde(default)] pub display: String,
+    #[serde(default)] pub upn_suffix: String,
+}
+
+/// Règle de nommage du domaine actif et domaines utilisables dans l'UPN (au pire, le domaine de l'annuaire).
+async fn naming_view(st: &AppState, ctx: &AuthContext) -> h::NamingView {
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    let mut suffixes = run_blocking(move || dir.upn_suffixes(&c2)).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "suffixes UPN illisibles");
+        Vec::new()
+    });
+    let own = ctx.domain.to_ascii_lowercase();
+    if !suffixes.contains(&own) { suffixes.insert(0, own); }
+    h::NamingView { rule: ad_core::naming::load(&st.config.data_dir, &ctx.domain), suffixes }
+}
+
+/// Enregistre la règle de nommage du domaine actif (administrateurs).
+async fn naming_save(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<NamingForm>) -> Response {
+    use ad_core::naming::{DisplayPattern, LoginPattern, NamingRule};
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "naming_save") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "naming_save", Permission::ManageOu) { return r; }
+    let (Some(login), Some(display)) = (LoginPattern::parse(&f.login), DisplayPattern::parse(&f.display)) else {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Format d'identifiant ou de nom affiché inconnu.");
+    };
+    let view = naming_view(&st, &w.ctx).await;
+    let suffix = f.upn_suffix.trim().to_ascii_lowercase();
+    if !view.suffixes.contains(&suffix) {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Ce domaine n'est pas déclaré dans l'annuaire (suffixes UPN).");
+    }
+    // Domaine de l'annuaire = valeur par défaut : rien à mémoriser.
+    let upn_suffix = if suffix == w.ctx.domain.to_ascii_lowercase() { String::new() } else { suffix };
+    let rule = NamingRule { login, display, upn_suffix };
+    if let Err(e) = ad_core::naming::save(&st.config.data_dir, &w.ctx.domain, &rule) {
+        return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &format!("Règle non enregistrée : {e}"));
+    }
+    audit_result(&st, "naming_save", &w.session.username, &w.ctx.domain,
+        &format!("identifiant {} · nom affiché {} · domaine {}", login.code(), display.code(), if rule.upn_suffix.is_empty() { &w.ctx.domain } else { &rule.upn_suffix }));
+    note_action("ok", "Règle de nommage enregistrée.");
+    redirect("/templates#nommage")
 }
 
 #[derive(Debug, Deserialize)]
@@ -857,6 +912,7 @@ pub fn router(state: AppState) -> Router {
         .route("/templates", get(templates_list))
         .route("/templates/save", post(template_save))
         .route("/templates/delete", post(template_delete))
+        .route("/naming/save", post(naming_save))
         .route("/password-audit", get(password_audit_list))
         .route("/password-audit/run", post(password_audit_run))
         .route("/password-audit/report", get(password_audit_report))
@@ -901,6 +957,10 @@ pub fn router(state: AppState) -> Router {
         .route("/security", get(security_page))
         .route("/setup/https", get(setup_https_get).post(setup_https_post))
         .route("/setup/https/csr", get(setup_https_csr))
+        .route("/certificats", get(certs_get))
+        .route("/certificats/add", post(certs_add))
+        .route("/certificats/remove", post(certs_remove))
+        .route("/certificats/refresh", post(certs_refresh))
         .route("/m365", get(m365_page))
         .route("/m365/connect", post(m365_connect_post))
         .route("/audit", get(audit_page))
@@ -912,6 +972,7 @@ pub fn router(state: AppState) -> Router {
         .route("/laps/configure", post(laps_configure))
         .route("/laps/refresh", post(laps_refresh))
         .route("/static/app.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], h::css()) }))
+        .route("/static/naming.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], h::NAMING_JS) }))
         .route("/favicon.ico", get(|| async { ([(header::CONTENT_TYPE, "image/x-icon"), (header::CACHE_CONTROL, "public, max-age=86400")], h::FAVICON_ICO) }))
         .route("/static/favicon.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "public, max-age=86400")], h::FAVICON_SVG) }))
         .route("/static/apple-touch-icon.png", get(|| async { ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=86400")], h::TOUCH_ICON) }))
@@ -1156,6 +1217,7 @@ async fn dashboard(State(st): State<AppState>, headers: header::HeaderMap) -> Re
         last_pw_audit: if admin { st.pw_audit.list(&ctx.domain, 1).ok().and_then(|v| v.into_iter().next()) } else { None },
         snapshot_today: if admin { st.history.taken_today(&ctx.domain).ok() } else { None },
         favorites: st.favorites.list(&ctx.domain, &session.username).unwrap_or_default(),
+        certs: if admin { cached_certs(&st).map(|l| crate::certs::Summary::of(&l)) } else { None },
     };
     html(StatusCode::OK, h::dashboard_page(&session.csrf, &view))
 }
@@ -1237,7 +1299,8 @@ async fn users_list(State(st): State<AppState>, headers: header::HeaderMap, Quer
     // Modèles affichés au mieux : un fichier illisible ne doit pas bloquer la liste des comptes.
     let templates = if can_write { st.templates.list().unwrap_or_else(|e| { tracing::error!(error = %e, "modèles illisibles"); Vec::new() }) } else { Vec::new() };
     let ous = list_ous_quiet(&st, &ctx).await;
-    html(StatusCode::OK, h::users_page(&session.csrf, &users, &ctx.domain, &search, &ctx.base_dn, can_write, &templates, &ous))
+    let naming = if can_write { naming_view(&st, &ctx).await } else { h::NamingView::default() };
+    html(StatusCode::OK, h::users_page(&session.csrf, &users, &ctx.domain, &search, &ctx.base_dn, can_write, &templates, &ous, &naming))
 }
 
 async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<ActionForm>) -> Response {
@@ -1755,6 +1818,138 @@ async fn security_fix(State(st): State<AppState>, headers: header::HeaderMap, Fo
         note_action("warn", &format!("{} : {ok} corrigé(s), {} échec(s) : {}", fix.label(), failed.len(), failed.join(", ")));
     }
     redirect(&format!("/security#{}", f.check))
+}
+
+/// Dernier résultat connu, sans nouvelle vérification (tableau de bord, alertes).
+pub(crate) fn cached_certs(st: &AppState) -> Option<Vec<crate::certs::CertStatus>> {
+    st.cert_cache.lock().ok()?.at.as_ref().map(|(_, v)| v.clone())
+}
+
+/// Vérifie tous les certificats (AD Web, LDAPS du contrôleur, cibles ajoutées) et met le cache à jour.
+pub(crate) async fn check_certs(st: &AppState) -> Vec<crate::certs::CertStatus> {
+    use crate::certs as cs;
+    let c = st.config.clone();
+    let list = tokio::task::spawn_blocking(move || {
+        let mut builtin = Vec::new();
+        let (cert_path, _) = crate::https_setup::target_files(&c);
+        if cert_path.exists() {
+            let mut s = cs::from_pem_file(&cert_path, "").unwrap_or_else(|e| cs::CertStatus { error: Some(e), ..Default::default() });
+            s.label = "AD Web (ce serveur)".into();
+            builtin.push(s);
+        }
+        let mut probes = Vec::new();
+        if !c.mock && !c.ldap_host.is_empty() {
+            let port = if c.ldap_ssl { c.ldap_port } else { 636 };
+            probes.push(("Contrôleur de domaine (LDAPS)".to_string(), cs::Target { host: c.ldap_host.clone(), port, label: String::new() }, false));
+        }
+        for t in cs::load_targets(&c.data_dir) {
+            let label = if t.label.is_empty() { t.host.clone() } else { t.label.clone() };
+            probes.push((label, t, true));
+        }
+        cs::check_all(builtin, probes)
+    }).await.unwrap_or_default();
+    if let Ok(mut g) = st.cert_cache.lock() { g.at = Some((std::time::Instant::now(), list.clone())); }
+    list
+}
+
+fn certs_invalidate(st: &AppState) { if let Ok(mut g) = st.cert_cache.lock() { g.at = None; } }
+
+/// Sérialise les modifications du fichier des cibles.
+static CERT_STORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Vérification périodique (toutes les 6 h) ; une ligne d'audit seulement quand la synthèse change.
+pub fn spawn_cert_checker(st: &AppState) {
+    let st = st.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+        loop {
+            tick.tick().await;
+            let list = check_certs(&st).await;
+            let sum = crate::certs::Summary::of(&list);
+            let detail = if sum.problems() == 0 { String::new() } else { sum.detail(&list) };
+            let changed = st.cert_cache.lock().map(|mut g| {
+                let changed = g.notified != detail;
+                g.notified = detail.clone();
+                changed
+            }).unwrap_or(false);
+            if changed {
+                let msg = if detail.is_empty() { "tous les certificats sont valides".to_string() } else { detail };
+                audit_result(&st, "alert_certificates", "système", "", &msg);
+                tracing::info!("certificats : {msg}");
+            }
+        }
+    });
+}
+
+/// Page `/certificats` : expiration des certificats HTTPS/TLS connus (lecture seule).
+async fn certs_get(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c)=>c, Err(r)=>return r };
+    let fresh = st.cert_cache.lock().ok().and_then(|g| g.at.as_ref()
+        .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(3600)).map(|(at, v)| (at.elapsed().as_secs(), v.clone())));
+    let (age, list) = match fresh { Some(x) => x, None => (0, check_certs(&st).await) };
+    let can_edit = ctx.role.allows(Permission::ManageUpdates) && ctx.role.can_write();
+    html(StatusCode::OK, h::certs_page(&session.csrf, &list, age, can_edit))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CertsForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub targets: String,
+    #[serde(default)] pub addr: String,
+}
+
+async fn certs_add(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<CertsForm>) -> Response {
+    use crate::certs as cs;
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "certs_add") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "certs_add", Permission::ManageUpdates) { return r; }
+    let _g = CERT_STORE.lock();
+    let mut list = cs::load_targets(&st.config.data_dir);
+    let before = list.len();
+    let (added, errors) = cs::add_targets(&mut list, &f.targets);
+    if added > 0 {
+        if let Err(e) = cs::save_targets(&st.config.data_dir, &list) {
+            return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &format!("Liste des certificats non enregistrée : {e}"));
+        }
+        let names: Vec<String> = list[before..].iter().map(cs::Target::addr).collect();
+        audit_result(&st, "certs_add", &w.session.username, "", &names.join(", "));
+        certs_invalidate(&st);
+    }
+    if errors.is_empty() {
+        note_action("ok", &format!("{added} cible(s) ajoutée(s)."));
+    } else {
+        note_action("warn", &format!("{added} cible(s) ajoutée(s) ; refusé : {}", errors.join(" ; ")));
+    }
+    redirect("/certificats")
+}
+
+async fn certs_remove(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<CertsForm>) -> Response {
+    use crate::certs as cs;
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "certs_remove") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "certs_remove", Permission::ManageUpdates) { return r; }
+    let _g = CERT_STORE.lock();
+    let mut list = cs::load_targets(&st.config.data_dir);
+    let before = list.len();
+    list.retain(|t| t.addr() != f.addr);
+    if list.len() != before {
+        if let Err(e) = cs::save_targets(&st.config.data_dir, &list) {
+            return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &format!("Liste des certificats non enregistrée : {e}"));
+        }
+        audit_result(&st, "certs_remove", &w.session.username, "", &f.addr);
+        note_action("ok", "Cible retirée.");
+        certs_invalidate(&st);
+    }
+    redirect("/certificats")
+}
+
+async fn certs_refresh(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<CertsForm>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    if let Err(r) = require_perm(&st, &session, Permission::ViewSecurity) { return r; }
+    let id = match cookie_id(&headers, st.config.secure_cookie) { Some(i)=>i, None=>return redirect("/login") };
+    if let Err(r) = check_csrf(&st, &id, &f.csrf_token) { return r; }
+    certs_invalidate(&st);
+    redirect("/certificats")
 }
 
 /// Page `/setup/https` : état du certificat et un seul bouton (activer ou renouveler).
@@ -2317,7 +2512,10 @@ async fn alerts_list(State(st): State<AppState>, headers: header::HeaderMap) -> 
     let dir=st.directory.clone(); let c2=ctx.clone();
     let (soon, lim) = (st.config.alert_expiry_days, 200usize);
     match run_blocking(move||dir.account_alerts(&c2,soon,lim)).await {
-        Ok(a)=>html(StatusCode::OK,h::alerts_page(&session.csrf,&a)),
+        Ok(a)=>{
+            let certs = if ctx.role.allows(Permission::ViewSecurity) { cached_certs(&st).unwrap_or_default() } else { Vec::new() };
+            html(StatusCode::OK,h::alerts_page(&session.csrf,&a,&certs))
+        },
         Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
     }
 }
@@ -2509,9 +2707,20 @@ async fn user_create_form(State(st): State<AppState>, headers: header::HeaderMap
         return page(StatusCode::BAD_REQUEST,&session.csrf,"Erreur","Mot de passe initial : 12 à 128 caractères.");
     }
     let t = template.clone().unwrap_or_default();
-    let nw = match ad_core::models::validate_new_user(NewUser { sam:f.sam.clone(), given_name:f.given_name.clone(), surname:f.surname.clone(),
-        display_name:f.display_name.clone(), email:f.email.clone(), department: t.department.clone(), title: t.title.clone(),
-        description: t.user_description.clone() }) {
+    // Règle de nommage : appliquée aux champs laissés vides (le navigateur les remplit déjà, script actif).
+    let naming = naming_view(&st, ctx).await;
+    let rule = &naming.rule;
+    let sam = if f.sam.trim().is_empty() { ad_core::naming::login(rule.login, &f.given_name, &f.surname) } else { f.sam.clone() };
+    let display_name = if f.display_name.trim().is_empty() { ad_core::naming::display(rule.display, &f.given_name, &f.surname) } else { f.display_name.clone() };
+    let suffix = match f.upn_suffix.trim().to_ascii_lowercase() { s if s.is_empty() => naming.default_suffix(), s => s };
+    if !naming.suffixes.contains(&suffix) {
+        audit_result(&st, "user_create_form_denied_suffix", &session.username, &ctx.domain, &suffix);
+        return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "Domaine non déclaré dans l'annuaire (suffixes UPN).");
+    }
+    let upn_suffix = if suffix == ctx.domain.to_ascii_lowercase() { String::new() } else { suffix.clone() };
+    let nw = match ad_core::models::validate_new_user(NewUser { sam, given_name:f.given_name.clone(), surname:f.surname.clone(),
+        display_name, email:f.email.clone(), department: t.department.clone(), title: t.title.clone(),
+        description: t.user_description.clone(), upn_suffix }) {
         Ok(u) => u, Err(m) => return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", &m),
     };
     // Groupes du modèle résolus et contrôlés AVANT la création : un groupe interdit ou inconnu annule tout.
@@ -2522,7 +2731,7 @@ async fn user_create_form(State(st): State<AppState>, headers: header::HeaderMap
             return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", &m);
         }
     };
-    let detail = format!("{} -> {ou}{}", nw.sam, template.as_ref().map(|t| format!(" (modèle {})", t.name)).unwrap_or_default());
+    let detail = format!("{}@{suffix} -> {ou}{}", nw.sam, template.as_ref().map(|t| format!(" (modèle {})", t.name)).unwrap_or_default());
     let (dir, c2, pw, ou2) = (st.directory.clone(), ctx.clone(), f.password.clone(), ou.clone());
     let dn = match audited(&st, &w, "user_create_form", &detail, move || dir.create_user(&c2, &nw, &ou2, &pw)).await {
         Ok(dn) => dn, Err(r) => return r,
@@ -2980,7 +3189,8 @@ async fn templates_list(State(st): State<AppState>, headers: header::HeaderMap, 
     let all = match st.templates.list() { Ok(v) => v, Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()) };
     let editing = all.iter().find(|t| !q.id.is_empty() && t.id == q.id);
     let ous = list_ous_quiet(&st, &ctx).await;
-    html(StatusCode::OK, h::templates_page(&session.csrf, &all, &ctx.base_dn, editing, &ous))
+    let naming = naming_view(&st, &ctx).await;
+    html(StatusCode::OK, h::templates_page(&session.csrf, &all, &ctx.base_dn, editing, &ous, &naming, ctx.role.allows(Permission::ManageOu)))
 }
 
 async fn template_save(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<TemplateForm>) -> Response {
@@ -3777,6 +3987,7 @@ mod tests {
             hooks: Arc::new(FakeHooks::new(dir)),
             release_cache: Arc::new(std::sync::Mutex::new(None)),
             domain_info: Arc::new(std::sync::Mutex::new(None)),
+            cert_cache: Default::default(),
             tls: Arc::new(std::sync::OnceLock::new()),
             favorites: Arc::new(ad_core::favorites::FavoriteStore::new(dir).unwrap()),
             stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -4594,6 +4805,73 @@ mod tests {
         // Clé masquée : les blocs intermédiaires sont remplacés, le dernier est conservé.
         assert!(body.contains("******") || body.contains("..."));
         assert!(status(&app, "/bitlocker", &session_cookie(&st, Role::ReadOnly)).await == StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn certificates_page_is_admin_only_and_targets_are_validated_and_alerted() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let (reader, operator, admin) = (session_cookie(&st, Role::ReadOnly), session_cookie(&st, Role::Operator), session_cookie(&st, Role::Admin));
+        for c in [&reader, &operator] { assert_ne!(get_body(&app, "/certificats", c).await.0, StatusCode::OK); }
+        let (code, body) = get_body(&app, "/certificats", &admin).await;
+        assert!(code == StatusCode::OK && body.contains("Certificats suivis") && body.contains("Ajouter des services"));
+        // Un opérateur ne peut rien ajouter.
+        let r = post(&app, &st, "/certificats/add", &operator, &[("targets", "evil.local")], None).await;
+        assert_ne!(r.status(), StatusCode::SEE_OTHER);
+        assert!(crate::certs::load_targets(&st.config.data_dir).is_empty());
+        // Port fermé en local : réponse immédiate, pas de réseau extérieur.
+        let r = post(&app, &st, "/certificats/add", &admin, &[("targets", "127.0.0.1:1 Service fermé\nbad_host!")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let saved = crate::certs::load_targets(&st.config.data_dir);
+        assert_eq!(saved.len(), 1);
+        assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("certs_add")));
+        let (_, body) = get_body(&app, "/certificats", &admin).await;
+        assert!(body.contains("Service fermé") && body.contains("injoignable") && body.contains("/certificats/remove"));
+        // La vérification (en cache) remonte au tableau de bord et dans les alertes.
+        let (_, dash) = get_body(&app, "/dashboard", &admin).await;
+        assert!(dash.contains(r#"href="/certificats""#) && dash.contains("injoignable"));
+        assert!(get_body(&app, "/alerts", &admin).await.1.contains("Certificats à traiter"));
+        assert!(!get_body(&app, "/alerts", &reader).await.1.contains("Certificats à traiter"));
+        let r = post(&app, &st, "/certificats/remove", &admin, &[("addr", "127.0.0.1:1")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert!(crate::certs::load_targets(&st.config.data_dir).is_empty());
+    }
+
+    #[tokio::test]
+    async fn naming_rule_prefills_creation_and_is_admin_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let (operator, admin) = (session_cookie(&st, Role::Operator), session_cookie(&st, Role::Admin));
+        let (code, js) = get_body(&app, "/static/naming.js", "").await;
+        assert!(code == StatusCode::OK && js.contains("data-naming"));
+        // Règle par défaut : fdupont, « Prénom Nom », domaine de l'annuaire.
+        let (_, users) = get_body(&app, "/users", &operator).await;
+        assert!(users.contains(r#"data-login="initial_surname""#) && users.contains("/static/naming.js") && users.contains("@selest-demo.fr"));
+        // Un opérateur voit la règle sans pouvoir la changer.
+        let (_, tpl) = get_body(&app, "/templates", &operator).await;
+        assert!(tpl.contains("Règle de nommage") && !tpl.contains(r#"action="/naming/save""#));
+        let rule = [("login", "first_dot_surname"), ("display", "first_upper_surname"), ("upn_suffix", "selest-demo.fr")];
+        assert_ne!(post(&app, &st, "/naming/save", &operator, &rule, None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(ad_core::naming::load(&st.config.data_dir, "selest.local"), Default::default());
+        // Domaine non déclaré ou format inconnu : refusés.
+        assert_eq!(post(&app, &st, "/naming/save", &admin, &[("login", "first_dot_surname"), ("display", "first_surname"), ("upn_suffix", "pirate.com")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/naming/save", &admin, &[("login", "x"), ("display", "first_surname"), ("upn_suffix", "selest.local")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/naming/save", &admin, &rule, None).await.status(), StatusCode::SEE_OTHER);
+        assert!(get_body(&app, "/templates", &admin).await.1.contains(r#"value="first_dot_surname" selected"#));
+        // Champs laissés vides : le serveur applique la règle (navigateur sans script).
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Élodie"), ("surname", "Le Gall"), ("password", "Initial-Secret-123")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER, "{}", body_of(r).await);
+        let u = user_of(&st, &operator, "CN=Élodie LE GALL,OU=Utilisateurs,DC=selest,DC=local");
+        assert_eq!((u.sam_account_name.as_str(), u.display_name.as_str()), ("elodie.legall", "Élodie LE GALL"));
+        assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("elodie.legall@selest-demo.fr")));
+        // Valeurs saisies à la main conservées ; domaine inventé refusé.
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Fred"), ("surname", "Dupont"), ("sam", "fd"), ("display_name", "Fred D."), ("upn_suffix", "selest.local"), ("password", "Initial-Secret-123")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(user_of(&st, &operator, "CN=Fred D.,OU=Utilisateurs,DC=selest,DC=local").sam_account_name, "fd");
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Eve"), ("surname", "Pirate"), ("upn_suffix", "pirate.com"), ("password", "Initial-Secret-123")], None).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

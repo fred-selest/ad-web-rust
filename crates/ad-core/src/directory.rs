@@ -61,6 +61,9 @@ pub trait Directory: Send + Sync {
     }
     /// Autorités de certification d'entreprise (services d'inscription publiés dans la configuration).
     fn enrollment_services(&self, _ctx: &AuthContext) -> Result<Vec<crate::models::CertAuthority>> { Ok(Vec::new()) }
+    /// Domaines utilisables dans l'UPN des comptes : domaine DNS de l'annuaire puis suffixes UPN
+    /// supplémentaires de la forêt (`uPNSuffixes` de `CN=Partitions`).
+    fn upn_suffixes(&self, ctx: &AuthContext) -> Result<Vec<String>> { Ok(vec![ctx.domain.to_ascii_lowercase()]) }
     /// Vue forêt (domaines crossRef, niveaux fonctionnels, approbations). Lecture seule.
     fn forest_snapshot(&self, _ctx: &AuthContext, _limit: usize) -> Result<crate::forest::ForestSnapshot> {
         Ok(crate::forest::ForestSnapshot::default())
