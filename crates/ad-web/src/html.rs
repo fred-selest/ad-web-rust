@@ -1718,6 +1718,8 @@ pub struct SitesView {
     pub released: Option<crate::ports::Released>,
     /// Compte d'ordinateur de ce serveur (`SRVDC2022$`).
     pub computer: String,
+    /// Dernières requêtes relayées.
+    pub recent: Vec<crate::sites::Access>,
 }
 
 /// Page `/sites` : services internes publiés en HTTPS (certificat de l'autorité, enregistrement DNS, relais).
@@ -1805,6 +1807,16 @@ pub fn sites_page(csrf: &str, v: &SitesView, can_edit: bool) -> String {
         }
         _ => String::new(),
     };
+    let journal = if v.recent.is_empty() { String::new() } else {
+        let rows: String = v.recent.iter().map(|a| format!(
+            r#"<tr><td data-label="Date">{}</td><td data-label="Site">{}</td><td data-label="Client">{}</td><td data-label="Requête"><code>{} {}</code></td><td data-label="Réponse"><span class="badge {}">{}</span></td><td data-label="Durée">{} ms</td></tr>"#,
+            e(&a.when), e(&a.site), e(&a.ip), e(&a.method), e(&a.path),
+            if a.status >= 500 { "bad" } else if a.status >= 400 { "warn" } else { "ok" }, a.status, a.ms)).collect();
+        format!(r#"<div class="card"><details><summary class="card-title">Dernières requêtes relayées ({n})</summary>
+<div class="table-wrap"><table><thead><tr><th scope="col">Date</th><th scope="col">Site</th><th scope="col">Client</th><th scope="col">Requête</th><th scope="col">Réponse</th><th scope="col">Durée</th></tr></thead><tbody>{rows}</tbody></table></div>
+<p class="muted">Conservées en mémoire ({max} au plus, vidées au redémarrage) ; la chaîne de requête (après « ? ») n'est pas notée.</p></details></div>"#,
+            n = v.recent.len(), max = crate::sites::RECENT_MAX)
+    };
     let add = if can_edit { format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Publier un service</h2></div>
 <form method="post" action="/sites/add"><input type="hidden" name="csrf_token" value="{c}">
 <label>Nom du site<input name="name" required placeholder="os.{d}" autocomplete="off"></label>
@@ -1816,7 +1828,7 @@ pub fn sites_page(csrf: &str, v: &SitesView, can_edit: bool) -> String {
         d = e(&v.domain), ip = e(&v.default_ip), p = v.port,
         acct = if v.computer.is_empty() { String::new() } else { format!(" ({})", e(&v.computer)) }) } else { String::new() };
     layout_at("/sites", "Sites locaux", csrf, &format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Sites publiés</h2></div>{status}
-<div class="table-wrap"><table><thead><tr><th scope="col">Site</th><th scope="col">Adresse interne</th><th scope="col">Certificat</th><th scope="col">DNS</th><th scope="col">Action</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}{restore}</div>{release}{add}"#))
+<div class="table-wrap"><table><thead><tr><th scope="col">Site</th><th scope="col">Adresse interne</th><th scope="col">Certificat</th><th scope="col">DNS</th><th scope="col">Action</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}{restore}</div>{release}{journal}{add}"#))
 }
 
 pub fn locked_page(csrf:&str, users:&[ad_core::models::User], can_write:bool) -> String {

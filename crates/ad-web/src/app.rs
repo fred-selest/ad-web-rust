@@ -2076,7 +2076,7 @@ async fn sites_get(State(st): State<AppState>, headers: header::HeaderMap) -> Re
         r.traffic = st.sites.traffic(&r.site.name);
     }
     let view = h::SitesView { rows, status: st.sites.status(), port: st.sites.https_port(), default_ip: ip, domain: ctx.domain.clone(),
-        ports_down: st.sites.ports_down(), holders, released, computer: this_computer() };
+        ports_down: st.sites.ports_down(), holders, released, computer: this_computer(), recent: st.sites.recent() };
     html(StatusCode::OK, h::sites_page(&session.csrf, &view, can_edit))
 }
 

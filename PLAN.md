@@ -156,6 +156,12 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.18.0 — journal du relais
+
+1. Page Sites locaux : « Dernières requêtes relayées » (100 au plus, tous sites, en mémoire) — date, site, IP
+   du client, méthode et chemin (sans la chaîne de requête, qui peut porter des jetons), code de réponse
+   (502/504 du relais compris), durée.
+
 ## v1.17.0 — alertes des sites locaux
 
 1. Page **Alertes** (administrateurs) : carte « Sites locaux à traiter » — relais HTTPS arrêté, certificat non
