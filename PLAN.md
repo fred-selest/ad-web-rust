@@ -156,6 +156,13 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.17.0 — alertes des sites locaux
+
+1. Page **Alertes** (administrateurs) : carte « Sites locaux à traiter » — relais HTTPS arrêté, certificat non
+   obtenu, en attente, expiré ou à moins de 30 jours, service interne injoignable (contrôle de 3 s en parallèle),
+   dernière requête relayée en échec.
+2. **Tableau de bord** : ligne « sites locaux : … » dans les actions à traiter (sans contrôle réseau, pour rester rapide).
+
 ## v1.16.0 — suivi des sites locaux
 
 1. Colonne « Adresse interne » : contrôle de connexion au service interne à chaque affichage (en parallèle,

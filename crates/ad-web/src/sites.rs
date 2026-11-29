@@ -211,6 +211,8 @@ pub struct Traffic {
     pub last_request: Option<String>,
     /// (date, message) de la dernière erreur du relais.
     pub last_error: Option<(String, String)>,
+    /// La dernière requête a échoué.
+    pub last_failed: bool,
 }
 
 pub struct Sites {
@@ -290,6 +292,7 @@ impl Sites {
         if let Ok(mut g) = self.traffic.lock() {
             let t = g.entry(name.to_string()).or_default();
             t.requests += 1;
+            t.last_failed = error.is_some();
             if let Some(e) = error { t.errors += 1; t.last_error = Some((now.clone(), e.chars().take(300).collect())); }
             t.last_request = Some(now);
         }
