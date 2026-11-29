@@ -1207,6 +1207,38 @@ async fn logout(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<Socke
     (StatusCode::SEE_OTHER, [(header::LOCATION, "/login"), (header::SET_COOKIE, &cookie)]).into_response()
 }
 
+/// Problèmes des sites locaux : relais arrêté, certificat manquant ou proche de l'expiration, dernière requête
+/// en échec ; avec `probe`, service interne injoignable (contrôle de 3 s au plus, en parallèle).
+async fn site_problems(st: &AppState, probe: bool) -> Vec<String> {
+    let data = st.config.data_dir.clone();
+    let list = tokio::task::spawn_blocking(move || crate::sites::load(&data).into_iter()
+        .map(|s| { let c = crate::sites::cert_days(&data, &s); (s, c) }).collect::<Vec<_>>()).await.unwrap_or_default();
+    if list.is_empty() { return Vec::new(); }
+    let mut v = Vec::new();
+    if let Some(Err(e)) = st.sites.status().https { v.push(format!("relais HTTPS arrêté : {e}")); }
+    let probes: Vec<_> = list.iter().map(|(s, _)| {
+        let u = s.upstream.clone();
+        probe.then(|| tokio::spawn(async move { crate::sites::probe(&u).await }))
+    }).collect();
+    for ((s, cert), p) in list.iter().zip(probes) {
+        match cert {
+            _ if !s.error.is_empty() && !s.request_id.is_empty() => v.push(format!("{} : certificat en attente d'approbation", s.name)),
+            _ if !s.error.is_empty() => v.push(format!("{} : certificat non obtenu ({})", s.name, s.error)),
+            None => v.push(format!("{} : aucun certificat", s.name)),
+            Some((d, until)) if *d < 0 => v.push(format!("{} : certificat expiré le {until}", s.name)),
+            Some((d, until)) if *d <= crate::sites::RENEW_DAYS => v.push(format!("{} : certificat expire le {until} ({d} j)", s.name)),
+            _ => {}
+        }
+        if let Some(Ok(Err(e))) = match p { Some(h) => Some(h.await), None => None } {
+            v.push(format!("{} : service interne injoignable ({e})", s.name));
+        } else {
+            let t = st.sites.traffic(&s.name);
+            if let (true, Some((when, msg))) = (t.last_failed, t.last_error) { v.push(format!("{} : dernière requête en échec le {when} ({msg})", s.name)); }
+        }
+    }
+    v
+}
+
 async fn dashboard(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
     let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
     let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
@@ -1229,6 +1261,7 @@ async fn dashboard(State(st): State<AppState>, headers: header::HeaderMap) -> Re
         snapshot_today: if admin { st.history.taken_today(&ctx.domain).ok() } else { None },
         favorites: st.favorites.list(&ctx.domain, &session.username).unwrap_or_default(),
         certs: if admin { cached_certs(&st).map(|l| crate::certs::Summary::of(&l)) } else { None },
+        sites: if admin { site_problems(&st, false).await } else { Vec::new() },
     };
     html(StatusCode::OK, h::dashboard_page(&session.csrf, &view))
 }
@@ -2884,8 +2917,10 @@ async fn alerts_list(State(st): State<AppState>, headers: header::HeaderMap) -> 
     let (soon, lim) = (st.config.alert_expiry_days, 200usize);
     match run_blocking(move||dir.account_alerts(&c2,soon,lim)).await {
         Ok(a)=>{
-            let certs = if ctx.role.allows(Permission::ViewSecurity) { cached_certs(&st).unwrap_or_default() } else { Vec::new() };
-            html(StatusCode::OK,h::alerts_page(&session.csrf,&a,&certs))
+            let admin = ctx.role.allows(Permission::ViewSecurity);
+            let certs = if admin { cached_certs(&st).unwrap_or_default() } else { Vec::new() };
+            let sites = if admin { site_problems(&st, true).await } else { Vec::new() };
+            html(StatusCode::OK,h::alerts_page(&session.csrf,&a,&certs,&sites))
         },
         Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
     }
@@ -5306,6 +5341,13 @@ mod tests {
         assert_eq!(post(&app, &st, "/sites/edit", &admin, &[("name", "os.selest.local"), ("upstream", "127.0.0.1:9/app")], None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(crate::sites::load(&st.config.data_dir)[0].upstream, "http://127.0.0.1:9/app/");
         assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_edit")));
+        // Alertes : relais arrêté et certificat manquant signalés aux administrateurs seulement.
+        let (_, body) = get_body(&app, "/alerts", &admin).await;
+        assert!(body.contains("Sites locaux à traiter") && body.contains("relais HTTPS arrêté") && body.contains("os.selest.local : certificat non obtenu"), "{body}");
+        let (_, body) = get_body(&app, "/alerts", &operator).await;
+        assert!(!body.contains("Sites locaux à traiter"));
+        let (_, body) = get_body(&app, "/dashboard", &admin).await;
+        assert!(body.contains(r#"<a href="/sites">sites locaux : "#), "{body}");
     }
 
     #[tokio::test]

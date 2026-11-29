@@ -181,6 +181,8 @@ pub struct DashboardView<'a> {
     pub favorites: Vec<ad_core::favorites::Favorite>,
     /// Synthèse de la dernière vérification des certificats (administrateurs, `None` si pas encore faite).
     pub certs: Option<crate::certs::Summary>,
+    /// Problèmes des sites locaux (administrateurs).
+    pub sites: Vec<String>,
 }
 
 fn report_url(kind: &str) -> String { format!("/reports/accounts?kind={kind}") }
@@ -251,6 +253,10 @@ pub fn dashboard_page(csrf:&str, v:&DashboardView) -> String {
         if let Some(c) = v.certs.as_ref().filter(|c| c.problems() > 0) {
             todo_admin.push_str(&format!(r#"<li><span class="n {cls}">{n}</span><a href="/certificats">{txt}</a></li>"#,
                 cls = if c.expired + c.unreachable > 0 { "bad" } else { "warn" }, n = c.problems(), txt = e(&cert_problem_text(c))));
+        }
+        if !v.sites.is_empty() {
+            todo_admin.push_str(&format!(r#"<li><span class="n bad">{n}</span><a href="/sites">sites locaux : {txt}</a></li>"#,
+                n = v.sites.len(), txt = e(&v.sites.iter().take(2).cloned().collect::<Vec<_>>().join(" ; "))));
         }
     }
     let security = match v.score {
@@ -1609,7 +1615,7 @@ pub fn own_password_page(csrf:&str, error:Option<&str>)->String {
 <p class="muted">12 à 128 caractères, sans caractère de contrôle. LDAPS exigé.</p></div>"#, err=err, c=e(csrf)))
 }
 
-pub fn alerts_page(csrf:&str, a:&ad_core::models::AccountAlerts, certs:&[crate::certs::CertStatus]) -> String {
+pub fn alerts_page(csrf:&str, a:&ad_core::models::AccountAlerts, certs:&[crate::certs::CertStatus], sites:&[String]) -> String {
     let ul = |v:&[String]| if v.is_empty() { "<p class=\"muted\">(aucun)</p>".to_string() }
         else { format!("<ul>{}</ul>", v.iter().map(|s|format!("<li>{}</li>", e(s))).collect::<String>()) };
     let bad: Vec<&crate::certs::CertStatus> = certs.iter().filter(|c| c.level() != crate::certs::Level::Good).collect();
@@ -1617,7 +1623,11 @@ pub fn alerts_page(csrf:&str, a:&ad_core::models::AccountAlerts, certs:&[crate::
         format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Certificats à traiter</h2><a class="more" href="/certificats">Détail</a></div><ul>{}</ul></div>"#,
             bad.iter().map(|c| format!("<li><span class=\"badge {}\">{}</span> {}</li>", cert_badge(c).0, e(&cert_badge(c).1), e(&cert_name(c)))).collect::<String>())
     };
-    layout_at("/users", "Alertes de comptes", csrf, &format!(r#"{cert_card}<div class="card"><div class="card-header"><h2 class="card-title">Comptes désactivés</h2></div>{d}
+    let sites_card = if sites.is_empty() { String::new() } else {
+        format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Sites locaux à traiter</h2><a class="more" href="/sites">Détail</a></div><ul>{}</ul></div>"#,
+            sites.iter().map(|s| format!("<li>{}</li>", e(s))).collect::<String>())
+    };
+    layout_at("/users", "Alertes de comptes", csrf, &format!(r#"{cert_card}{sites_card}<div class="card"><div class="card-header"><h2 class="card-title">Comptes désactivés</h2></div>{d}
 <div class="card-header"><h2 class="card-title">Comptes verrouillés</h2></div>{l}
 <div class="card-header"><h2 class="card-title">Expirations proches</h2></div>{x}
 <p class="muted">{s} · <a href="/alerts/export?format=csv">Exporter en CSV</a></p></div>"#,
@@ -2061,7 +2071,7 @@ mod tests {
         let stats = ad_core::models::AccountStats { users_total: 120, users_enabled: 100, users_disabled: 20, users_locked: 2,
             users_expiring: 3, groups_total: 40, groups_empty: 5, truncated: true, ..Default::default() };
         let base = |admin: bool| DashboardView { domain: "<d>", stats: Some(&stats), stats_error: None, score: Some(72), audit: &[],
-            admin, writer: admin, update: None, last_pw_audit: None, snapshot_today: Some(false), favorites: Vec::new(), certs: None };
+            admin, writer: admin, update: None, last_pw_audit: None, snapshot_today: Some(false), favorites: Vec::new(), certs: None, sites: Vec::new() };
         let html = dashboard_page("t", &base(true));
         assert!(html.contains("&lt;d&gt;") && !html.contains("<d>"));
         assert!(html.contains(r#"<span class="kpi-n">120</span>"#) && html.contains("100 actifs") && html.contains("5 vides"));
