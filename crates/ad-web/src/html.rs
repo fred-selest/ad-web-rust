@@ -1769,7 +1769,7 @@ pub fn sites_page(csrf: &str, v: &SitesView, can_edit: bool) -> String {
     } else { String::new() };
     let restore = match &v.released {
         Some(r) if !r.returned && can_edit => {
-            let what: Vec<String> = r.bindings.iter().map(|b| e(&b.describe())).chain(r.gateway_start.as_ref().map(|_| "passerelle Bureau à distance".to_string())).collect();
+            let what: Vec<String> = r.bindings.iter().map(|b| e(&b.describe())).chain(r.stopped().iter().map(|s| e(crate::ports::service_label(&s.name)))).collect();
             format!(r#"<form method="post" action="/sites/ports/restore" class="inline"><input type="hidden" name="csrf_token" value="{c}"><span class="muted">Ports libérés par AD Web le {} ({}). </span><button class="btn secondary">Arrêter le relais et rendre les ports à IIS</button></form>"#,
                 e(&r.when), if what.is_empty() { "rien à rendre".into() } else { what.join(", ") })
         }

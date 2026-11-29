@@ -156,6 +156,13 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.15.1 — proxy KDC
+
+1. « Libérer les ports » arrête et désactive aussi le **proxy KDC** (`KPSSVC`) quand son adresse http.sys
+   `https://+:443/kdcproxy/` tient le port 443 (constaté en production après l'arrêt de `TSGateway`).
+2. `sites-ports.json` note désormais la liste des services arrêtés (`services`, avec leur type de démarrage) ;
+   l'ancien champ `gateway_start` est repris. « Rendre les ports » relance chaque service.
+
 ## v1.15.0 — sites locaux : tout depuis AD Web
 
 1. **Accorder le droit et réessayer** (sur un site refusé en 0x80094012) : AD Web ajoute « Lire » + « Inscrire »
