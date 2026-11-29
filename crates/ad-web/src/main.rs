@@ -24,7 +24,7 @@ fn build_tls_config(config: &Config) -> anyhow::Result<RustlsConfig> {
 async fn redirect_to_https(req: Request, next: Next, port: u16) -> axum::response::Response {
     let path = req.uri().path().to_string();
     if path == "/api/health" || path == "/health" { return next.run(req).await; }
-    let raw_host = req.headers().get(HOST).and_then(|v| v.to_str().ok()).unwrap_or("srvdc2022.selest.local");
+    let raw_host = req.headers().get(HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
     let host = raw_host.split(':').next().unwrap_or(raw_host);
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
     Redirect::permanent(&format!("https://{host}:{port}{path}{query}")).into_response()
@@ -91,14 +91,14 @@ pub fn valid_fqdn(fqdn: &str) -> bool {
 
 /// Cœur réutilisable de la génération CSR : écrit key.pem + request.csr dans `outdir`
 /// et retourne le PEM de la CSR. Appelable sans process externe (route /setup/https).
-pub fn generate_cert_material(fqdn: &str, outdir: &str) -> anyhow::Result<String> {
-    use rcgen::{BasicConstraints, CertificateParams, DnType, DistinguishedName, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose};
-    let mut params = CertificateParams::new(vec![fqdn.to_string()])?;
+/// `alt_names` : noms supplémentaires du certificat (nom court du serveur…), le FQDN restant le nom principal.
+pub fn generate_cert_material(fqdn: &str, alt_names: &[String], outdir: &str) -> anyhow::Result<String> {
+    use rcgen::{CertificateParams, DnType, DistinguishedName, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose};
+    let mut names = vec![fqdn.to_string()];
+    names.extend(alt_names.iter().filter(|n| !n.eq_ignore_ascii_case(fqdn)).cloned());
+    let mut params = CertificateParams::new(names)?;
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, fqdn);
-    dn.push(DnType::OrganizationName, "Selest Informatique");
-    dn.push(DnType::LocalityName, "Selestat");
-    dn.push(DnType::CountryName, "FR");
     params.distinguished_name = dn;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -262,26 +262,38 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     tracing::info!("AD Web Rust écoute sur {} (mock={})", config.bind_addr, config.mock);
     if let Some(addr) = config.tls_bind_addr.clone() {
-        let tls = build_tls_config(&config)?;
-        let _ = state.tls.set(tls.clone());
-        let tls_addr: SocketAddr = addr.parse()?;
-        let https_router = router.clone();
-        tokio::spawn(async move {
-            if let Err(e) = axum_server::bind_rustls(tls_addr, tls)
-                .serve(https_router.into_make_service_with_connect_info::<SocketAddr>()).await {
-                tracing::error!(error = %e, "serveur HTTPS interrompu");
-            }
+        // Un certificat illisible ou un port déjà pris ne doit ni empêcher le démarrage, ni rediriger
+        // vers un HTTPS absent : l'interface reste joignable en HTTP pour corriger depuis /setup/https.
+        let started = build_tls_config(&config).and_then(|tls| {
+            let tls_addr: SocketAddr = addr.parse()?;
+            let sock = std::net::TcpListener::bind(tls_addr)
+                .map_err(|e| anyhow::anyhow!("écoute {tls_addr} impossible : {e}"))?;
+            sock.set_nonblocking(true)?;
+            Ok((tls, sock))
         });
-        tracing::info!("AD Web Rust HTTPS sur {} (certificat {})", addr,
-            config.tls_cert_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
-        if config.redirect_http {
-            let port = addr.rsplit(':').next().unwrap_or("5443").parse::<u16>().unwrap_or(5443);
-            let http_router = router.layer(middleware::from_fn(move |req, next| {
-                let port = port;
-                async move { redirect_to_https(req, next, port).await }
-            }));
-            axum::serve(listener, http_router.into_make_service_with_connect_info::<SocketAddr>()).await?;
-            return Ok(());
+        match started {
+            Ok((tls, sock)) => {
+                let _ = state.tls.set(tls.clone());
+                let https_router = router.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = axum_server::from_tcp_rustls(sock, tls)
+                        .serve(https_router.into_make_service_with_connect_info::<SocketAddr>()).await {
+                        tracing::error!(error = %e, "serveur HTTPS interrompu");
+                    }
+                });
+                tracing::info!("AD Web Rust HTTPS sur {} (certificat {})", addr,
+                    config.tls_cert_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
+                if config.redirect_http {
+                    let port = addr.rsplit(':').next().unwrap_or("5443").parse::<u16>().unwrap_or(5443);
+                    let http_router = router.layer(middleware::from_fn(move |req, next| {
+                        let port = port;
+                        async move { redirect_to_https(req, next, port).await }
+                    }));
+                    axum::serve(listener, http_router.into_make_service_with_connect_info::<SocketAddr>()).await?;
+                    return Ok(());
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "HTTPS désactivé : service en HTTP seul (sans redirection)"),
         }
     }
     axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await?;

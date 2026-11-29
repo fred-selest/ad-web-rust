@@ -381,9 +381,10 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
         format!(r#"{toggle}<div class="card"><h2>Départ d'un collaborateur</h2><ol>{steps}</ol>
 <p class="muted">Un rapport est enregistré (OU et groupes d'origine) ; le départ est annulable depuis les <a href="/users/offboard/reports">rapports de départ</a>, sauf le changement de mot de passe.</p>
 <form method="post" action="/users/offboard"><input type="hidden" name="csrf_token" value="{c}">
-<input type="hidden" name="dn" value="{dn}"><label>OU de destination<input name="target_ou" value="OU=Anciens,DC=selest,DC=local"></label>
+<input type="hidden" name="dn" value="{dn}"><label>OU de destination<input name="target_ou" value="{ou}"></label>
 <button class="danger">Appliquer le départ</button></form></div>
 {edit}{reset}"#, toggle=toggle, c=e(csrf), dn=e(&u.dn), steps=steps,
+            ou=e(&format!("OU=Anciens,{}", u.dn.to_ascii_uppercase().find("DC=").map(|i| &u.dn[i..]).unwrap_or(""))),
             edit=format!(r#"<div class="card"><h2>Modifier le compte</h2><form method="post" action="/users/edit">
 <input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
 <label>Nom affiché<input name="display_name" value="{dnsp}"></label> <label>Prénom<input name="given_name"></label>
@@ -1015,7 +1016,7 @@ pub fn https_page(csrf: &str, v: &HttpsView) -> String {
     };
     let ca = match &v.ca {
         Some(ca) => format!("<code>{}</code>", e(ca)),
-        None => "<span class=\"badge warn\">aucune trouvée</span> <span class=\"hint\">le certificat devra être obtenu à la main</span>".to_string(),
+        None => "<span class=\"badge warn\">aucune trouvée</span> <span class=\"hint\">certificat à obtenir à la main, ou auto-signé</span>".to_string(),
     };
     let waiting = if !v.active && matches!(v.cert, Some(Ok(_))) {
         "<div class=\"alert\">Un certificat est installé : HTTPS démarrera au prochain redémarrage du service.</div>"
@@ -1054,6 +1055,8 @@ pub fn https_page(csrf: &str, v: &HttpsView) -> String {
 <form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="install">
 <label>Certificat (texte commençant par -----BEGIN CERTIFICATE-----)<textarea name="cert" rows="8" required></textarea></label>
 <button type="submit">Installer le certificat</button></form>
+<h3>Sans autorité de certification</h3><form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="selfsigned"><button type="submit" class="btn secondary">Utiliser un certificat auto-signé</button></form>
+<p class="hint">Chiffre la connexion tout de suite, mais les navigateurs afficheront une alerte tant que le certificat n'est pas approuvé sur les postes. À remplacer dès qu'une autorité est disponible (bouton Renouveler).</p>
 <form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="cancel"><p><button type="submit" class="btn secondary">Annuler la demande</button></p></form></div>"#,
                 fqdn = e(&p.fqdn), created = e(&p.created),
                 via = if p.ca.is_empty() { String::new() } else { format!(" auprès de <code>{}</code>{}", e(&p.ca),

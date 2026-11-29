@@ -1723,7 +1723,8 @@ async fn setup_https_get(State(st): State<AppState>, headers: header::HeaderMap)
     let cas = run_blocking(move || dir2.enrollment_services(&ctx)).await.unwrap_or_default();
     let domain = detected_domain(&st).await.ok().map(|d| d.dns_domain);
     let current_cn = cert.as_ref().and_then(|c| c.as_ref().ok()).map(|c| c.cn.clone()).filter(|_| active);
-    let fqdn = hs::default_fqdn(current_cn.as_deref(), std::env::var("COMPUTERNAME").ok().as_deref(),
+    let system = tokio::task::spawn_blocking(hs::system_fqdn).await.ok().flatten();
+    let fqdn = hs::default_fqdn(current_cn.as_deref(), system.as_deref(), std::env::var("COMPUTERNAME").ok().as_deref(),
         domain.as_deref(), &st.config.ldap_host);
     let view = h::HttpsView {
         active, port: st.config.tls_bind_addr.as_deref().map(hs::port_of).unwrap_or(5443),
@@ -1788,6 +1789,8 @@ async fn setup_https_post(State(st): State<AppState>, headers: header::HeaderMap
             _ => Err("aucune demande en attente d'approbation".into()),
         },
         "install" => Ok(f.cert.clone()),
+        // Aucune autorité utilisable : certificat auto-signé pour la demande en cours.
+        "selfsigned" => hs::self_signed(&dir).map_err(|e| e.to_string()),
         "cancel" => {
             hs::cancel_pending(&dir);
             audit_result(&st, "setup_https_cancel", &user, &domain, "");
@@ -1818,6 +1821,10 @@ async fn setup_https_post(State(st): State<AppState>, headers: header::HeaderMap
             }
             // Première activation : HTTPS démarre au prochain lancement (certificat dans <data>/tls).
             let port = st.config.tls_bind_addr.as_deref().map(hs::port_of).unwrap_or(5443);
+            if !hs::port_free(&format!("0.0.0.0:{port}")) {
+                note_action("warn", &format!("Certificat installé, mais le port {port} est déjà utilisé par une autre application : HTTPS ne peut pas démarrer. Libérer le port (ou fixer AD_TLS_BIND_ADDR) puis redémarrer le service."));
+                return redirect("/setup/https");
+            }
             hs::open_firewall(port);
             let host = crate::https_setup::read_cert_info(&std::fs::read(&cert_path).unwrap_or_default())
                 .ok().and_then(|c| c.sans.into_iter().next()).unwrap_or_else(|| st.config.ldap_host.clone());
@@ -1874,6 +1881,9 @@ fn request_certificate(directory: &dyn ad_core::directory::Directory, ctx: &Auth
         Some((_, reason)) if same => reason.clone(),
         _ => errors.iter().map(|(t, r)| format!("{t} : {r}")).collect::<Vec<_>>().join(" ; "),
     };
+    if errors.iter().any(|(_, r)| r.contains("0x80094012")) {
+        pending.error.push_str(" — Le service demande le certificat avec le compte de cet ordinateur : sur l'autorité, accorder « Inscrire » sur le modèle WebServer au groupe « Ordinateurs du domaine » (ou à ce serveur), ou terminer à la main ci-dessous.");
+    }
     let _ = hs::save_pending(dir, &pending);
     Err(pending.error)
 }
