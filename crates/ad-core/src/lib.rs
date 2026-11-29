@@ -27,6 +27,7 @@ pub mod password_audit;
 pub mod history;
 pub mod update;
 pub mod gplink;
+pub mod favorites;
 
 use thiserror::Error;
 

@@ -109,12 +109,25 @@ Non repris : sauvegarde/restauration des GPO (contenu SYSVOL via PowerShell `Bac
 5. Rotation de clé : plusieurs clés publiques dans `AD_UPDATE_PUBKEY`.
 6. Page de redémarrage qui revient seule sur `/update` (meta refresh, sans script).
 
+## Phase 10 (v1.7.0) — diagnostic et favoris
+
+1. `/diagnostic` (Admin, lecture seule) : service (version, durée de fonctionnement, sessions), annuaire (connexion,
+   TLS, temps de réponse, AC interne), HTTPS (écoute, certificat : SAN et jours avant expiration, clé, redirection,
+   cookie), sécurité (avertissements LDAP, MFA, sessions, verrouillage), données (écriture, journal d'audit, photos,
+   dernier audit des mots de passe), mise à jour (clé, vérification, opération en cours, version précédente),
+   tâches de fond. Aucun secret affiché.
+2. Favoris personnels (comptes et groupes) : bouton ☆/★ sur les fiches, liste sur le tableau de bord, 50 par
+   utilisateur et par domaine, ouverts à tous les rôles (aucune écriture dans l'annuaire).
+
+Non repris : clés API du Python. Sans session, l'application n'a pas de connexion à l'annuaire ; il faudrait un
+compte de service dont le mot de passe serait stocké, ce que le portage refuse.
+
 ### Reste à porter (par priorité)
 
 - P2 : M365 / boîtes partagées en écriture et envoi des identifiants ou d'alertes par mail : nécessitent Exchange
   Online (PowerShell, hors Graph) et un relais SMTP à configurer, à cadrer.
-- P3 : sauvegarde/restauration des GPO (SYSVOL), favoris, clés API, sauvegardes, page
-  d'administration (configuration actuelle par variables d'environnement), diagnostic et analyse des journaux.
+- P3 : sauvegarde/restauration des GPO (SYSVOL), sauvegardes, page d'administration (configuration actuelle
+  par variables d'environnement), analyse des journaux Windows.
 - P3 : partages SMB (droits NTFS, dossiers personnels) et résilience ransomware : appels PowerShell/SMB distants,
   à cadrer avant tout portage (voir hors périmètre).
 

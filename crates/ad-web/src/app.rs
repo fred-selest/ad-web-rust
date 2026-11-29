@@ -45,6 +45,9 @@ pub struct AppState {
     /// Domaines dont une photo est en cours (une seule à la fois par domaine).
     pub snapshot_busy: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub updates: Arc<ad_core::update::UpdateStore>,
+    pub favorites: Arc<ad_core::favorites::FavoriteStore>,
+    /// Démarrage du processus (durée de fonctionnement affichée par le diagnostic).
+    pub started: std::time::Instant,
     pub fetcher: Arc<dyn crate::updater::Fetcher>,
     pub hooks: Arc<dyn crate::updater::SystemHooks>,
     /// Dernière lecture de la release GitHub (10 min) : la page ne sollicite pas GitHub à chaque affichage.
@@ -128,6 +131,14 @@ pub struct InheritanceForm {
     #[serde(default)] pub csrf_token: String,
     #[serde(default)] pub target: String,
     #[serde(default)] pub block: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct FavoriteForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub kind: String,
+    #[serde(default)] pub label: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -694,6 +705,8 @@ pub fn router(state: AppState) -> Router {
         .route("/history/diff", get(history_diff))
         .route("/history/revert", post(history_revert))
         .route("/update", get(update_page))
+        .route("/diagnostic", get(diagnostic_page))
+        .route("/favorites/toggle", post(favorite_toggle))
         .route("/update/download", post(update_download))
         .route("/update/apply", post(update_apply))
         .route("/update/rollback", post(update_rollback))
@@ -974,7 +987,8 @@ async fn dashboard(State(st): State<AppState>, headers: header::HeaderMap) -> Re
         spawn_snapshot(&st, &ctx, &format!("{} (photo quotidienne)", session.username));
     }
     let update_notice = if ctx.role.allows(Permission::ManageUpdates) { cached_newer_version(&st) } else { None };
-    html(StatusCode::OK, h::dashboard_page(&session.csrf, &ctx.domain, &format!("{:?}", ctx.role), &users, &groups, &computers, score, &audit, update_notice.as_deref()))
+    let favorites = st.favorites.list(&ctx.domain, &session.username).unwrap_or_default();
+    html(StatusCode::OK, h::dashboard_page(&session.csrf, &ctx.domain, &format!("{:?}", ctx.role), &users, &groups, &computers, score, &audit, update_notice.as_deref(), &favorites))
 }
 
 /// Libellé d'un compteur ; une erreur d'annuaire donne « n/d » (jamais un faux chiffre).
@@ -1031,7 +1045,8 @@ async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Que
     let plan: Vec<String> = offboarding::build_offboard_plan(&user, "OU=Anciens,DC=selest,DC=local")
         .into_iter().map(|s| s.detail).collect();
     let can_write = ctx.role.can_write();
-    html(StatusCode::OK, h::user_detail_page(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete)))
+    let fav = st.favorites.contains(&ctx.domain, &session.username, &user.dn);
+    html(StatusCode::OK, h::user_detail_page(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete), fav))
 }
 
 async fn user_disable(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
@@ -2167,6 +2182,7 @@ async fn group_detail(State(st): State<AppState>, headers: header::HeaderMap, Qu
     let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), q.dn.clone());
     match run_blocking(move || dir.get_group(&c2, &dn, LIST_LIMIT)).await {
         Ok(Some(g)) => html(StatusCode::OK, h::group_detail_page(&session.csrf, &g, ctx.role.can_write(),
+            st.favorites.contains(&ctx.domain, &session.username, &g.dn),
             ctx.role.allows(Permission::DirectoryDelete))),
         Ok(None) => page(StatusCode::NOT_FOUND, &session.csrf, "Introuvable", "Groupe introuvable."),
         Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
@@ -2950,6 +2966,31 @@ async fn gpo_inheritance(State(st): State<AppState>, headers: header::HeaderMap,
     }
 }
 
+// ---- Diagnostic et favoris ----
+
+async fn diagnostic_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c) => c, Err(r) => return r };
+    let checks = crate::diagnostic::collect(&st, &ctx).await;
+    html(StatusCode::OK, h::diagnostic_page(&session.csrf, &checks))
+}
+
+/// Ajoute/retire un favori : propre à l'utilisateur, ouvert à tous les rôles (aucune écriture dans l'annuaire).
+async fn favorite_toggle(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<FavoriteForm>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&st, &session.id, &f.csrf_token) { return r; }
+    let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
+    if f.dn.len() > 512 || !dn_within(&f.dn, &ctx.base_dn) {
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "DN hors du domaine actif.");
+    }
+    let fav = ad_core::favorites::Favorite { dn: f.dn.clone(), kind: f.kind.clone(), label: f.label.clone(), added: String::new() };
+    let back = fav.href();
+    match st.favorites.toggle(&ctx.domain, &session.username, fav) {
+        Ok(_) => redirect(&back),
+        Err(e) => page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", &e.to_string()),
+    }
+}
+
 /// GET /api/forest : instantané de la forêt (domaines, niveaux fonctionnels, confiances).
 async fn api_forest(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
     let session = match json_session(&st, &headers) { Ok(s)=>s, Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise") };
@@ -3163,6 +3204,8 @@ mod tests {
             fetcher: Arc::new(FakeGitHub::default()),
             hooks: Arc::new(FakeHooks::new(dir)),
             release_cache: Arc::new(std::sync::Mutex::new(None)),
+            favorites: Arc::new(ad_core::favorites::FavoriteStore::new(dir).unwrap()),
+            started: std::time::Instant::now(),
         };
         (state, mock)
     }
@@ -4584,6 +4627,51 @@ mod tests {
         assert!(ev.detail.contains("liée : Ancienne stratégie"), "{}", ev.detail);
         assert_eq!(post(&app, &st, "/history/revert", &admin, &[("old", &first), ("new", &second), ("event", &ev.id)], None).await.status(), StatusCode::SEE_OTHER);
         assert!(st.directory.get_gpo(&ctx_of(&st, &admin), MOCK_GPO2).unwrap().unwrap().links.is_empty());
+    }
+
+    #[tokio::test]
+    async fn diagnostic_is_admin_only_and_reports_each_area_without_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(status(&app, "/diagnostic", &operator).await, StatusCode::FORBIDDEN);
+        let (code, body) = get_body(&app, "/diagnostic", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        for section in ["Service", "Annuaire", "HTTPS", "Sécurité", "Données", "Mise à jour", "Tâches"] {
+            assert!(body.contains(&format!("<h2>{section}</h2>")), "section {section}");
+        }
+        assert!(body.contains("DÉMONSTRATION") && body.contains("écriture OK") && body.contains("Temps de réponse"));
+        assert!(!body.contains(&st.config.secret_key), "jamais la clé de session");
+    }
+
+    #[tokio::test]
+    async fn favorites_are_personal_and_shown_on_dashboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let (_, page) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode(JEAN)), &reader).await;
+        assert!(page.contains("☆ Favori"));
+        let r = post(&app, &st, "/favorites/toggle", &reader, &[("dn", JEAN), ("kind", "user"), ("label", "Jean Dupont")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER, "lecture seule suffit : rien n'est écrit dans l'annuaire");
+        assert!(r.headers()[header::LOCATION].to_str().unwrap().starts_with("/users/detail?dn="));
+        let (_, page) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode(JEAN)), &reader).await;
+        assert!(page.contains("★ Favori"));
+        let (_, dash) = get_body(&app, "/dashboard", &reader).await;
+        assert!(dash.contains("<h2>Favoris</h2>") && dash.contains("Jean Dupont"));
+        // Groupe, puis refus hors domaine, type inconnu et sans CSRF.
+        let direction = "CN=Direction,CN=Users,DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/favorites/toggle", &reader, &[("dn", direction), ("kind", "group"), ("label", "Direction")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(get_body(&app, &format!("/groups/detail?dn={}", h::urlencode(direction)), &reader).await.1.contains("★ Favori"));
+        assert_eq!(post(&app, &st, "/favorites/toggle", &reader, &[("dn", "CN=X,DC=autre,DC=local"), ("kind", "user")], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/favorites/toggle", &reader, &[("dn", JEAN), ("kind", "script")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/favorites/toggle", &reader, &[("dn", JEAN), ("kind", "user")], Some("faux")).await.status(), StatusCode::FORBIDDEN);
+        // L'isolation entre utilisateurs est couverte par ad_core::favorites (même compte pour toutes les sessions de test).
+        // Retrait.
+        post(&app, &st, "/favorites/toggle", &reader, &[("dn", JEAN), ("kind", "user")], None).await;
+        assert!(!get_body(&app, "/dashboard", &reader).await.1.contains("Jean Dupont"));
     }
 
     #[tokio::test]
