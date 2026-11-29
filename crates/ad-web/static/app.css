@@ -152,6 +152,46 @@ label input[type=checkbox]{display:inline-block;width:auto;min-height:0;margin:0
 label:has(> input[type=checkbox]){display:flex;align-items:center;gap:6px;font-weight:400}
 .inline label:has(> input[type=checkbox]){display:inline-flex;margin:0 6px 0 0;font-size:13px}
 
+/* ---- Pages de l'annuaire : intro, filtres, formulaires groupés, actions repliées. ---- */
+label input,label select,label textarea,.search input{font-weight:400}
+.table-wrap:has(tbody:empty){display:none}
+.intro{margin:-12px 0 var(--sp-md);color:var(--muted);max-width:78ch}
+form.filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:0 var(--sp-md);align-items:end;padding:12px 18px}
+form.filters label{margin:4px 0}
+form.filters label input,form.filters label select{max-width:none}
+.filter-actions{display:flex;gap:var(--sp-sm);padding:4px 0}
+details.create>summary{color:var(--primary);font-size:15px}
+details.help>summary{color:var(--primary)}
+details.help p,details.help ul{max-width:85ch}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:0 var(--sp-lg);margin-bottom:var(--sp-sm)}
+fieldset{border:1px solid var(--border);border-radius:8px;padding:4px 14px 8px;margin:6px 0;min-width:0}
+legend{font-weight:700;font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;padding:0 6px}
+label .hint{display:block;font-weight:400}
+.sub{color:var(--muted);font-size:12.5px;margin-top:1px}
+td .tag{margin:1px 0;text-decoration:none}
+a.tag:hover{text-decoration:underline}
+details.tech{margin-top:var(--sp-sm);font-size:13px;color:var(--muted)}
+details.tech>summary{cursor:pointer}
+details.row-actions>summary{cursor:pointer;display:inline-block;padding:3px 10px;border:1px solid var(--border);border-radius:7px;font-size:13px;font-weight:600;color:var(--fg);background:var(--card);list-style:none}
+details.row-actions>summary::-webkit-details-marker{display:none}
+details.row-actions>summary::after{content:" ▾"}
+details.row-actions[open]>summary{background:var(--primary-soft);border-color:var(--primary)}
+.row-panel{margin-top:6px;padding:8px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg);min-width:260px;max-width:420px}
+.row-panel form{padding:6px 0;border-bottom:1px solid var(--border)}
+.row-panel form:last-of-type{border-bottom:0}
+.row-panel label{margin:4px 0}
+.row-panel button{min-height:32px;padding:4px 12px;font-size:13px}
+.btn-row{display:flex;flex-wrap:wrap;gap:6px}
+.btn-row form{border:0;padding:0}
+button.secondary-danger{background:var(--card);color:var(--danger);border-color:var(--border)}
+button.secondary-danger:hover{background:var(--bad-bg);border-color:var(--danger)}
+.inline-form{display:flex;flex-wrap:wrap;align-items:flex-end;gap:var(--sp-sm)}
+.inline-form label{flex:1;min-width:220px;margin:0}
+.tree{border-left:2px solid transparent}
+.tree.d1{padding-left:18px;border-left-color:var(--border)}.tree.d2{padding-left:36px;border-left-color:var(--border)}
+.tree.d3{padding-left:54px;border-left-color:var(--border)}.tree.d4,.tree.d5{padding-left:72px;border-left-color:var(--border)}
+@media(max-width:700px){.tree.d1,.tree.d2,.tree.d3,.tree.d4,.tree.d5{padding-left:0;border:0}}
+
 /* ---- Tableaux. ---- */
 .table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--radius);background:var(--card)}
 table{width:100%;border-collapse:collapse;font-size:14px}

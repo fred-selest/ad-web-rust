@@ -1233,7 +1233,8 @@ async fn users_list(State(st): State<AppState>, headers: header::HeaderMap, Quer
     let can_write = ctx.role.can_write();
     // Modèles affichés au mieux : un fichier illisible ne doit pas bloquer la liste des comptes.
     let templates = if can_write { st.templates.list().unwrap_or_else(|e| { tracing::error!(error = %e, "modèles illisibles"); Vec::new() }) } else { Vec::new() };
-    html(StatusCode::OK, h::users_page(&session.csrf, &users, &ctx.domain, &search, &ctx.base_dn, can_write, &templates))
+    let ous = list_ous_quiet(&st, &ctx).await;
+    html(StatusCode::OK, h::users_page(&session.csrf, &users, &ctx.domain, &search, &ctx.base_dn, can_write, &templates, &ous))
 }
 
 async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<ActionForm>) -> Response {
@@ -1251,11 +1252,14 @@ async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Que
         Ok(None) => return page(StatusCode::NOT_FOUND, &session.csrf, "Introuvable", "Compte introuvable."),
         Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
     };
-    let plan: Vec<String> = offboarding::build_offboard_plan(&user, "OU=Anciens,DC=selest,DC=local")
-        .into_iter().map(|s| s.detail).collect();
     let can_write = ctx.role.can_write();
+    let ous = if can_write { list_ous_quiet(&st, &ctx).await } else { Vec::new() };
+    let anciens = ous.iter().find(|o| o.name.eq_ignore_ascii_case("Anciens")).map(|o| o.dn.clone())
+        .unwrap_or_else(|| format!("OU=Anciens,{}", ctx.base_dn));
+    let plan: Vec<String> = offboarding::build_offboard_plan(&user, &anciens)
+        .into_iter().map(|s| s.detail).collect();
     let fav = st.favorites.contains(&ctx.domain, &session.username, &user.dn);
-    html(StatusCode::OK, h::user_detail_page(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete), fav))
+    html(StatusCode::OK, h::user_detail_page(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete), fav, &ous, &ctx.base_dn))
 }
 
 async fn user_disable(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
@@ -1495,7 +1499,19 @@ async fn offboard_report(State(st): State<AppState>, headers: header::HeaderMap,
 /// Taille maximale des listes HTML non paginées (groupes, ordinateurs).
 const LIST_LIMIT: usize = 500;
 
-async fn groups_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+/// OU du domaine pour les listes déroulantes ; une erreur de lecture laisse la liste vide (page toujours affichée).
+async fn list_ous_quiet(st: &AppState, ctx: &AuthContext) -> Vec<ad_core::models::OrganizationalUnit> {
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    run_blocking(move || dir.list_ous(&c2, LIST_LIMIT)).await.unwrap_or_else(|e| { tracing::warn!(error = %e, "OU illisibles"); Vec::new() })
+}
+
+/// Filtre texte insensible à la casse sur plusieurs champs.
+fn matches_text(q: &str, fields: &[&str]) -> bool {
+    let q = q.trim().to_lowercase();
+    q.is_empty() || fields.iter().any(|f| f.to_lowercase().contains(&q))
+}
+
+async fn groups_list(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<SearchQuery>) -> Response {
     let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
     let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
     let dir=st.directory.clone(); let c2=ctx.clone();
@@ -1504,13 +1520,16 @@ async fn groups_list(State(st): State<AppState>, headers: header::HeaderMap) -> 
         Ok(mut groups)=>{
             let truncated = groups.len() > LIST_LIMIT;
             groups.truncate(LIST_LIMIT);
-            html(StatusCode::OK,h::groups_page(&session.csrf,&groups,truncated,ctx.role.can_write(),&format!("CN=Users,{}", ctx.base_dn)))
+            let total = groups.len();
+            groups.retain(|g| matches_text(&q.q, &[&g.name, &g.description]));
+            let ous = if ctx.role.can_write() { list_ous_quiet(&st, &ctx).await } else { Vec::new() };
+            html(StatusCode::OK,h::groups_page(&session.csrf,&groups,truncated,ctx.role.can_write(),&ctx.base_dn,&ous,&q.q,total))
         }
         Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
     }
 }
 
-async fn computers_list(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+async fn computers_list(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<SearchQuery>) -> Response {
     let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
     let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
     let dir=st.directory.clone(); let c2=ctx.clone();
@@ -1518,7 +1537,10 @@ async fn computers_list(State(st): State<AppState>, headers: header::HeaderMap) 
         Ok(mut c)=>{
             let truncated = c.len() > LIST_LIMIT;
             c.truncate(LIST_LIMIT);
-            html(StatusCode::OK,h::computers_page(&session.csrf,&c,truncated,ctx.role.can_write(),ctx.role.allows(Permission::DirectoryDelete)))
+            let total = c.len();
+            c.retain(|x| matches_text(&q.q, &[&x.name, &x.os]));
+            let ous = if ctx.role.can_write() { list_ous_quiet(&st, &ctx).await } else { Vec::new() };
+            html(StatusCode::OK,h::computers_page(&session.csrf,&c,truncated,ctx.role.can_write(),ctx.role.allows(Permission::DirectoryDelete),&ous,&ctx.base_dn,&q.q,total))
         }
         Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
     }
@@ -2256,8 +2278,10 @@ async fn gpo_detail(State(st): State<AppState>, headers: header::HeaderMap, Quer
     let targets = if ctx.role.allows(Permission::ManageGpo) {
         let (dir, c2) = (st.directory.clone(), ctx.clone());
         let ous = run_blocking(move || dir.list_ous(&c2, LIST_LIMIT)).await.unwrap_or_default();
-        let mut t = vec![(ctx.base_dn.clone(), format!("Domaine ({})", ctx.domain))];
-        t.extend(ous.into_iter().map(|o| (o.dn.clone(), format!("{} — {}", o.name, o.dn))));
+        let mut t = vec![(ctx.base_dn.clone(), format!("Domaine entier ({})", ctx.domain))];
+        let mut named: Vec<(String, String)> = ous.into_iter().map(|o| { let p = h::container_path(&o.dn); (o.dn, p) }).collect();
+        named.sort_by_key(|(_, p)| p.to_lowercase());
+        t.extend(named);
         Some(t)
     } else { None };
     html(StatusCode::OK, h::gpo_detail_page(&session.csrf, &d, targets.as_deref()))
@@ -2932,7 +2956,8 @@ async fn templates_list(State(st): State<AppState>, headers: header::HeaderMap, 
     let ctx = match require_perm(&st, &session, Permission::DirectoryWrite) { Ok(c) => c, Err(r) => return r };
     let all = match st.templates.list() { Ok(v) => v, Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()) };
     let editing = all.iter().find(|t| !q.id.is_empty() && t.id == q.id);
-    html(StatusCode::OK, h::templates_page(&session.csrf, &all, &ctx.base_dn, editing))
+    let ous = list_ous_quiet(&st, &ctx).await;
+    html(StatusCode::OK, h::templates_page(&session.csrf, &all, &ctx.base_dn, editing, &ous))
 }
 
 async fn template_save(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<TemplateForm>) -> Response {
@@ -4478,11 +4503,30 @@ mod tests {
         let admin = session_cookie(&st, Role::Admin);
         let (code, body) = get_body(&app, &format!("/gpo/detail?guid={}", ad_core::mock_dir::MOCK_GPO1), &admin).await;
         assert_eq!(code, StatusCode::OK);
-        assert!(body.contains("SysVol") && body.contains("gPLink") || body.contains("Liens"));
+        assert!(body.contains("SYSVOL") && body.contains("Où s'applique-t-elle ?"));
         assert!(body.contains("domain") && body.contains("ou"));
         // GUID inconnu -> 404 ; GUID malformé -> 500 (erreur de direction).
         let (nf, _) = get_body(&app, "/gpo/detail?guid=invalide", &admin).await;
         assert!(nf == StatusCode::NOT_FOUND || nf == StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn directory_lists_filter_by_text_and_offer_ou_pickers() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let (_, groups) = get_body(&app, "/groups?q=direction", &admin).await;
+        assert!(groups.contains("Direction") && !groups.contains("Domain Admins") && groups.contains("1 groupe(s) sur 3"), "{groups}");
+        assert!(groups.contains("<select name=\"ou\" required>"), "OU du groupe choisie dans une liste");
+        let (_, computers) = get_body(&app, "/computers?q=server", &admin).await;
+        assert!(computers.contains("SRV-AD01") && !computers.contains("POSTE-PC01"));
+        let (_, users) = get_body(&app, "/users", &admin).await;
+        assert!(users.contains("<option value=\"\" selected>Tous les emplacements</option>") && users.contains(">Utilisateurs</option>"));
+        let (_, ous) = get_body(&app, "/ous", &admin).await;
+        assert!(ous.contains("Comprendre l'héritage") && ous.contains("Racine du domaine"));
+        let (_, gpo) = get_body(&app, "/gpo", &admin).await;
+        assert!(gpo.contains("<h1>Stratégies de groupe (GPO)</h1>") && !gpo.contains(&format!("<code>{}", ad_core::mock_dir::MOCK_GPO1)), "GUID réservé à la fiche");
     }
 
     #[tokio::test]
