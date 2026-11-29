@@ -26,6 +26,7 @@ pub mod jsonstore;
 pub mod templates;
 pub mod naming;
 pub mod dns;
+pub mod sd;
 pub mod password_audit;
 pub mod history;
 pub mod update;

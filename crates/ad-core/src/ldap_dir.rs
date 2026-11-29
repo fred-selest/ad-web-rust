@@ -1148,6 +1148,41 @@ impl Directory for LdapDirectory {
         Ok(true)
     }
 
+    fn grant_template_enroll(&self, ctx: &AuthContext, template: &str, computer: &str) -> Result<bool> {
+        use crate::sd;
+        if template.is_empty() || !template.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(AdError::Directory(format!("nom de modèle invalide : {template}")));
+        }
+        let sam = computer.trim();
+        if !sam.ends_with('$') || sam.len() > 21 || !sam[..sam.len() - 1].chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(AdError::Directory(format!("compte d'ordinateur invalide : {computer}")));
+        }
+        let computers = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            &format!("(&(objectClass=computer)(sAMAccountName={sam}))"), &["objectSid"], 1)?;
+        let sid = computers.first().and_then(|e| e.bin_attrs.get("objectSid")).and_then(|v| v.first()).cloned()
+            .ok_or_else(|| AdError::NotFound(format!("compte d'ordinateur {sam} introuvable dans {}", ctx.domain)))?;
+        let config_nc = self.search_entries(ctx, "", Scope::Base, "(objectClass=*)", &["configurationNamingContext"], 1)
+            .ok().and_then(|v| v.first().map(|e| attr(e, "configurationNamingContext")))
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| format!("CN=Configuration,{}", ctx.base_dn));
+        let dn = format!("CN={template},CN=Certificate Templates,CN=Public Key Services,CN=Services,{config_nc}");
+        let ctrl = || RawControl { ctype: sd::SD_FLAGS_OID.into(), crit: true, val: Some(sd::SD_FLAGS_DACL.to_vec()) };
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let (entries, _) = conn.with_timeout(self.op_timeout).with_controls(vec![ctrl()])
+            .search(&dn, Scope::Base, "(objectClass=pKICertificateTemplate)", vec!["nTSecurityDescriptor"])?.success()?;
+        let e = SearchEntry::construct(entries.into_iter().next()
+            .ok_or_else(|| AdError::NotFound(format!("modèle de certificat {template} introuvable")))?);
+        let current = e.bin_attrs.get("nTSecurityDescriptor").and_then(|v| v.first()).cloned()
+            .or_else(|| e.attrs.get("nTSecurityDescriptor").and_then(|v| v.first()).map(|s| s.clone().into_bytes()))
+            .ok_or_else(|| AdError::Directory(format!("sécurité du modèle {template} illisible avec ce compte")))?;
+        if sd::grants_enroll(&current, &sid) { return Ok(false); }
+        let new = sd::with_enroll(&current, &sid).map_err(AdError::Directory)?;
+        conn.with_timeout(self.op_timeout).with_controls(vec![ctrl()])
+            .modify(&dn, vec![Mod::Replace(b"nTSecurityDescriptor".to_vec(), HashSet::from([new]))])?.success()?;
+        Ok(true)
+    }
+
     fn host_names(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<String>> {
         let mut out: Vec<String> = Vec::new();
         let push = |n: String, out: &mut Vec<String>| {

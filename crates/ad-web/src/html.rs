@@ -1698,6 +1698,13 @@ pub struct SitesView {
     /// Adresse IPv4 de ce serveur, proposée pour l'enregistrement DNS.
     pub default_ip: String,
     pub domain: String,
+    /// Ports du relais sans écoute, et ce qui les occupe sur ce serveur.
+    pub ports_down: Vec<u16>,
+    pub holders: Vec<String>,
+    /// Ports libérés (ou rendus) par AD Web.
+    pub released: Option<crate::ports::Released>,
+    /// Compte d'ordinateur de ce serveur (`SRVDC2022$`).
+    pub computer: String,
 }
 
 /// Page `/sites` : services internes publiés en HTTPS (certificat de l'autorité, enregistrement DNS, relais).
@@ -1719,7 +1726,11 @@ pub fn sites_page(csrf: &str, v: &SitesView, can_edit: bool) -> String {
         let dns = if s.dns_ip.is_empty() { r#"<span class="muted">non géré ici</span>"#.to_string() } else { format!("A {} <span class=\"muted\">(créé par AD Web)</span>", e(&s.dns_ip)) };
         let actions = if can_edit {
             let n = e(&s.name);
-            format!(r#"<form method="post" action="/sites/renew" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="name" value="{n}"><button class="btn secondary">{t}</button></form>
+            let grant = if s.error.contains("0x80094012") {
+                format!(r#"<form method="post" action="/sites/grant" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="name" value="{n}"><button class="btn">Accorder le droit et réessayer</button></form>
+"#)
+            } else { String::new() };
+            format!(r#"{grant}<form method="post" action="/sites/renew" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="name" value="{n}"><button class="btn secondary">{t}</button></form>
 <form method="post" action="/sites/remove" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="name" value="{n}"><button class="btn secondary">Retirer</button></form>"#,
                 t = if r.cert.is_some() && s.error.is_empty() { "Renouveler" } else { "Obtenir le certificat" })
         } else { String::new() };
@@ -1739,6 +1750,31 @@ pub fn sites_page(csrf: &str, v: &SitesView, can_edit: bool) -> String {
         Some(Err(err)) => format!(r#"<div class="alert">Relais HTTPS arrêté : {}</div>"#, e(err)),
         None => r#"<p class="muted">Le relais démarre avec le premier site.</p>"#.to_string(),
     };
+    let paused = v.released.as_ref().is_some_and(|r| r.returned);
+    let ports_list = |p: &[u16]| p.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" et ");
+    // Ports occupés (IIS, passerelle Bureau à distance…) : AD Web peut les libérer lui-même.
+    let release = if can_edit && !v.rows.is_empty() && (paused || !v.ports_down.is_empty()) {
+        let who = if v.holders.is_empty() { String::new() } else {
+            format!("<p>Occupé par : {}.</p>", v.holders.iter().map(|h| e(h)).collect::<Vec<_>>().join(" ; "))
+        };
+        let gw = v.holders.iter().any(|h| h.contains("TSGateway"));
+        format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{title}</h2></div>{who}
+<form method="post" action="/sites/ports/release"><input type="hidden" name="csrf_token" value="{c}">
+<p class="hint">AD Web retire les liaisons IIS de ces ports{gw_txt} puis démarre le relais. Ce qui utilisait ces ports dans IIS (page d'accueil, <code>/rpc/</code>…) n'est plus joignable sur ces ports. Tout est noté pour être rendu à l'identique.</p>
+<label class="check"><input type="checkbox" name="dns" value="1" required> Je confirme</label>
+<button class="danger">Libérer les ports {ports} pour AD Web</button></form></div>"#,
+            title = if paused { "Relais arrêté : ports rendus à IIS".to_string() } else { format!("Port{} {} occupé{}", if v.ports_down.len() > 1 { "s" } else { "" }, ports_list(&v.ports_down), if v.ports_down.len() > 1 { "s" } else { "" }) },
+            gw_txt = if gw { " et arrête la passerelle Bureau à distance (TSGateway)" } else { " (et arrête la passerelle Bureau à distance si elle garde le port)" },
+            ports = if paused { "443 et 80".to_string() } else { ports_list(&v.ports_down) })
+    } else { String::new() };
+    let restore = match &v.released {
+        Some(r) if !r.returned && can_edit => {
+            let what: Vec<String> = r.bindings.iter().map(|b| e(&b.describe())).chain(r.gateway_start.as_ref().map(|_| "passerelle Bureau à distance".to_string())).collect();
+            format!(r#"<form method="post" action="/sites/ports/restore" class="inline"><input type="hidden" name="csrf_token" value="{c}"><span class="muted">Ports libérés par AD Web le {} ({}). </span><button class="btn secondary">Arrêter le relais et rendre les ports à IIS</button></form>"#,
+                e(&r.when), if what.is_empty() { "rien à rendre".into() } else { what.join(", ") })
+        }
+        _ => String::new(),
+    };
     let add = if can_edit { format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Publier un service</h2></div>
 <form method="post" action="/sites/add"><input type="hidden" name="csrf_token" value="{c}">
 <label>Nom du site<input name="name" required placeholder="os.{d}" autocomplete="off"></label>
@@ -1746,10 +1782,11 @@ pub fn sites_page(csrf: &str, v: &SitesView, can_edit: bool) -> String {
 <label class="check"><input type="checkbox" name="dns" value="1" checked> Créer l'enregistrement DNS (zone de l'annuaire) vers ce serveur :</label>
 <label>Adresse IPv4 de ce serveur<input name="ip" value="{ip}" placeholder="192.168.10.252" autocomplete="off"></label>
 <button type="submit">Publier</button></form>
-<p class="hint">AD Web demande un certificat à l'autorité du domaine (modèle WebServer) : il est approuvé par les postes du domaine et renouvelé automatiquement 30 jours avant l'expiration. Le compte de ce serveur doit avoir le droit « Inscrire » sur ce modèle. Les requêtes reçues sur le port {p} pour ce nom sont relayées vers l'adresse interne (WebSocket compris) ; un service interne en HTTPS est contacté sans vérifier son certificat.</p></div>"#,
-        d = e(&v.domain), ip = e(&v.default_ip), p = v.port) } else { String::new() };
+<p class="hint">AD Web demande un certificat à l'autorité du domaine (modèle WebServer) : il est approuvé par les postes du domaine et renouvelé automatiquement 30 jours avant l'expiration. Le compte de ce serveur{acct} doit avoir le droit « Inscrire » sur ce modèle (bouton « Accorder le droit et réessayer » si besoin). Les requêtes reçues sur le port {p} pour ce nom sont relayées vers l'adresse interne (WebSocket compris) ; un service interne en HTTPS est contacté sans vérifier son certificat.</p></div>"#,
+        d = e(&v.domain), ip = e(&v.default_ip), p = v.port,
+        acct = if v.computer.is_empty() { String::new() } else { format!(" ({})", e(&v.computer)) }) } else { String::new() };
     layout_at("/sites", "Sites locaux", csrf, &format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Sites publiés</h2></div>{status}
-<div class="table-wrap"><table><thead><tr><th scope="col">Site</th><th scope="col">Adresse interne</th><th scope="col">Certificat</th><th scope="col">DNS</th><th scope="col">Action</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>{add}"#))
+<div class="table-wrap"><table><thead><tr><th scope="col">Site</th><th scope="col">Adresse interne</th><th scope="col">Certificat</th><th scope="col">DNS</th><th scope="col">Action</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}{restore}</div>{release}{add}"#))
 }
 
 pub fn locked_page(csrf:&str, users:&[ad_core::models::User], can_write:bool) -> String {

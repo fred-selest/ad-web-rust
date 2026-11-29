@@ -145,7 +145,7 @@ pub fn obtain_cert(data_dir: &Path, site: &mut Site) -> Result<String, String> {
             Submit::Failed(reason) => {
                 site.request_id.clear();
                 let hint = if reason.contains("0x80094012") {
-                    " — Sur l'autorité (certtmpl.msc), accorder « Lire » et « Inscrire » sur le modèle WebServer au compte de ce serveur (ou au groupe « Contrôleurs de domaine »)."
+                    " — bouton « Accorder le droit et réessayer » (ou, sur l'autorité, certtmpl.msc : « Lire » et « Inscrire » sur le modèle WebServer pour le compte de ce serveur)."
                 } else { "" };
                 return Err(format!("{reason}{hint}"));
             }
@@ -207,11 +207,13 @@ pub struct Sites {
     bind: Option<String>,
     http_bind: Option<String>,
     status: Mutex<ListenStatus>,
+    /// Arrêt des écoutes en cours (ports rendus à IIS).
+    handles: Mutex<Vec<axum_server::Handle>>,
 }
 
 impl Sites {
     pub fn new(data_dir: &Path, bind: Option<String>, http_bind: Option<String>) -> Self {
-        let s = Self { data_dir: data_dir.to_path_buf(), live: RwLock::new(HashMap::new()), bind, http_bind, status: Mutex::new(ListenStatus::default()) };
+        let s = Self { data_dir: data_dir.to_path_buf(), live: RwLock::new(HashMap::new()), bind, http_bind, status: Mutex::new(ListenStatus::default()), handles: Mutex::new(Vec::new()) };
         s.reload();
         s
     }
@@ -244,6 +246,26 @@ impl Sites {
     pub fn https_port(&self) -> u16 {
         self.bind.as_deref().and_then(|b| b.rsplit(':').next()).and_then(|p| p.parse().ok()).unwrap_or(443)
     }
+    /// Ports d'écoute configurés (HTTPS puis redirection HTTP).
+    pub fn ports(&self) -> Vec<u16> {
+        [&self.bind, &self.http_bind].into_iter().flatten()
+            .filter_map(|b| b.rsplit(':').next().and_then(|p| p.parse().ok())).collect()
+    }
+    /// Ports configurés dont l'écoute n'est pas (encore) en service.
+    pub fn ports_down(&self) -> Vec<u16> {
+        let st = self.status();
+        let port = |b: &Option<String>| b.as_deref().and_then(|b| b.rsplit(':').next()).and_then(|p| p.parse::<u16>().ok());
+        let mut v = Vec::new();
+        if let (false, Some(p)) = (matches!(st.https, Some(Ok(_))), port(&self.bind)) { v.push(p); }
+        if let (false, Some(p)) = (matches!(st.http, Some(Ok(_))), port(&self.http_bind)) { v.push(p); }
+        v
+    }
+
+    /// Arrête les écoutes (avant de rendre les ports à IIS).
+    pub fn stop(&self) {
+        if let Ok(mut h) = self.handles.lock() { for x in h.drain(..) { x.shutdown(); } }
+        if let Ok(mut st) = self.status.lock() { *st = ListenStatus::default(); }
+    }
 
     fn upstream(&self, host: &str) -> Option<Upstream> {
         self.live.read().ok()?.get(host).map(|l| l.up.clone())
@@ -257,13 +279,19 @@ impl Sites {
     pub fn ensure_listening(self: &Arc<Self>) {
         if self.live.read().map(|g| g.is_empty()).unwrap_or(true) { return; }
         let mut st = match self.status.lock() { Ok(g) => g, Err(_) => return };
-        if matches!(st.https, Some(Ok(_))) { return; }
-        let Some(bind) = self.bind.clone() else {
-            st.https = Some(Err("relais désactivé (AD_SITES_BIND_ADDR=off)".into()));
+        if crate::ports::paused(&self.data_dir) {
+            st.https = Some(Err("ports rendus à IIS (bouton « Libérer les ports » pour le relancer)".into()));
             return;
-        };
-        st.https = Some(self.start_https(&bind));
-        if let (Some(Ok(_)), Some(hb)) = (&st.https, self.http_bind.clone()) {
+        }
+        if !matches!(st.https, Some(Ok(_))) {
+            let Some(bind) = self.bind.clone() else {
+                st.https = Some(Err("relais désactivé (AD_SITES_BIND_ADDR=off)".into()));
+                return;
+            };
+            st.https = Some(self.start_https(&bind));
+        }
+        // Redirection HTTP : retentée tant qu'elle n'est pas en service (port libéré entre-temps).
+        if let (Some(Ok(_)), false, Some(hb)) = (&st.https, matches!(st.http, Some(Ok(_))), self.http_bind.clone()) {
             st.http = Some(self.start_http(&hb));
         }
     }
@@ -280,8 +308,10 @@ impl Sites {
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(cfg));
         let app = axum::Router::new().fallback(proxy).with_state(self.clone());
+        let handle = axum_server::Handle::new();
+        if let Ok(mut h) = self.handles.lock() { h.push(handle.clone()); }
         tokio::spawn(async move {
-            if let Err(e) = axum_server::from_tcp_rustls(sock, tls).serve(app.into_make_service_with_connect_info::<SocketAddr>()).await {
+            if let Err(e) = axum_server::from_tcp_rustls(sock, tls).handle(handle).serve(app.into_make_service_with_connect_info::<SocketAddr>()).await {
                 tracing::error!(error = %e, "relais des sites locaux interrompu");
             }
         });
@@ -294,9 +324,10 @@ impl Sites {
         let addr: SocketAddr = bind.parse().map_err(|_| format!("adresse invalide : {bind}"))?;
         let sock = std::net::TcpListener::bind(addr).map_err(|e| format!("port {} occupé : {e}", addr.port()))?;
         sock.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let listener = tokio::net::TcpListener::from_std(sock).map_err(|e| e.to_string())?;
         let app = axum::Router::new().fallback(redirect_https).with_state(self.clone());
-        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let handle = axum_server::Handle::new();
+        if let Ok(mut h) = self.handles.lock() { h.push(handle.clone()); }
+        tokio::spawn(async move { let _ = axum_server::from_tcp(sock).handle(handle).serve(app.into_make_service()).await; });
         crate::https_setup::open_firewall(addr.port());
         Ok(addr.to_string())
     }

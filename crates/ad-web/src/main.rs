@@ -6,6 +6,7 @@ mod diagnostic;
 mod https_setup;
 mod certs;
 mod sites;
+mod ports;
 mod m365_setup;
 
 use ad_core::{audit::AuditLog, config::Config, directory::Directory, ldap_dir::LdapDirectory,
