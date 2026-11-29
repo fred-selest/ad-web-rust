@@ -1257,9 +1257,7 @@ async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Que
     };
     let can_write = ctx.role.can_write();
     let ous = if can_write { list_ous_quiet(&st, &ctx).await } else { Vec::new() };
-    let anciens = ous.iter().find(|o| o.name.eq_ignore_ascii_case("Anciens")).map(|o| o.dn.clone())
-        .unwrap_or_else(|| format!("OU=Anciens,{}", ctx.base_dn));
-    let plan: Vec<String> = offboarding::build_offboard_plan(&user, &anciens)
+    let plan: Vec<String> = offboarding::build_offboard_plan(&user, "l'emplacement choisi ci-dessous")
         .into_iter().map(|s| s.detail).collect();
     let fav = st.favorites.contains(&ctx.domain, &session.username, &user.dn);
     html(StatusCode::OK, h::user_detail_page(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete), fav, &ous, &ctx.base_dn))
@@ -1298,6 +1296,21 @@ async fn user_offboard(State(st): State<AppState>, headers: header::HeaderMap, F
     }
     if !valid_ou(&f.target_ou, &ctx.base_dn) {
         return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "OU de destination invalide ou hors domaine.");
+    }
+    // Le déplacement est la DERNIÈRE étape : une OU inexistante laisserait un départ partiel
+    // (compte désactivé, mot de passe changé, groupes retirés, mais pas rangé). Vérifier avant toute écriture.
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    let target_ok = match run_blocking(move || dir.list_ous(&c2, LIST_LIMIT)).await {
+        Ok(ous) => offboard_target_exists(&f.target_ou, &ous, &ctx.base_dn),
+        Err(e) => {
+            return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur",
+                &format!("Impossible de vérifier l'OU de destination : {e}. Aucune modification effectuée."));
+        }
+    };
+    if !target_ok {
+        audit_result(&st, "offboard_denied_target_ou", &session.username, &ctx.domain, &f.target_ou);
+        return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé",
+            "L'OU de destination n'existe pas dans l'annuaire. Créez-la (page Unités d'organisation) ou choisissez-en une autre. Aucune modification effectuée.");
     }
     if !dn_within(&f.dn, &ctx.base_dn) {
         audit_result(&st, "offboard_denied_dn", &session.username, &ctx.domain, &f.dn);
@@ -1503,6 +1516,13 @@ async fn offboard_report(State(st): State<AppState>, headers: header::HeaderMap,
 const LIST_LIMIT: usize = 500;
 
 /// OU du domaine pour les listes déroulantes ; une erreur de lecture laisse la liste vide (page toujours affichée).
+/// Cible de départ acceptée : une OU existante (hors « Domain Controllers ») ou le conteneur `CN=Users`.
+fn offboard_target_exists(target: &str, ous: &[ad_core::models::OrganizationalUnit], base_dn: &str) -> bool {
+    let t = target.trim();
+    if h::is_dc_ou(t) { return false; }
+    t.eq_ignore_ascii_case(&format!("CN=Users,{base_dn}")) || ous.iter().any(|o| o.dn.eq_ignore_ascii_case(t))
+}
+
 async fn list_ous_quiet(st: &AppState, ctx: &AuthContext) -> Vec<ad_core::models::OrganizationalUnit> {
     let (dir, c2) = (st.directory.clone(), ctx.clone());
     run_blocking(move || dir.list_ous(&c2, LIST_LIMIT)).await.unwrap_or_else(|e| { tracing::warn!(error = %e, "OU illisibles"); Vec::new() })
@@ -4099,6 +4119,24 @@ mod tests {
         assert_ne!(ctx.domain, "autre.local");
         let s = post(&app, &st, "/users/offboard/undo", &operator, &[("report_id", &r.id)], None).await.status();
         assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn offboard_refuses_missing_target_ou_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        for target in ["OU=Inexistante,DC=selest,DC=local", "OU=Domain Controllers,DC=selest,DC=local"] {
+            let resp = post(&app, &st, "/users/offboard", &operator, &[("dn", JEAN), ("target_ou", target)], None).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{target}");
+        }
+        let after = user_of(&st, &operator, JEAN);
+        assert!(after.enabled && !after.groups.is_empty(), "aucune écriture avant le refus");
+        assert!(!dir.path().join("offboard").exists() || std::fs::read_dir(dir.path().join("offboard")).unwrap().next().is_none());
+        // Sans OU « Anciens », la fiche n'invente pas de cible : il faut choisir.
+        let (_, body) = get_body(&app, "/users/detail?dn=CN%3DJean%20Dupont%2COU%3DUtilisateurs%2CDC%3Dselest%2CDC%3Dlocal", &operator).await;
+        assert!(body.contains("l&#39;emplacement choisi ci-dessous") || body.contains("l'emplacement choisi ci-dessous"));
     }
 
     #[tokio::test]

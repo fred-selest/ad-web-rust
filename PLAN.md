@@ -156,6 +156,13 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.11.1 — départ d'un collaborateur fiabilisé
+
+1. Le départ vérifie que l'OU de destination existe AVANT toute écriture (sinon refus, aucune modification) :
+   auparavant une OU absente laissait un départ partiel (désactivé, mot de passe changé, groupes retirés, non rangé).
+2. Plus d'OU « Anciens » devinée : sans elle, choix obligatoire (« — Choisir — ») et astuce pour la créer.
+3. L'OU « Domain Controllers » n'est plus proposée comme destination (et refusée pour un départ).
+
 ## v1.11.0 — pages « Annuaire » plus claires
 
 1. Chaque page de l'annuaire s'ouvre sur une phrase d'explication ; titres alignés sur le menu (« Stratégies de

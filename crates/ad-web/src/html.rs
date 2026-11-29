@@ -403,8 +403,11 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
 <input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
 <button>Réactiver</button></form></div>"#, c=e(csrf), dn=e(&u.dn))
     };
-    let anciens = ous.iter().find(|o| o.name.eq_ignore_ascii_case("Anciens")).map(|o| o.dn.clone())
-        .unwrap_or_else(|| format!("OU=Anciens,{base_dn}"));
+    // Cible de départ : l'OU « Anciens » si elle existe, sinon un choix explicite (jamais une OU devinée).
+    let anciens = ous.iter().find(|o| o.name.eq_ignore_ascii_case("Anciens")).map(|o| o.dn.clone()).unwrap_or_default();
+    let mut off_first = Vec::new();
+    if anciens.is_empty() { off_first.push((String::new(), "— Choisir —".to_string())); }
+    off_first.extend(default_containers(base_dn).into_iter().take(1));
     let mut move_first = vec![(String::new(), "— Choisir —".to_string())];
     move_first.extend(default_containers(base_dn).into_iter().take(1));
     let move_opts: String = ou_options(ous, &move_first, "");
@@ -429,10 +432,11 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
 <div class="card"><h2>Départ d'un collaborateur</h2><p class="hint">À utiliser quand la personne quitte l'entreprise. Étapes appliquées :</p><ol>{steps}</ol>
 <p class="muted">Un rapport est enregistré (emplacement et groupes d'origine) ; le départ s'annule depuis les <a href="/users/offboard/reports">rapports de départ</a>, sauf le changement de mot de passe.</p>
 <form method="post" action="/users/offboard"><input type="hidden" name="csrf_token" value="{c}">
-<input type="hidden" name="dn" value="{dn}"><label>Ranger le compte dans<select name="target_ou">{off_opts}</select></label>
+<input type="hidden" name="dn" value="{dn}"><label>Ranger le compte dans<select name="target_ou" required>{off_opts}</select>{off_hint}</label>
 <button class="danger">Appliquer le départ</button></form></div>{del}"#,
             toggle=toggle, c=e(csrf), dn=e(&u.dn), steps=steps, dnsp=e(&u.display_name), mail=e(&u.email),
-            loc=e(&location_of(&u.dn)), move_opts=move_opts, off_opts=ou_options(ous, &[], &anciens),
+            loc=e(&location_of(&u.dn)), move_opts=move_opts, off_opts=ou_options(ous, &off_first, &anciens),
+            off_hint=if anciens.is_empty() { "<span class=\"hint\">Astuce : créez une OU « Anciens » pour y ranger les comptes des personnes parties ; elle sera proposée par défaut.</span>" } else { "" },
             del=if can_delete { delete_card(csrf, "/users/delete", &u.dn, "Supprimer le compte",
                 "Suppression définitive ; préférez « Désactiver » ou « Départ ». Restaurable depuis la corbeille AD seulement si elle est activée.") } else { String::new() })
     } else {
@@ -510,9 +514,16 @@ fn default_containers(base_dn: &str) -> Vec<(String, String)> {
 
 /// `<option>` des emplacements : `first` puis les OU triées par chemin. Une valeur `selected` absente
 /// de la liste (lien ancien, DN saisi) reste proposée pour ne jamais perdre le choix courant.
+/// `true` pour l'OU « Domain Controllers » ou un objet qu'elle contient.
+pub fn is_dc_ou(dn: &str) -> bool {
+    let u = dn.trim().to_ascii_uppercase();
+    u.starts_with("OU=DOMAIN CONTROLLERS,") || u.contains(",OU=DOMAIN CONTROLLERS,")
+}
+
 fn ou_options(ous: &[OrganizationalUnit], first: &[(String, String)], selected: &str) -> String {
     let mut items: Vec<(String, String)> = first.to_vec();
-    let mut sorted: Vec<(String, String)> = ous.iter().map(|o| (o.dn.clone(), container_path(&o.dn))).collect();
+    // « Domain Controllers » n'accueille que des contrôleurs : jamais proposé comme destination.
+    let mut sorted: Vec<(String, String)> = ous.iter().filter(|o| !is_dc_ou(&o.dn)).map(|o| (o.dn.clone(), container_path(&o.dn))).collect();
     sorted.sort_by_key(|(_, p)| p.to_lowercase());
     items.extend(sorted);
     let sel = selected.trim();
@@ -1690,6 +1701,18 @@ mod tests {
         let html = ou_options(&ous, &[], "OU=Z\"><i>,DC=x");
         assert!(html.find(">A<").unwrap() < html.find(">B<").unwrap(), "triées par chemin : {html}");
         assert!(html.contains("selected") && !html.contains("<i>"));
+    }
+
+    #[test]
+    fn offboard_target_is_never_guessed_and_dc_ou_is_never_offered() {
+        let ou = |n: &str| OrganizationalUnit { dn: format!("OU={n},DC=x"), name: n.into(), description: String::new(), block_inheritance: false };
+        let card = |ous: &[OrganizationalUnit]| { let h = user_detail_page("t", &sample_user(true), &[], true, false, false, ous, "DC=x");
+            let i = h.find("action=\"/users/offboard\"").unwrap(); h[i..i + h[i..].find("</form>").unwrap()].to_string() };
+        let sans = card(&[ou("Stagiaires"), ou("Domain Controllers")]);
+        assert!(!sans.contains("OU=Anciens") && sans.contains("<option value=\"\" selected>— Choisir —") && sans.contains("required"), "{sans}");
+        assert!(!sans.contains("Domain Controllers"), "{sans}");
+        let avec = card(&[ou("Anciens")]);
+        assert!(avec.contains("<option value=\"OU=Anciens,DC=x\" selected>") && !avec.contains("— Choisir —"), "{avec}");
     }
 
     #[test]
