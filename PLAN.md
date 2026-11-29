@@ -156,6 +156,15 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.13.0 — détection des services TLS
+
+1. Page Certificats, bouton **Détecter les services** (administrateurs) : AD Web lit les noms DNS de l'annuaire
+   (zones DNS intégrées à l'AD et `dNSHostName` des ordinateurs actifs, 300 noms au plus) et essaie les ports
+   443, 444, 8443, 9443 et 636. Chaque service qui répond en TLS est ajouté avec le badge « détecté ».
+2. 2 s au plus par essai, 96 essais en parallèle ; les cibles déjà suivies (dont le LDAPS du contrôleur) ne
+   sont pas recontactées ; limite de 100 cibles respectée. Lancée à la demande seulement, avec les identifiants
+   de la session ; audit `certs_discover` (noms examinés, cibles ajoutées).
+
 ## v1.12.0 — suivi des certificats, règle de nommage
 
 1. Page **Certificats** (Administration, administrateurs) : certificat d'AD Web, LDAPS du contrôleur et services

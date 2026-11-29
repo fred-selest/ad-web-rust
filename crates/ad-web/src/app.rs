@@ -961,6 +961,7 @@ pub fn router(state: AppState) -> Router {
         .route("/certificats/add", post(certs_add))
         .route("/certificats/remove", post(certs_remove))
         .route("/certificats/refresh", post(certs_refresh))
+        .route("/certificats/discover", post(certs_discover))
         .route("/m365", get(m365_page))
         .route("/m365/connect", post(m365_connect_post))
         .route("/audit", get(audit_page))
@@ -1840,7 +1841,7 @@ pub(crate) async fn check_certs(st: &AppState) -> Vec<crate::certs::CertStatus> 
         let mut probes = Vec::new();
         if !c.mock && !c.ldap_host.is_empty() {
             let port = if c.ldap_ssl { c.ldap_port } else { 636 };
-            probes.push(("Contrôleur de domaine (LDAPS)".to_string(), cs::Target { host: c.ldap_host.clone(), port, label: String::new() }, false));
+            probes.push(("Contrôleur de domaine (LDAPS)".to_string(), cs::Target { host: c.ldap_host.clone(), port, label: String::new(), auto: false }, false));
         }
         for t in cs::load_targets(&c.data_dir) {
             let label = if t.label.is_empty() { t.host.clone() } else { t.label.clone() };
@@ -1939,6 +1940,50 @@ async fn certs_remove(State(st): State<AppState>, headers: header::HeaderMap, Fo
         audit_result(&st, "certs_remove", &w.session.username, "", &f.addr);
         note_action("ok", "Cible retirée.");
         certs_invalidate(&st);
+    }
+    redirect("/certificats")
+}
+
+/// Détection : noms DNS de l'annuaire (zones intégrées à l'AD + ordinateurs) × ports TLS courants ;
+/// les services qui répondent en TLS sont ajoutés à la liste. À la demande seulement (identifiants de la session).
+async fn certs_discover(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<CertsForm>) -> Response {
+    use crate::certs as cs;
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "certs_discover") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "certs_discover", Permission::ManageUpdates) { return r; }
+    let (dir, ctx) = (st.directory.clone(), w.ctx.clone());
+    let hosts = match run_blocking(move || dir.host_names(&ctx, 300)).await {
+        Ok(h) => h,
+        Err(e) => { note_action("warn", &format!("Lecture des noms DNS de l'annuaire impossible : {e}")); return redirect("/certificats"); }
+    };
+    let mut known: Vec<(String, u16)> = cs::load_targets(&st.config.data_dir).iter().map(|t| (t.host.clone(), t.port)).collect();
+    if !st.config.ldap_host.is_empty() {
+        known.push((st.config.ldap_host.clone(), if st.config.ldap_ssl { st.config.ldap_port } else { 636 }));
+    }
+    let n_hosts = hosts.len();
+    let found = tokio::task::spawn_blocking(move || cs::discover(&hosts, &cs::DISCOVERY_PORTS, &known)).await.unwrap_or_default();
+    let _g = CERT_STORE.lock();
+    let mut list = cs::load_targets(&st.config.data_dir);
+    let mut added = Vec::new();
+    let mut skipped = 0;
+    for t in found {
+        if list.iter().any(|x| x.host.eq_ignore_ascii_case(&t.host) && x.port == t.port) { continue; }
+        if list.len() >= cs::MAX_TARGETS { skipped += 1; continue; }
+        added.push(t.addr());
+        list.push(t);
+    }
+    if !added.is_empty() {
+        if let Err(e) = cs::save_targets(&st.config.data_dir, &list) {
+            return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &format!("Liste des certificats non enregistrée : {e}"));
+        }
+        certs_invalidate(&st);
+    }
+    audit_result(&st, "certs_discover", &w.session.username, &w.ctx.domain,
+        &format!("{n_hosts} nom(s) examiné(s) ; ajouté : {}", if added.is_empty() { "rien".to_string() } else { added.join(", ") }));
+    let limit = if skipped > 0 { format!(" ; {skipped} non ajouté(s), limite de {} cibles atteinte", cs::MAX_TARGETS) } else { String::new() };
+    if added.is_empty() {
+        note_action(if skipped > 0 { "warn" } else { "ok" }, &format!("{n_hosts} nom(s) examiné(s) : aucun nouveau service TLS{limit}."));
+    } else {
+        note_action(if skipped > 0 { "warn" } else { "ok" }, &format!("{} service(s) détecté(s) et ajouté(s) : {}{limit}.", added.len(), added.join(", ")));
     }
     redirect("/certificats")
 }
@@ -4836,6 +4881,14 @@ mod tests {
         let r = post(&app, &st, "/certificats/remove", &admin, &[("addr", "127.0.0.1:1")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert!(crate::certs::load_targets(&st.config.data_dir).is_empty());
+        // Détection : réservée aux administrateurs ; en mode démo l'annuaire n'a pas de noms DNS, rien n'est ajouté.
+        assert!(body.contains("/certificats/discover"));
+        let r = post(&app, &st, "/certificats/discover", &operator, &[], None).await;
+        assert_ne!(r.status(), StatusCode::SEE_OTHER);
+        let r = post(&app, &st, "/certificats/discover", &admin, &[], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert!(crate::certs::load_targets(&st.config.data_dir).is_empty());
+        assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("certs_discover")));
     }
 
     #[tokio::test]

@@ -1662,8 +1662,8 @@ pub fn certs_page(csrf: &str, list: &[crate::certs::CertStatus], age_secs: u64, 
         } else if s.custom && can_edit {
             format!(r#"<form method="post" action="/certificats/remove" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="addr" value="{a}"><button class="btn secondary">Retirer</button></form>"#, a = e(&s.addr))
         } else { String::new() };
-        format!(r#"<tr><td data-label="Service"><strong>{label}</strong><br><span class="muted">{addr}</span></td><td data-label="État"><span class="badge {cls}">{txt}</span>{name}</td>{detail}<td data-label="Action">{action}</td></tr>"#,
-            label = e(&s.label), addr = e(if s.addr.is_empty() { "fichier local" } else { &s.addr }), txt = e(&txt),
+        format!(r#"<tr><td data-label="Service"><strong>{label}</strong>{auto}<br><span class="muted">{addr}</span></td><td data-label="État"><span class="badge {cls}">{txt}</span>{name}</td>{detail}<td data-label="Action">{action}</td></tr>"#,
+            label = e(&s.label), auto = if s.auto { " <span class=\"badge\">détecté</span>" } else { "" }, addr = e(if s.addr.is_empty() { "fichier local" } else { &s.addr }), txt = e(&txt),
             name = if s.error.is_none() && !s.name_ok && s.days <= crate::certs::WARN_DAYS { " <span class=\"badge warn\">nom absent du certificat</span>" } else { "" })
     }).collect();
     let empty = if list.is_empty() { r#"<div class="empty-state"><p>Aucun certificat suivi.</p><p class="muted">Ajoutez les services HTTPS à surveiller ci-dessous.</p></div>"# } else { "" };
@@ -1674,7 +1674,10 @@ pub fn certs_page(csrf: &str, list: &[crate::certs::CertStatus], age_secs: u64, 
 <form method="post" action="/certificats/add"><input type="hidden" name="csrf_token" value="{c}">
 <label>Un service par ligne : <code>nom[:port] libellé</code> (port 443 par défaut)<textarea name="targets" rows="5" required placeholder="truenas.selest.local:444 Interface TrueNAS&#10;www.exemple.fr Site public"></textarea></label>
 <button type="submit">Ajouter</button></form>
-<p class="hint">AD Web se connecte au service et lit le certificat présenté, sans l'approuver ni envoyer de données. Le certificat du contrôleur (LDAPS) et celui d'AD Web sont suivis d'office.</p></div>"#) } else { String::new() };
+<p class="hint">AD Web se connecte au service et lit le certificat présenté, sans l'approuver ni envoyer de données. Le certificat du contrôleur (LDAPS) et celui d'AD Web sont suivis d'office.</p>
+<form method="post" action="/certificats/discover"><input type="hidden" name="csrf_token" value="{c}"><button type="submit" class="btn secondary">Détecter les services</button></form>
+<p class="hint">Essaie les noms des zones DNS de l'annuaire et des ordinateurs du domaine sur les ports {ports} ; les services qui répondent en TLS sont ajoutés (2 s au plus par essai, jusqu'à 300 noms). Retirez ensuite ceux qui ne vous intéressent pas.</p></div>"#,
+        ports = crate::certs::DISCOVERY_PORTS.map(|p| p.to_string()).join(", ")) } else { String::new() };
     layout_at("/certificats", "Certificats", csrf, &format!(r#"{banner}<div class="card"><div class="card-header"><h2 class="card-title">Certificats suivis</h2>
 <form method="post" action="/certificats/refresh" class="inline"><input type="hidden" name="csrf_token" value="{c}"><button class="btn secondary">Vérifier maintenant</button></form></div>
 <div class="table-wrap"><table><thead><tr><th scope="col">Service</th><th scope="col">État</th><th scope="col">Noms</th><th scope="col">Émetteur</th><th scope="col">Expire le</th><th scope="col">Action</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}

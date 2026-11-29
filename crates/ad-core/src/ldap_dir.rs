@@ -1064,6 +1064,37 @@ impl Directory for LdapDirectory {
         crate::forest::read_forest(ctx, self, limit)
     }
 
+    fn host_names(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        let push = |n: String, out: &mut Vec<String>| {
+            let n = n.trim().trim_end_matches('.').to_ascii_lowercase();
+            if crate::naming::valid_suffix(&n) && n.contains('.') && !out.contains(&n) { out.push(n); }
+        };
+        // Zones DNS intégrées à l'AD (partition DomainDnsZones, puis emplacement historique sous CN=System).
+        for root in [format!("CN=MicrosoftDNS,DC=DomainDnsZones,{}", ctx.base_dn), format!("CN=MicrosoftDNS,CN=System,{}", ctx.base_dn)] {
+            let Ok(zones) = self.search_entries(ctx, &root, Scope::OneLevel, "(objectClass=dnsZone)", &["name"], 50) else { continue };
+            for z in zones {
+                let zone = attr(&z, "name").to_ascii_lowercase();
+                if zone.is_empty() || zone.starts_with('_') || zone.starts_with("..") || zone.ends_with(".arpa") || zone == "rootdnsservers" { continue; }
+                let Ok(nodes) = self.search_entries(ctx, &z.dn, Scope::OneLevel,
+                    "(&(objectClass=dnsNode)(!(dNSTombstoned=TRUE)))", &["name"], limit) else { continue };
+                for n in nodes {
+                    let name = attr(&n, "name");
+                    if name.is_empty() || name.starts_with('_') || name.contains("DnsZones") { continue; }
+                    let fqdn = if name == "@" { zone.clone() } else { format!("{name}.{zone}") };
+                    push(fqdn, &mut out);
+                    if out.len() >= limit { return Ok(out); }
+                }
+            }
+        }
+        // Ordinateurs du domaine (machines jointes absentes du DNS intégré).
+        if let Ok(found) = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            "(&(objectClass=computer)(dNSHostName=*)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))", &["dNSHostName"], limit) {
+            for e in found { push(attr(&e, "dNSHostName"), &mut out); if out.len() >= limit { break; } }
+        }
+        Ok(out)
+    }
+
     fn upn_suffixes(&self, ctx: &AuthContext) -> Result<Vec<String>> {
         let config_nc = self.search_entries(ctx, "", Scope::Base, "(objectClass=*)", &["configurationNamingContext"], 1)
             .ok().and_then(|v| v.first().map(|e| attr(e, "configurationNamingContext")))

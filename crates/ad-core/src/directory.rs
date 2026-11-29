@@ -61,6 +61,9 @@ pub trait Directory: Send + Sync {
     }
     /// Autorités de certification d'entreprise (services d'inscription publiés dans la configuration).
     fn enrollment_services(&self, _ctx: &AuthContext) -> Result<Vec<crate::models::CertAuthority>> { Ok(Vec::new()) }
+    /// Noms d'hôtes connus de l'annuaire (enregistrements des zones DNS intégrées à l'AD et `dNSHostName`
+    /// des ordinateurs), candidats à la détection des services HTTPS/TLS. Lecture seule.
+    fn host_names(&self, _ctx: &AuthContext, _limit: usize) -> Result<Vec<String>> { Ok(Vec::new()) }
     /// Domaines utilisables dans l'UPN des comptes : domaine DNS de l'annuaire puis suffixes UPN
     /// supplémentaires de la forêt (`uPNSuffixes` de `CN=Partitions`).
     fn upn_suffixes(&self, ctx: &AuthContext) -> Result<Vec<String>> { Ok(vec![ctx.domain.to_ascii_lowercase()]) }
