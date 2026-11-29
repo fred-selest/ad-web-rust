@@ -20,6 +20,9 @@ pub struct Target {
     pub port: u16,
     #[serde(default)]
     pub label: String,
+    /// Ajoutée par la détection automatique.
+    #[serde(default)]
+    pub auto: bool,
 }
 
 impl Target {
@@ -35,6 +38,8 @@ pub struct CertStatus {
     pub addr: String,
     /// Cible ajoutée par l'administrateur (supprimable).
     pub custom: bool,
+    /// Cible trouvée par la détection automatique.
+    pub auto: bool,
     pub cn: String,
     pub sans: Vec<String>,
     pub issuer: String,
@@ -132,7 +137,7 @@ pub fn parse_target(line: &str) -> Result<Target, String> {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if !valid_host(&host) { return Err(format!("nom d'hôte invalide : {line}")); }
     let label: String = label.chars().filter(|c| !c.is_control()).take(80).collect();
-    Ok(Target { host, port, label })
+    Ok(Target { host, port, label, auto: false })
 }
 
 /// Ajoute les lignes valides (doublons ignorés) ; renvoie (ajoutées, erreurs).
@@ -213,12 +218,20 @@ impl rustls::client::danger::ServerCertVerifier for ReadOnly {
 }
 
 /// Connexion TLS à `host:port` et lecture du certificat présenté (bloquant, borné par `PROBE_TIMEOUT`).
-pub fn probe(host: &str, port: u16) -> Result<CertStatus, String> {
+pub fn probe(host: &str, port: u16) -> Result<CertStatus, String> { probe_timeout(host, port, PROBE_TIMEOUT) }
+
+/// Client TLS qui accepte tout certificat présenté (lecture des certificats, relais vers un service
+/// interne au certificat auto-signé). La signature de la poignée de main reste contrôlée.
+pub(crate) fn accept_any_client_config() -> Result<rustls::ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+    Ok(rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions().map_err(|e| e.to_string())?
         .dangerous().with_custom_certificate_verifier(Arc::new(ReadOnly(provider)))
-        .with_no_client_auth();
+        .with_no_client_auth())
+}
+
+fn probe_timeout(host: &str, port: u16, timeout: Duration) -> Result<CertStatus, String> {
+    let config = accept_any_client_config()?;
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| "nom d'hôte invalide".to_string())?;
     let mut conn = rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
     // Toutes les adresses du nom (IPv6 puis IPv4…) : un service peut n'écouter que sur l'une d'elles.
@@ -227,15 +240,15 @@ pub fn probe(host: &str, port: u16) -> Result<CertStatus, String> {
     let mut last = String::new();
     let mut sock = None;
     for a in &addrs {
-        match std::net::TcpStream::connect_timeout(a, PROBE_TIMEOUT) {
+        match std::net::TcpStream::connect_timeout(a, timeout) {
             Ok(s) => { sock = Some(s); break; }
             Err(e) => last = e.to_string(),
         }
     }
     let mut sock = sock.ok_or_else(|| format!("connexion impossible : {last}"))?;
-    sock.set_read_timeout(Some(PROBE_TIMEOUT)).ok();
-    sock.set_write_timeout(Some(PROBE_TIMEOUT)).ok();
-    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+    sock.set_read_timeout(Some(timeout)).ok();
+    sock.set_write_timeout(Some(timeout)).ok();
+    let deadline = std::time::Instant::now() + timeout;
     while conn.is_handshaking() {
         if std::time::Instant::now() > deadline { return Err("délai dépassé pendant la négociation TLS".into()); }
         conn.complete_io(&mut sock).map_err(|e| format!("négociation TLS impossible : {e}"))?;
@@ -258,13 +271,37 @@ pub fn from_pem_file(path: &Path, host: &str) -> Result<CertStatus, String> {
 pub fn check_all(builtin: Vec<CertStatus>, probes: Vec<(String, Target, bool)>) -> Vec<CertStatus> {
     let handles: Vec<_> = probes.into_iter().map(|(label, t, custom)| std::thread::spawn(move || {
         let mut s = probe(&t.host, t.port).unwrap_or_else(|e| CertStatus { error: Some(e), ..Default::default() });
-        s.label = label; s.addr = t.addr(); s.custom = custom;
+        s.label = label; s.addr = t.addr(); s.custom = custom; s.auto = t.auto;
         s
     })).collect();
     let mut out = builtin;
     out.extend(handles.into_iter().filter_map(|h| h.join().ok()));
     out.sort_by(|a, b| a.level().cmp(&b.level()).then(a.days.cmp(&b.days)));
     out
+}
+
+/// Ports essayés par la détection : HTTPS, interfaces d'administration courantes (TrueNAS 444, 8443, 9443), LDAPS.
+pub const DISCOVERY_PORTS: [u16; 5] = [443, 444, 8443, 9443, 636];
+/// Délai par tentative de détection : court, la plupart des ports sont fermés.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Tentatives menées en même temps.
+const DISCOVERY_PARALLEL: usize = 96;
+
+/// Cherche les services TLS sur `hosts` × `ports` ; renvoie les nouvelles cibles (hors `known`), triées.
+/// Seules les poignées de main réussies comptent : port fermé, service sans TLS ou nom introuvable = ignoré.
+pub fn discover(hosts: &[String], ports: &[u16], known: &[(String, u16)]) -> Vec<Target> {
+    let pairs: Vec<(String, u16)> = hosts.iter().flat_map(|h| ports.iter().map(move |p| (h.to_ascii_lowercase(), *p)))
+        .filter(|(h, p)| !known.iter().any(|(kh, kp)| kh.eq_ignore_ascii_case(h) && kp == p))
+        .collect();
+    let mut found = Vec::new();
+    for chunk in pairs.chunks(DISCOVERY_PARALLEL) {
+        let handles: Vec<_> = chunk.iter().cloned().map(|(h, p)| std::thread::spawn(move || {
+            probe_timeout(&h, p, DISCOVERY_TIMEOUT).ok().map(|_| Target { host: h, port: p, label: String::new(), auto: true })
+        })).collect();
+        found.extend(handles.into_iter().filter_map(|h| h.join().ok().flatten()));
+    }
+    found.sort_by(|a, b| a.host.cmp(&b.host).then(a.port.cmp(&b.port)));
+    found
 }
 
 #[cfg(test)]
@@ -274,7 +311,7 @@ mod tests {
     #[test]
     fn targets_parse_urls_ports_labels_and_reject_garbage() {
         assert_eq!(parse_target("truenas.selest.local:444 Interface TrueNAS").unwrap(),
-            Target { host: "truenas.selest.local".into(), port: 444, label: "Interface TrueNAS".into() });
+            Target { host: "truenas.selest.local".into(), port: 444, label: "Interface TrueNAS".into(), auto: false });
         assert_eq!(parse_target("https://N8N.selest.info/home").unwrap().addr(), "n8n.selest.info:443");
         for bad in ["", "a:99999", "host:0", "-x.local", "evil.local;rm", "a..b", "x:abc"] {
             assert!(parse_target(bad).is_err(), "{bad}");
@@ -327,12 +364,17 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
-            if let Ok((mut s, _)) = listener.accept() {
-                let mut c = rustls::ServerConnection::new(cfg).unwrap();
+            for _ in 0..2 { if let Ok((mut s, _)) = listener.accept() {
+                let mut c = rustls::ServerConnection::new(cfg.clone()).unwrap();
                 while c.is_handshaking() { if c.complete_io(&mut s).is_err() { break; } }
                 let _ = c.complete_io(&mut s);
-            }
+            } }
         });
+        // Détection : seul le port TLS ouvert est retenu ; une cible déjà connue n'est pas recontactée.
+        let closed0 = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(discover(&["127.0.0.1".into()], &[port], &[("127.0.0.1".into(), port)]).is_empty());
+        let found = discover(&["127.0.0.1".into()], &[port, closed0], &[]);
+        assert_eq!(found.iter().map(|t| (t.addr(), t.auto)).collect::<Vec<_>>(), vec![(format!("127.0.0.1:{port}"), true)]);
         let s = probe("localhost", port).unwrap();
         assert!(s.name_ok && s.self_signed && s.error.is_none(), "{s:?}");
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

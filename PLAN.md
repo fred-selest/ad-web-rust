@@ -156,6 +156,31 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.14.0 — sites locaux (relais HTTPS)
+
+1. Page **Sites locaux** (Administration, administrateurs) : publier `os.selest.local` → `http://192.168.10.7:8770/`.
+   AD Web crée l'enregistrement A dans la zone DNS intégrée à l'AD (vers l'IPv4 du serveur, jamais d'écrasement :
+   un nom déjà occupé par d'autres enregistrements est signalé et laissé intact), demande un certificat à l'AC du
+   domaine (modèle WebServer, `certreq`) et relaie les requêtes reçues sur 443 vers l'adresse interne.
+2. Relais : certificat choisi par SNI, en-têtes `X-Forwarded-*`, WebSocket, réécriture des `Location`, port 80
+   redirigé vers HTTPS. Ports réglables par `AD_SITES_BIND_ADDR` / `AD_SITES_HTTP_ADDR` (`off` = désactivé).
+   Un service interne en HTTPS est contacté sans vérification de son certificat.
+3. Renouvellement automatique 30 jours avant l'expiration (contrôle toutes les 12 h) ; une demande en attente
+   d'approbation est reprise. Les certificats des sites apparaissent sur la page Certificats.
+4. Retirer un site supprime ses fichiers et l'enregistrement DNS s'il a été créé par AD Web et n'a pas changé.
+   Audit `sites_add`, `sites_remove`, `sites_renew_ok` / `sites_renew_fail`. 50 sites au plus.
+5. Prérequis : le compte du serveur (ou « Contrôleurs de domaine ») doit avoir « Lire » + « Inscrire » sur le
+   modèle WebServer, sinon la demande échoue (0x80094012, message explicite sur la page).
+
+## v1.13.0 — détection des services TLS
+
+1. Page Certificats, bouton **Détecter les services** (administrateurs) : AD Web lit les noms DNS de l'annuaire
+   (zones DNS intégrées à l'AD et `dNSHostName` des ordinateurs actifs, 300 noms au plus) et essaie les ports
+   443, 444, 8443, 9443 et 636. Chaque service qui répond en TLS est ajouté avec le badge « détecté ».
+2. 2 s au plus par essai, 96 essais en parallèle ; les cibles déjà suivies (dont le LDAPS du contrôleur) ne
+   sont pas recontactées ; limite de 100 cibles respectée. Lancée à la demande seulement, avec les identifiants
+   de la session ; audit `certs_discover` (noms examinés, cibles ajoutées).
+
 ## v1.12.0 — suivi des certificats, règle de nommage
 
 1. Page **Certificats** (Administration, administrateurs) : certificat d'AD Web, LDAPS du contrôleur et services

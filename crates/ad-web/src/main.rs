@@ -5,6 +5,7 @@ mod updater;
 mod diagnostic;
 mod https_setup;
 mod certs;
+mod sites;
 mod m365_setup;
 
 use ad_core::{audit::AuditLog, config::Config, directory::Directory, ldap_dir::LdapDirectory,
@@ -227,6 +228,7 @@ async fn main() -> anyhow::Result<()> {
         release_cache: Arc::new(std::sync::Mutex::new(None)),
         domain_info: Arc::new(std::sync::Mutex::new(None)),
         cert_cache: Default::default(),
+        sites: Arc::new(sites::Sites::from_env(&config.data_dir)),
         tls: Arc::new(std::sync::OnceLock::new()),
         favorites: Arc::new(ad_core::favorites::FavoriteStore::new(&config.data_dir)?),
         stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -242,6 +244,8 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(app::confirm_update_after(state.clone(), std::time::Duration::from_secs(45)));
     app::spawn_update_checker(&state);
     app::spawn_cert_checker(&state);
+    app::spawn_site_renewer(&state);
+    state.sites.ensure_listening();
     // Purge périodique : retire les sessions expirées et ferme leurs connexions LDAP.
     {
         let sessions = state.sessions.clone();

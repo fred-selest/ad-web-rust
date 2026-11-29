@@ -36,12 +36,15 @@ pub struct MockDirectory {
     state: Mutex<State>,
     /// Identifiants de contextes libérés via `disconnect` (vérifiable dans les tests).
     disconnected: Mutex<Vec<String>>,
+    /// Zone DNS de démonstration `selest.local` : nom → adresses A.
+    dns: Mutex<HashMap<String, Vec<std::net::Ipv4Addr>>>,
 }
 
 impl Default for MockDirectory {
     fn default() -> Self {
         Self {
             disconnected: Mutex::new(Vec::new()),
+            dns: Mutex::new(HashMap::from([("intranet.selest.local".to_string(), vec![std::net::Ipv4Addr::new(192, 168, 10, 20)])])),
             state: Mutex::new(State {
                 contexts: HashMap::new(),
                 users: HashMap::new(),
@@ -132,7 +135,33 @@ impl MockDirectory {
     }
 }
 
+impl MockDirectory {
+    /// Adresses A du nom dans la zone de démonstration.
+    pub fn dns_a(&self, fqdn: &str) -> Vec<std::net::Ipv4Addr> {
+        self.dns.lock().map(|d| d.get(&fqdn.to_ascii_lowercase()).cloned().unwrap_or_default()).unwrap_or_default()
+    }
+}
+
 impl Directory for MockDirectory {
+    fn dns_add_a(&self, ctx: &AuthContext, fqdn: &str, ip: std::net::Ipv4Addr) -> Result<crate::dns::Change> {
+        self.context(&ctx.id)?;
+        let f = fqdn.to_ascii_lowercase();
+        if crate::dns::split_zone(&f, &["selest.local".to_string()]).is_none() {
+            return Err(AdError::NotFound(format!("aucune zone DNS de l'annuaire ne contient {f}")));
+        }
+        let mut d = self.dns.lock().map_err(|_| AdError::Directory("verrou".into()))?;
+        let cur = d.entry(f).or_default();
+        Ok(if cur.contains(&ip) { crate::dns::Change::Present }
+            else if !cur.is_empty() { crate::dns::Change::Conflict(cur.iter().map(|i| format!("A {i}")).collect()) }
+            else { cur.push(ip); crate::dns::Change::Created })
+    }
+    fn dns_remove_a(&self, ctx: &AuthContext, fqdn: &str, ip: std::net::Ipv4Addr) -> Result<bool> {
+        self.context(&ctx.id)?;
+        let mut d = self.dns.lock().map_err(|_| AdError::Directory("verrou".into()))?;
+        let f = fqdn.to_ascii_lowercase();
+        if d.get(&f) == Some(&vec![ip]) { d.remove(&f); return Ok(true); }
+        Ok(false)
+    }
     fn upn_suffixes(&self, ctx: &AuthContext) -> Result<Vec<String>> {
         Ok(vec![ctx.domain.to_ascii_lowercase(), "selest-demo.fr".into()])
     }
