@@ -24,7 +24,7 @@ const NAV_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ]),
     ("Configuration", &[
         ("/domains", "Domaines"), ("/security", "Sécurité"), ("/password-policy", "Stratégie mdp"), ("/password-audit", "Audit mdp"), ("/m365", "M365"),
-        ("/setup/https", "Configuration HTTPS"), ("/update", "Mise à jour"),
+        ("/setup/https", "Configuration HTTPS"), ("/update", "Mise à jour"), ("/diagnostic", "Diagnostic"),
     ]),
 ];
 
@@ -89,7 +89,7 @@ pub fn login_page(csrf: &str, error: Option<&str>) -> String {
 
 /// Les compteurs sont des libellés déjà formatés (`Count::label()` ou « n/d ») : jamais `len()` d'une liste tronquée.
 #[allow(clippy::too_many_arguments)]
-pub fn dashboard_page(csrf:&str, domain:&str, role:&str, users:&str, groups:&str, computers:&str, score:u8, audit:&[Value], update:Option<&str>) -> String {
+pub fn dashboard_page(csrf:&str, domain:&str, role:&str, users:&str, groups:&str, computers:&str, score:u8, audit:&[Value], update:Option<&str>, favorites:&[ad_core::favorites::Favorite]) -> String {
     let rows: String = audit.iter().map(|v| format!("<li><time datetime=\"{ts}\">{ts}</time><code>{ev}</code><span>{detail}</span></li>",
         ts = e(v.get("ts").and_then(Value::as_str).unwrap_or("")),
         ev = e(v.get("event").and_then(Value::as_str).unwrap_or("?")),
@@ -99,7 +99,12 @@ pub fn dashboard_page(csrf:&str, domain:&str, role:&str, users:&str, groups:&str
         r#"<div class="empty-state"><p>Journal vide.</p><p class="muted">Les écritures (connexions, déverrouillages, départs) apparaîtront ici.</p></div>"#.to_string()
     } else { format!(r#"<ul class="log">{rows}</ul>"#, rows = rows) };
     let notice = update.map(|v| format!(r#"<p class="alert" role="status">Mise à jour disponible : version {} (installée : {VERSION}). <a href="/update">Voir et installer</a></p>"#, e(v))).unwrap_or_default();
-    let body = notice + &format!(r#"<div class="grid">
+    let favs = if favorites.is_empty() { String::new() } else {
+        let items: String = favorites.iter().map(|f| format!("<li><a href=\"{}\">{}</a> <span class=\"muted\">{}</span></li>",
+            e(&f.href()), e(if f.label.is_empty() { &f.dn } else { &f.label }), if f.kind == "group" { "groupe" } else { "compte" })).collect();
+        format!(r#"<div class="card"><h2>Favoris</h2><ul>{items}</ul></div>"#)
+    };
+    let body = notice + &favs + &format!(r#"<div class="grid">
 <div class="card"><div class="card-header"><h2 class="card-title">Domaine actif</h2></div>
 <dl class="props"><dt>Domaine</dt><dd>{domain}</dd><dt>Rôle</dt><dd>{role}</dd></dl></div>
 <a class="kpi" href="/users"><span class="kpi-n">{users} utilisateurs</span><span class="kpi-l">Comptes</span></a>
@@ -172,7 +177,7 @@ pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_
     layout_at("/users", "Utilisateurs", csrf, &body)
 }
 
-pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool) -> String {
+pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool) -> String {
     let steps: String = plan.iter().map(|s| format!("<li>{}</li>", e(s))).collect();
     let toggle = if u.enabled {
         format!(r#"<div class="card"><h2>Désactiver le compte</h2><form method="post" action="/users/disable">
@@ -210,7 +215,7 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
     } else {
         "<div class=\"card\"><p class=\"muted\">Lecture seule : aucune action d'écriture autorisée.</p></div>".to_string()
     };
-    let body=format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{name}</h2><span class="muted">{sam}</span></div>
+    let body=format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{name}</h2><span class="muted">{sam}</span>{fav}</div>
 <dl class="props">
 <dt>DN</dt><dd><code>{dn}</code></dd>
 <dt>Email</dt><dd>{mail}</dd>
@@ -225,7 +230,7 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
         lock=if u.locked {"oui ✘"} else {"non ✓"},
         pne=if u.password_never_expires {"oui"} else {"non"},
         last=e(u.last_logon.as_deref().unwrap_or("jamais")), grp=e(&u.groups.join(", ")),
-        actions=actions);
+        actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite));
     layout_at("/users", "Fiche utilisateur", csrf, &body)
 }
 
@@ -233,6 +238,30 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
 fn rdn_value(dn: &str) -> String {
     let rdn = ad_core::offboarding::rdn_of(dn);
     rdn.split_once('=').map(|(_, v)| v.replace("\\,", ",")).unwrap_or_else(|| rdn.to_string())
+}
+
+/// Bouton ☆/★ favori (formulaire, sans script).
+fn favorite_button(csrf:&str, dn:&str, kind:&str, label:&str, on:bool) -> String {
+    format!(r#"<form method="post" action="/favorites/toggle" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}"><input type="hidden" name="kind" value="{k}"><input type="hidden" name="label" value="{l}"><button title="{t}">{i}</button></form>"#,
+        c=e(csrf), dn=e(dn), k=e(kind), l=e(label), t=if on {"Retirer des favoris"} else {"Ajouter aux favoris"}, i=if on {"★ Favori"} else {"☆ Favori"})
+}
+
+pub fn diagnostic_page(csrf:&str, checks:&[crate::diagnostic::Check]) -> String {
+    use crate::diagnostic::Level;
+    let count = |l: Level| checks.iter().filter(|c| c.level == l).count();
+    let mut sections: Vec<&str> = Vec::new();
+    for c in checks { if !sections.contains(&c.section) { sections.push(c.section); } }
+    let cards: String = sections.iter().map(|sec| {
+        let rows: String = checks.iter().filter(|c| c.section == *sec).map(|c| {
+            let (cls, txt) = match c.level { Level::Good => ("ok", "OK"), Level::Info => ("off", "info"), Level::Warn => ("warn", "attention"), Level::Bad => ("bad", "problème") };
+            format!("<tr><td data-label=\"État\"><span class=\"badge {cls}\">{txt}</span></td><td data-label=\"Contrôle\">{}</td><td data-label=\"Détail\">{}</td></tr>", e(&c.label), e(&c.detail))
+        }).collect();
+        format!(r#"<div class="card"><h2>{}</h2><div class="table-wrap"><table><thead><tr><th scope="col">État</th><th scope="col">Contrôle</th><th scope="col">Détail</th></tr></thead><tbody>{rows}</tbody></table></div></div>"#, e(sec))
+    }).collect();
+    let (bad, warn) = (count(Level::Bad), count(Level::Warn));
+    let summary = if bad + warn == 0 { "<p class=\"alert\" role=\"status\">Aucun problème détecté.</p>".to_string() }
+        else { format!("<p class=\"alert\" role=\"status\"><strong>{bad}</strong> problème(s), <strong>{warn}</strong> point(s) d'attention.</p>") };
+    layout_at("/diagnostic", "Diagnostic", csrf, &format!("{summary}{cards}<p class=\"muted\">Lecture seule ; aucun secret n'est affiché. <a href=\"/diagnostic\">Relancer</a></p>"))
 }
 
 /// Carte de suppression (Admin) : confirmation explicite par case à cocher, sans JavaScript.
@@ -259,7 +288,7 @@ pub fn groups_page(csrf:&str, groups:&[Group], truncated:bool, can_write:bool, d
         rows=rows, trunc=if truncated { TRUNC_NOTE } else { "" }, empty=empty, create=create))
 }
 
-pub fn group_detail_page(csrf:&str, g:&ad_core::models::GroupDetail, can_write:bool, can_delete:bool) -> String {
+pub fn group_detail_page(csrf:&str, g:&ad_core::models::GroupDetail, can_write:bool, favorite:bool, can_delete:bool) -> String {
     let rows: String = g.members.iter().map(|m| {
         let action = if can_write {
             format!(r#"<form method="post" action="/groups/remove" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{g}"><input type="hidden" name="member" value="{m}"><button class="danger">Retirer</button></form>"#,
@@ -282,7 +311,7 @@ pub fn group_detail_page(csrf:&str, g:&ad_core::models::GroupDetail, can_write:b
 <input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
 <label>Description<input name="description" value="{d}" maxlength="256"></label><button>Enregistrer</button></form></div>"#,
         c=e(csrf), dn=e(&g.dn), d=e(&g.description)) } else { String::new() };
-    let body = format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{name}</h2>{priv}</div>
+    let body = format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{name}</h2>{priv}{fav}</div>
 <dl class="props"><dt>DN</dt><dd><code>{dn}</code></dd><dt>Description</dt><dd>{desc}</dd><dt>Membres directs</dt><dd>{n}</dd>
 <dt>Membre de</dt><dd>{mof}</dd><dt>Groupes imbriqués</dt><dd>{nested}</dd></dl></div>
 {edit}{trunc}{add}<div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">Membre</th><th scope="col">DN</th><th scope="col">Action</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>{del}
@@ -290,7 +319,8 @@ pub fn group_detail_page(csrf:&str, g:&ad_core::models::GroupDetail, can_write:b
         name=e(&g.name), dn=e(&g.dn), desc=e(&g.description), n=g.members.len(),
         priv=if g.privileged { "<span class=\"badge off\">privilégié</span>" } else { "" },
         trunc=if g.truncated { TRUNC_NOTE } else { "" }, add=add, rows=rows, empty=empty, del=del,
-        mof=glinks(&g.member_of), nested=glinks(&g.nested_groups), edit=edit);
+        mof=glinks(&g.member_of), nested=glinks(&g.nested_groups), edit=edit,
+        fav=favorite_button(csrf, &g.dn, "group", &g.name, favorite));
     layout_at("/groups", "Détail du groupe", csrf, &body)
 }
 
@@ -956,18 +986,18 @@ mod tests {
 
     #[test]
     fn detail_offers_enable_for_disabled_and_disable_for_active_without_fake_option() {
-        let off = user_detail_page("t", &sample_user(false), &[], true, false);
+        let off = user_detail_page("t", &sample_user(false), &[], true, false, false);
         assert!(off.contains("/users/enable") && !off.contains("/users/disable"));
-        let on = user_detail_page("t", &sample_user(true), &[], true, false);
+        let on = user_detail_page("t", &sample_user(true), &[], true, false, false);
         assert!(on.contains("/users/disable") && !on.contains("/users/enable"));
         assert!(!on.contains("shared_mailbox") && !on.contains("partagée"));
-        let ro = user_detail_page("t", &sample_user(false), &[], false, false);
+        let ro = user_detail_page("t", &sample_user(false), &[], false, false, false);
         assert!(!ro.contains("/users/enable"));
     }
 
     #[test]
     fn dashboard_prints_exact_labels_and_escapes_them() {
-        let html = dashboard_page("t", "d", "Admin", "plus de 20000 (tronqué)", "3", "<n/d>", 90, &[], None);
+        let html = dashboard_page("t", "d", "Admin", "plus de 20000 (tronqué)", "3", "<n/d>", 90, &[], None, &[]);
         assert!(html.contains("plus de 20000 (tronqué) utilisateurs") && html.contains("&lt;n/d&gt;"));
     }
 

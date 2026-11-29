@@ -2,6 +2,7 @@ use ad_core::mfa::MfaStore;
 mod app;
 mod html;
 mod updater;
+mod diagnostic;
 
 use ad_core::{audit::AuditLog, config::Config, directory::Directory, ldap_dir::LdapDirectory,
               login_guard::LoginGuard, m365::M365Client, mock_dir::MockDirectory, offboarding::OffboardStore,
@@ -227,6 +228,8 @@ async fn main() -> anyhow::Result<()> {
         fetcher: Arc::new(updater::GitHubFetcher::new(&config.update_token).map_err(|e| anyhow::anyhow!(e))?),
         hooks: Arc::new(updater::RealHooks),
         release_cache: Arc::new(std::sync::Mutex::new(None)),
+        favorites: Arc::new(ad_core::favorites::FavoriteStore::new(&config.data_dir)?),
+        started: std::time::Instant::now(),
     };
     // Suite d'une mise à jour : compteur de démarrages, retour automatique si la nouvelle version ne tient pas.
     if !app::update_on_boot(&state) {
