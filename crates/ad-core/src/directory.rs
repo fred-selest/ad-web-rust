@@ -55,6 +55,10 @@ pub trait Directory: Send + Sync {
 
     /// Garde-fou avant modification d'un groupe : un non-Admin ne touche pas aux groupes privilégiés.
     fn check_group_target(&self, _ctx: &AuthContext, _group_dn: &str) -> Result<()> { Ok(()) }
+    /// Détecte le domaine servi par le contrôleur (RootDSE anonyme, sans mot de passe).
+    fn discover(&self, _server: &str, _port: u16, _ssl: bool, _start_tls: bool) -> Result<crate::models::DomainInfo> {
+        Err(crate::AdError::Directory("détection du domaine non disponible".into()))
+    }
     /// Vue forêt (domaines crossRef, niveaux fonctionnels, approbations). Lecture seule.
     fn forest_snapshot(&self, _ctx: &AuthContext, _limit: usize) -> Result<crate::forest::ForestSnapshot> {
         Ok(crate::forest::ForestSnapshot::default())

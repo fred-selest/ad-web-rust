@@ -127,18 +127,36 @@ pub fn layout_at(path: &str, title: &str, csrf: &str, body: &str) -> String {
         t_dark = theme_btn("dark", "☾", "Thème sombre"), flash = flash_html(&ctx.flash))
 }
 
-pub fn login_page(csrf: &str, error: Option<&str>) -> String {
+/// Domaine détecté et paramètres de connexion figés par la configuration (affichés, non modifiables).
+#[derive(Clone, Debug, Default)]
+pub struct LoginInfo {
+    pub domain: String,
+    pub dc: String,
+    pub port: u16,
+    pub tls: String,
+    pub encrypted: bool,
+    /// Le contrôleur a répondu à la détection (RootDSE).
+    pub reachable: bool,
+}
+
+pub fn login_page(csrf: &str, error: Option<&str>, info: &LoginInfo) -> String {
     let alert = error.map(|m| format!("<div class=\"alert\" role=\"alert\">{}</div>", e(m))).unwrap_or_default();
+    let domain = if info.domain.is_empty() { "non détecté".to_string() } else { info.domain.clone() };
+    let state = if info.reachable { "<span class=\"badge ok\">joignable</span>" } else { "<span class=\"badge bad\">injoignable</span>" };
+    let tls = if info.encrypted { format!("<span class=\"badge ok\">🔒 {}</span>", e(&info.tls)) }
+        else { format!("<span class=\"badge warn\">{}</span>", e(&info.tls)) };
+    let netbios = info.domain.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let hint = if info.domain.is_empty() { "Identifiant du domaine.".to_string() }
+        else { format!("<code>prenom.nom</code>, <code>prenom.nom@{d}</code> ou <code>{n}\\prenom.nom</code>", d = e(&info.domain), n = e(&netbios)) };
     let body = format!(r#"{alert}<form method="post" action="/login" class="card">
 <input type="hidden" name="csrf_token" value="{c}">
-<label>Serveur<input name="server" value="localhost" required></label>
-<label>Port<input name="port" type="number" value="389" required></label>
-<label>Base DN<input name="base_dn" value="DC=selest,DC=local" required></label>
-<label>Utilisateur<input name="username" value="admin" required autocomplete="username"></label>
+<dl class="props"><dt>Domaine</dt><dd><strong>{domain}</strong></dd>
+<dt>Contrôleur</dt><dd>{dc}:{port} {state}</dd><dt>Connexion</dt><dd>{tls}</dd></dl>
+<label>Utilisateur<input name="username" required autofocus autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+<p class="hint">{hint}</p>
 <label>Mot de passe<input name="password" type="password" required autocomplete="current-password"></label>
-<label class="check"><input type="checkbox" name="ssl"> LDAPS</label>
-<label class="check"><input type="checkbox" name="starttls"> StartTLS</label>
-<button type="submit">Se connecter</button></form>"#, c = e(csrf));
+<button type="submit">Se connecter</button></form>"#,
+        c = e(csrf), domain = e(&domain), dc = e(&info.dc), port = info.port);
     layout("Connexion", csrf, &body)
 }
 
@@ -538,11 +556,9 @@ pub fn domains_page(csrf:&str, domains:&[String], active:&str) -> String {
     let body=format!(r#"<div class="card"><h2>Domaines connectés</h2><ul>{items}</ul></div>
 <div class="card"><h2>Connecter un domaine</h2><form method="post" action="/domains/connect">
 <input type="hidden" name="csrf_token" value="{c}">
-<label>Serveur<input name="server" required></label><label>Port<input name="port" type="number" value="389"></label>
-<label>Base DN<input name="base_dn" required></label><label>Utilisateur<input name="username" required></label>
-<label>Mot de passe<input name="password" type="password" required></label>
-<label class="check"><input type="checkbox" name="ssl"> LDAPS</label>
-<label class="check"><input type="checkbox" name="starttls"> StartTLS</label>
+<p class="hint">Contrôleur et chiffrement fixés par la configuration du service : seul le compte change.</p>
+<label>Utilisateur<input name="username" required autocomplete="username"></label>
+<label>Mot de passe<input name="password" type="password" required autocomplete="current-password"></label>
 <button>Connecter</button></form></div>"#, items=items, c=e(csrf));
     layout_at("/domains", "Domaines", csrf, &body)
 }
@@ -1191,7 +1207,7 @@ mod tests {
 
     #[test]
     fn login_form_escapes_csrf() {
-        let page = login_page("<x>", Some("<script>"));
+        let page = login_page("<x>", Some("<script>"), &LoginInfo::default());
         assert!(!page.contains("<script>"));
         assert!(page.contains("&lt;x&gt;"));
     }

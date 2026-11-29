@@ -133,6 +133,11 @@ impl MockDirectory {
 }
 
 impl Directory for MockDirectory {
+    fn discover(&self, server: &str, _port: u16, _ssl: bool, _start_tls: bool) -> Result<crate::models::DomainInfo> {
+        Ok(crate::models::DomainInfo { dns_domain: "selest.local".into(), base_dn: "DC=selest,DC=local".into(),
+            dc_host: if server == "localhost" { "dc-demo.selest.local".into() } else { server.to_string() },
+            functional_level: "Windows Server 2016".into() })
+    }
     fn authenticate(
         &self, server: &str, port: u16, ssl: bool, start_tls: bool,
         base_dn: &str, bind_dn: &str, password: &str,

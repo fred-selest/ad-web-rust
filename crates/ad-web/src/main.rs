@@ -228,6 +228,7 @@ async fn main() -> anyhow::Result<()> {
         fetcher: Arc::new(updater::GitHubFetcher::new(&config.update_token).map_err(|e| anyhow::anyhow!(e))?),
         hooks: Arc::new(updater::RealHooks),
         release_cache: Arc::new(std::sync::Mutex::new(None)),
+        domain_info: Arc::new(std::sync::Mutex::new(None)),
         favorites: Arc::new(ad_core::favorites::FavoriteStore::new(&config.data_dir)?),
         stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         update_progress: Arc::new(std::sync::Mutex::new(Default::default())),

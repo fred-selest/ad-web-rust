@@ -156,6 +156,16 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.9.0 — connexion avec détection du domaine
+
+1. Page `/login` : domaine, contrôleur (et s'il répond) et chiffrement (LDAPS/StartTLS) affichés, lus sur le contrôleur
+   configuré via la RootDSE (anonyme, aucun mot de passe envoyé), en cache 10 min (30 s en cas d'échec). Seuls
+   l'identifiant et le mot de passe sont demandés, avec les formats acceptés (`prenom.nom`, UPN, `DOMAINE\nom`).
+2. Champs Serveur / Port / Base DN / LDAPS / StartTLS retirés de `/login` et de `/domains` : le serveur les ignorait
+   depuis la v0.6 (cible figée par la configuration) et les cases envoyaient `on`, refusé par le formulaire.
+3. `AD_BASE_DN` facultatif : vide, la base est le `defaultNamingContext` détecté (installation chez un client sans
+   saisir le DN). L'ancien défaut codé en dur `DC=selest,DC=local` est supprimé.
+
 ## v1.8.1 — correctif vue forêt
 
 `/api/forest` comptait les partitions d'application `DomainDnsZones`/`ForestDnsZones` comme des domaines (leur

@@ -902,3 +902,36 @@ mod tests {
         assert_eq!(Role::from_groups(&dn("CN=Domain Admins Delegues,DC=selest,DC=local")), Role::ReadOnly);
     }
 }
+
+/// Domaine détecté sur le contrôleur configuré (RootDSE, lecture anonyme sans mot de passe).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainInfo {
+    /// Nom DNS du domaine (ex. `selest.local`), déduit de `defaultNamingContext`.
+    pub dns_domain: String,
+    /// DN racine du domaine (`defaultNamingContext`).
+    pub base_dn: String,
+    /// Nom DNS du contrôleur qui a répondu (`dnsHostName`).
+    pub dc_host: String,
+    /// Niveau fonctionnel du domaine (`domainFunctionality`), vide si absent.
+    pub functional_level: String,
+}
+
+/// `DC=selest,DC=local` → `selest.local` (composants DC seulement, ordre conservé).
+pub fn dns_from_base_dn(base_dn: &str) -> String {
+    base_dn.split(',').filter_map(|part| {
+        let (k, v) = part.trim().split_once('=')?;
+        k.trim().eq_ignore_ascii_case("dc").then(|| v.trim().to_string())
+    }).filter(|v| !v.is_empty()).collect::<Vec<_>>().join(".")
+}
+
+#[cfg(test)]
+mod domain_info_tests {
+    use super::dns_from_base_dn;
+    #[test]
+    fn dns_from_base_dn_keeps_dc_components() {
+        assert_eq!(dns_from_base_dn("DC=selest,DC=local"), "selest.local");
+        assert_eq!(dns_from_base_dn("dc=Corp, dc=Example ,DC=fr"), "Corp.Example.fr");
+        assert_eq!(dns_from_base_dn("OU=x,DC=a,DC=b"), "a.b");
+        assert_eq!(dns_from_base_dn(""), "");
+    }
+}

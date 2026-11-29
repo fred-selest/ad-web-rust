@@ -58,6 +58,9 @@ pub struct AppState {
     pub hooks: Arc<dyn crate::updater::SystemHooks>,
     /// Dernière lecture de la release GitHub (10 min) : la page ne sollicite pas GitHub à chaque affichage.
     pub release_cache: Arc<std::sync::Mutex<Option<(std::time::Instant, std::result::Result<Vec<ad_core::update::ReleaseInfo>, String>)>>>,
+    /// Domaine détecté sur le contrôleur configuré (10 min si trouvé, 30 s sinon) : la page de connexion
+    /// ne déclenche pas une connexion LDAP par visiteur.
+    pub domain_info: Arc<std::sync::Mutex<Option<(std::time::Instant, std::result::Result<ad_core::models::DomainInfo, String>)>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -660,6 +663,46 @@ fn write_prelude(st: &AppState, headers: &header::HeaderMap, csrf_token: &str, e
     Ok(WriteCall { session, ctx })
 }
 
+/// Domaine servi par le contrôleur configuré (RootDSE anonyme), mis en cache.
+pub(crate) async fn detected_domain(st: &AppState) -> std::result::Result<ad_core::models::DomainInfo, String> {
+    use std::time::{Duration, Instant};
+    if let Some((at, r)) = st.domain_info.lock().ok().and_then(|g| g.clone()) {
+        let ttl = if r.is_ok() { Duration::from_secs(600) } else { Duration::from_secs(30) };
+        if at.elapsed() < ttl { return r; }
+    }
+    let (dir, c) = (st.directory.clone(), st.config.clone());
+    let r = run_blocking(move || dir.discover(&c.ldap_host, c.ldap_port, c.ldap_ssl, c.ldap_starttls)).await
+        .map_err(|e| e.to_string());
+    if let Ok(mut g) = st.domain_info.lock() { *g = Some((Instant::now(), r.clone())); }
+    r
+}
+
+/// Cible LDAP de la configuration ; base DN détectée sur le contrôleur si `AD_BASE_DN` est vide.
+async fn login_target(st: &AppState) -> std::result::Result<ad_core::config::LdapTarget, &'static str> {
+    let mut t = st.config.ldap_target().map_err(|e| {
+        tracing::error!(error = %e, "configuration LDAP refusée");
+        "Connexion à l'annuaire non autorisée par la configuration (TLS requis)."
+    })?;
+    if t.base_dn.is_empty() {
+        t.base_dn = detected_domain(st).await
+            .map_err(|_| "Domaine non détecté : contrôleur injoignable et AD_BASE_DN non renseigné.")?.base_dn;
+    }
+    Ok(t)
+}
+
+/// Informations affichées sur la page de connexion (aucun secret).
+async fn login_info(st: &AppState) -> h::LoginInfo {
+    let c = &st.config;
+    let tls = if c.ldap_ssl { "LDAPS" } else if c.ldap_starttls { "StartTLS" } else { "non chiffrée" };
+    let det = detected_domain(st).await;
+    let configured = ad_core::models::dns_from_base_dn(&c.ldap_base_dn);
+    let (domain, dc, reachable) = match &det {
+        Ok(d) => (if configured.is_empty() { d.dns_domain.clone() } else { configured }, if d.dc_host.is_empty() { c.ldap_host.clone() } else { d.dc_host.clone() }, true),
+        Err(_) => (configured, c.ldap_host.clone(), false),
+    };
+    h::LoginInfo { domain, dc, port: c.ldap_port, tls: tls.into(), encrypted: c.ldap_ssl || c.ldap_starttls, reachable }
+}
+
 async fn run_blocking<F, T>(f: F) -> Result<T>
 where F: FnOnce() -> Result<T> + Send + 'static, T: Send + 'static {
     match tokio::task::spawn_blocking(f).await {
@@ -894,7 +937,8 @@ async fn login_get(State(st): State<AppState>, headers: header::HeaderMap) -> Re
     if current_session(&st, &headers).is_ok() { return redirect("/dashboard"); }
     let (nonce, set) = login_nonce(&st, &headers);
     let token = login_csrf(&st.config.secret_key, &nonce);
-    with_set_cookie(html(StatusCode::OK, h::login_page(&token, None)), set)
+    let info = login_info(&st).await;
+    with_set_cookie(html(StatusCode::OK, h::login_page(&token, None, &info)), set)
 }
 
 async fn login_post(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -908,22 +952,20 @@ async fn login_post_inner(st: &AppState, peer: SocketAddr, headers: &header::Hea
     let st = st.clone();
     let headers = headers.clone();
     let token = login_csrf(&st.config.secret_key, nonce);
+    let info = login_info(&st).await;
     let ip = client_ip(&st, &headers, peer);
     if let Err(wait) = st.login_guard.check(&ip, &f.username) {
         audit_net(&st, "login_throttled", &f.username, "", "tentatives limitées", Some(&ip), Some(false));
         return html(StatusCode::TOO_MANY_REQUESTS,
-            h::login_page(&token, Some(&format!("Trop de tentatives. Réessayez dans {} s.", wait.as_secs()))));
+            h::login_page(&token, Some(&format!("Trop de tentatives. Réessayez dans {} s.", wait.as_secs())), &info));
     }
     if let Err(e) = verify_csrf(&st.config.secret_key, &format!("login:{nonce}"), &f.csrf_token) {
-        return html(StatusCode::FORBIDDEN, h::login_page(&token, Some(&e.to_string())));
+        return html(StatusCode::FORBIDDEN, h::login_page(&token, Some(&e.to_string()), &info));
     }
     // Serveur, port, TLS et base DN viennent exclusivement de la configuration : les champs du formulaire sont ignorés.
-    let target = match st.config.ldap_target() {
+    let target = match login_target(&st).await {
         Ok(t) => t,
-        Err(e) => {
-            tracing::error!(error = %e, "configuration LDAP refusée");
-            return html(StatusCode::SERVICE_UNAVAILABLE, h::login_page(&token, Some("Connexion à l'annuaire non autorisée par la configuration (TLS requis).")));
-        }
+        Err(msg) => return html(StatusCode::SERVICE_UNAVAILABLE, h::login_page(&token, Some(msg), &info)),
     };
     let username = f.username.clone();
     let password = f.password.clone();
@@ -933,7 +975,7 @@ async fn login_post_inner(st: &AppState, peer: SocketAddr, headers: &header::Hea
         Err(e) => {
             st.login_guard.record_failure(&ip, &f.username);
             audit_net(&st, "login_failed", &f.username, "", "authentification refusée", Some(&ip), Some(false));
-            return html(StatusCode::UNAUTHORIZED, h::login_page(&token, Some(&e.to_string())));
+            return html(StatusCode::UNAUTHORIZED, h::login_page(&token, Some(&e.to_string()), &info));
         }
     };
     st.login_guard.record_success(&ip, &f.username);
@@ -943,14 +985,14 @@ async fn login_post_inner(st: &AppState, peer: SocketAddr, headers: &header::Hea
     // Fail-closed : sans trace de la connexion, pas de session.
     if audit_required_net(&st, &token, "login", &user, &domain, "connexion réussie", Some(&ip), Some(true)).is_err() {
         release_conns(&st, vec![ctx_id]).await;
-        return html(StatusCode::INTERNAL_SERVER_ERROR, h::login_page(&token, Some("Journal d'audit indisponible : connexion refusée.")));
+        return html(StatusCode::INTERNAL_SERVER_ERROR, h::login_page(&token, Some("Journal d'audit indisponible : connexion refusée."), &info));
     }
     let (id, _) = match st.sessions.create(&st.config.secret_key, ctx) {
         Ok(v) => v,
         Err(_) => {
             audit_net(&st, "login_session_failed", &user, &domain, "création de session impossible", Some(&ip), Some(false));
             release_conns(&st, vec![ctx_id]).await;
-            return html(StatusCode::INTERNAL_SERVER_ERROR, h::login_page(&token, Some("session impossible")));
+            return html(StatusCode::INTERNAL_SERVER_ERROR, h::login_page(&token, Some("session impossible"), &info));
         }
     };
     let key = mfa::account_key(&user);
@@ -1548,12 +1590,9 @@ async fn domain_connect(State(st): State<AppState>, headers: header::HeaderMap,
             &format!("Trop de tentatives. Réessayez dans {} s.", wait.as_secs()));
     }
     // Serveur, port, TLS et base DN viennent exclusivement de la configuration (champs du formulaire ignorés).
-    let target = match st.config.ldap_target() {
+    let target = match login_target(&st).await {
         Ok(t)=>t,
-        Err(e)=>{
-            tracing::error!(error = %e, "configuration LDAP refusée");
-            return page(StatusCode::SERVICE_UNAVAILABLE,&session.csrf,"Refusé","Connexion à l'annuaire non autorisée par la configuration (TLS requis).");
-        }
+        Err(msg)=>return page(StatusCode::SERVICE_UNAVAILABLE,&session.csrf,"Refusé",msg),
     };
     let base_for_log=target.base_dn.clone();
     let user=f.username.clone(); let pwd=f.password.clone();
@@ -3468,6 +3507,7 @@ mod tests {
             fetcher: Arc::new(FakeGitHub::default()),
             hooks: Arc::new(FakeHooks::new(dir)),
             release_cache: Arc::new(std::sync::Mutex::new(None)),
+            domain_info: Arc::new(std::sync::Mutex::new(None)),
             favorites: Arc::new(ad_core::favorites::FavoriteStore::new(dir).unwrap()),
             stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             update_progress: Arc::new(std::sync::Mutex::new(Default::default())),
@@ -3889,6 +3929,39 @@ mod tests {
             assert_eq!((f["ip"].as_str(), f["ok"].as_bool()), (Some("203.0.113.9"), Some(false)));
         }
         assert!(!std::fs::read_to_string(st.audit.path()).unwrap().contains("mdp"));
+    }
+
+    #[tokio::test]
+    async fn login_page_shows_detected_domain_without_ignored_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let (s, body) = get_body(&router(st), "/login", "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(body.contains("selest.local") && body.contains("joignable"), "{body}");
+        // Champs que le serveur ignorait : retirés (la cible vient de la configuration).
+        for f in ["name=\"server\"", "name=\"port\"", "name=\"base_dn\"", "name=\"ssl\"", "name=\"starttls\""] {
+            assert!(!body.contains(f), "{f} encore présent");
+        }
+        assert!(!body.contains("value=\"admin\""), "identifiant pré-rempli");
+    }
+
+    #[tokio::test]
+    async fn login_uses_detected_base_dn_when_not_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path(), "");
+        let mut c = (*st.config).clone(); c.ldap_base_dn = String::new(); st.config = Arc::new(c);
+        let t = login_target(&st).await.unwrap();
+        assert_eq!(t.base_dn, "DC=selest,DC=local");
+        // Le résultat est mis en cache : pas de nouvelle connexion à chaque affichage.
+        assert!(st.domain_info.lock().unwrap().as_ref().is_some_and(|(_, r)| r.is_ok()));
+        let app = router(st.clone());
+        let token = login_csrf(&st.config.secret_key, NONCE);
+        let body = format!("csrf_token={}&username=utilisateur&password=mdp", h::urlencode(&token));
+        let mut req = HttpRequest::builder().method("POST").uri("/login")
+            .header(header::COOKIE, format!("adweb_login={NONCE}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(Body::from(body)).unwrap();
+        req.extensions_mut().insert(ConnectInfo(PEER.parse::<SocketAddr>().unwrap()));
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::SEE_OTHER);
     }
 
     #[tokio::test]
