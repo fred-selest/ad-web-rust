@@ -156,6 +156,16 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.12.0 — suivi des certificats
+
+1. Page **Certificats** (Administration, administrateurs) : certificat d'AD Web, LDAPS du contrôleur et services
+   ajoutés à la main (`nom[:port] libellé`, 100 au plus, fichier `certificats.json`). Pour chacun : noms, émetteur,
+   date d'expiration, auto-signé, nom contacté absent du certificat, service injoignable.
+2. Lecture seule : poignée de main TLS sans approbation du certificat, aucune donnée envoyée, 6 s max par service,
+   vérifications en parallèle. Renouvellement d'AD Web via le lien vers `/setup/https`.
+3. Vérification automatique toutes les 6 h ; alerte à 30 jours dans « Actions requises » du tableau de bord et
+   sur la page Alertes ; une ligne d'audit `alert_certificates` seulement quand la situation change.
+
 ## v1.11.2 — finitions annuaire
 
 1. Contrôleurs de domaine reconnus par `userAccountControl` (RW et RODC), même règle que le garde-fou serveur :

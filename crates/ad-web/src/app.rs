@@ -65,6 +65,15 @@ pub struct AppState {
     /// Domaine détecté sur le contrôleur configuré (10 min si trouvé, 30 s sinon) : la page de connexion
     /// ne déclenche pas une connexion LDAP par visiteur.
     pub domain_info: Arc<std::sync::Mutex<Option<(std::time::Instant, std::result::Result<ad_core::models::DomainInfo, String>)>>>,
+    /// Dernière vérification des certificats (page `/certificats`, alertes, tableau de bord).
+    pub cert_cache: Arc<std::sync::Mutex<CertCache>>,
+}
+
+/// Résultat de la dernière vérification des certificats et dernière synthèse journalisée.
+#[derive(Default)]
+pub struct CertCache {
+    pub at: Option<(std::time::Instant, Vec<crate::certs::CertStatus>)>,
+    pub notified: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -901,6 +910,10 @@ pub fn router(state: AppState) -> Router {
         .route("/security", get(security_page))
         .route("/setup/https", get(setup_https_get).post(setup_https_post))
         .route("/setup/https/csr", get(setup_https_csr))
+        .route("/certificats", get(certs_get))
+        .route("/certificats/add", post(certs_add))
+        .route("/certificats/remove", post(certs_remove))
+        .route("/certificats/refresh", post(certs_refresh))
         .route("/m365", get(m365_page))
         .route("/m365/connect", post(m365_connect_post))
         .route("/audit", get(audit_page))
@@ -1156,6 +1169,7 @@ async fn dashboard(State(st): State<AppState>, headers: header::HeaderMap) -> Re
         last_pw_audit: if admin { st.pw_audit.list(&ctx.domain, 1).ok().and_then(|v| v.into_iter().next()) } else { None },
         snapshot_today: if admin { st.history.taken_today(&ctx.domain).ok() } else { None },
         favorites: st.favorites.list(&ctx.domain, &session.username).unwrap_or_default(),
+        certs: if admin { cached_certs(&st).map(|l| crate::certs::Summary::of(&l)) } else { None },
     };
     html(StatusCode::OK, h::dashboard_page(&session.csrf, &view))
 }
@@ -1757,6 +1771,138 @@ async fn security_fix(State(st): State<AppState>, headers: header::HeaderMap, Fo
     redirect(&format!("/security#{}", f.check))
 }
 
+/// Dernier résultat connu, sans nouvelle vérification (tableau de bord, alertes).
+pub(crate) fn cached_certs(st: &AppState) -> Option<Vec<crate::certs::CertStatus>> {
+    st.cert_cache.lock().ok()?.at.as_ref().map(|(_, v)| v.clone())
+}
+
+/// Vérifie tous les certificats (AD Web, LDAPS du contrôleur, cibles ajoutées) et met le cache à jour.
+pub(crate) async fn check_certs(st: &AppState) -> Vec<crate::certs::CertStatus> {
+    use crate::certs as cs;
+    let c = st.config.clone();
+    let list = tokio::task::spawn_blocking(move || {
+        let mut builtin = Vec::new();
+        let (cert_path, _) = crate::https_setup::target_files(&c);
+        if cert_path.exists() {
+            let mut s = cs::from_pem_file(&cert_path, "").unwrap_or_else(|e| cs::CertStatus { error: Some(e), ..Default::default() });
+            s.label = "AD Web (ce serveur)".into();
+            builtin.push(s);
+        }
+        let mut probes = Vec::new();
+        if !c.mock && !c.ldap_host.is_empty() {
+            let port = if c.ldap_ssl { c.ldap_port } else { 636 };
+            probes.push(("Contrôleur de domaine (LDAPS)".to_string(), cs::Target { host: c.ldap_host.clone(), port, label: String::new() }, false));
+        }
+        for t in cs::load_targets(&c.data_dir) {
+            let label = if t.label.is_empty() { t.host.clone() } else { t.label.clone() };
+            probes.push((label, t, true));
+        }
+        cs::check_all(builtin, probes)
+    }).await.unwrap_or_default();
+    if let Ok(mut g) = st.cert_cache.lock() { g.at = Some((std::time::Instant::now(), list.clone())); }
+    list
+}
+
+fn certs_invalidate(st: &AppState) { if let Ok(mut g) = st.cert_cache.lock() { g.at = None; } }
+
+/// Sérialise les modifications du fichier des cibles.
+static CERT_STORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Vérification périodique (toutes les 6 h) ; une ligne d'audit seulement quand la synthèse change.
+pub fn spawn_cert_checker(st: &AppState) {
+    let st = st.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+        loop {
+            tick.tick().await;
+            let list = check_certs(&st).await;
+            let sum = crate::certs::Summary::of(&list);
+            let detail = if sum.problems() == 0 { String::new() } else { sum.detail(&list) };
+            let changed = st.cert_cache.lock().map(|mut g| {
+                let changed = g.notified != detail;
+                g.notified = detail.clone();
+                changed
+            }).unwrap_or(false);
+            if changed {
+                let msg = if detail.is_empty() { "tous les certificats sont valides".to_string() } else { detail };
+                audit_result(&st, "alert_certificates", "système", "", &msg);
+                tracing::info!("certificats : {msg}");
+            }
+        }
+    });
+}
+
+/// Page `/certificats` : expiration des certificats HTTPS/TLS connus (lecture seule).
+async fn certs_get(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c)=>c, Err(r)=>return r };
+    let fresh = st.cert_cache.lock().ok().and_then(|g| g.at.as_ref()
+        .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(3600)).map(|(at, v)| (at.elapsed().as_secs(), v.clone())));
+    let (age, list) = match fresh { Some(x) => x, None => (0, check_certs(&st).await) };
+    let can_edit = ctx.role.allows(Permission::ManageUpdates) && ctx.role.can_write();
+    html(StatusCode::OK, h::certs_page(&session.csrf, &list, age, can_edit))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CertsForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub targets: String,
+    #[serde(default)] pub addr: String,
+}
+
+async fn certs_add(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<CertsForm>) -> Response {
+    use crate::certs as cs;
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "certs_add") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "certs_add", Permission::ManageUpdates) { return r; }
+    let _g = CERT_STORE.lock();
+    let mut list = cs::load_targets(&st.config.data_dir);
+    let before = list.len();
+    let (added, errors) = cs::add_targets(&mut list, &f.targets);
+    if added > 0 {
+        if let Err(e) = cs::save_targets(&st.config.data_dir, &list) {
+            return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &format!("Liste des certificats non enregistrée : {e}"));
+        }
+        let names: Vec<String> = list[before..].iter().map(cs::Target::addr).collect();
+        audit_result(&st, "certs_add", &w.session.username, "", &names.join(", "));
+        certs_invalidate(&st);
+    }
+    if errors.is_empty() {
+        note_action("ok", &format!("{added} cible(s) ajoutée(s)."));
+    } else {
+        note_action("warn", &format!("{added} cible(s) ajoutée(s) ; refusé : {}", errors.join(" ; ")));
+    }
+    redirect("/certificats")
+}
+
+async fn certs_remove(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<CertsForm>) -> Response {
+    use crate::certs as cs;
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "certs_remove") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "certs_remove", Permission::ManageUpdates) { return r; }
+    let _g = CERT_STORE.lock();
+    let mut list = cs::load_targets(&st.config.data_dir);
+    let before = list.len();
+    list.retain(|t| t.addr() != f.addr);
+    if list.len() != before {
+        if let Err(e) = cs::save_targets(&st.config.data_dir, &list) {
+            return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &format!("Liste des certificats non enregistrée : {e}"));
+        }
+        audit_result(&st, "certs_remove", &w.session.username, "", &f.addr);
+        note_action("ok", "Cible retirée.");
+        certs_invalidate(&st);
+    }
+    redirect("/certificats")
+}
+
+async fn certs_refresh(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<CertsForm>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    if let Err(r) = require_perm(&st, &session, Permission::ViewSecurity) { return r; }
+    let id = match cookie_id(&headers, st.config.secure_cookie) { Some(i)=>i, None=>return redirect("/login") };
+    if let Err(r) = check_csrf(&st, &id, &f.csrf_token) { return r; }
+    certs_invalidate(&st);
+    redirect("/certificats")
+}
+
 /// Page `/setup/https` : état du certificat et un seul bouton (activer ou renouveler).
 async fn setup_https_get(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
     let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
@@ -2317,7 +2463,10 @@ async fn alerts_list(State(st): State<AppState>, headers: header::HeaderMap) -> 
     let dir=st.directory.clone(); let c2=ctx.clone();
     let (soon, lim) = (st.config.alert_expiry_days, 200usize);
     match run_blocking(move||dir.account_alerts(&c2,soon,lim)).await {
-        Ok(a)=>html(StatusCode::OK,h::alerts_page(&session.csrf,&a)),
+        Ok(a)=>{
+            let certs = if ctx.role.allows(Permission::ViewSecurity) { cached_certs(&st).unwrap_or_default() } else { Vec::new() };
+            html(StatusCode::OK,h::alerts_page(&session.csrf,&a,&certs))
+        },
         Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
     }
 }
@@ -3777,6 +3926,7 @@ mod tests {
             hooks: Arc::new(FakeHooks::new(dir)),
             release_cache: Arc::new(std::sync::Mutex::new(None)),
             domain_info: Arc::new(std::sync::Mutex::new(None)),
+            cert_cache: Default::default(),
             tls: Arc::new(std::sync::OnceLock::new()),
             favorites: Arc::new(ad_core::favorites::FavoriteStore::new(dir).unwrap()),
             stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -4594,6 +4744,37 @@ mod tests {
         // Clé masquée : les blocs intermédiaires sont remplacés, le dernier est conservé.
         assert!(body.contains("******") || body.contains("..."));
         assert!(status(&app, "/bitlocker", &session_cookie(&st, Role::ReadOnly)).await == StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn certificates_page_is_admin_only_and_targets_are_validated_and_alerted() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let (reader, operator, admin) = (session_cookie(&st, Role::ReadOnly), session_cookie(&st, Role::Operator), session_cookie(&st, Role::Admin));
+        for c in [&reader, &operator] { assert_ne!(get_body(&app, "/certificats", c).await.0, StatusCode::OK); }
+        let (code, body) = get_body(&app, "/certificats", &admin).await;
+        assert!(code == StatusCode::OK && body.contains("Certificats suivis") && body.contains("Ajouter des services"));
+        // Un opérateur ne peut rien ajouter.
+        let r = post(&app, &st, "/certificats/add", &operator, &[("targets", "evil.local")], None).await;
+        assert_ne!(r.status(), StatusCode::SEE_OTHER);
+        assert!(crate::certs::load_targets(&st.config.data_dir).is_empty());
+        // Port fermé en local : réponse immédiate, pas de réseau extérieur.
+        let r = post(&app, &st, "/certificats/add", &admin, &[("targets", "127.0.0.1:1 Service fermé\nbad_host!")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let saved = crate::certs::load_targets(&st.config.data_dir);
+        assert_eq!(saved.len(), 1);
+        assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("certs_add")));
+        let (_, body) = get_body(&app, "/certificats", &admin).await;
+        assert!(body.contains("Service fermé") && body.contains("injoignable") && body.contains("/certificats/remove"));
+        // La vérification (en cache) remonte au tableau de bord et dans les alertes.
+        let (_, dash) = get_body(&app, "/dashboard", &admin).await;
+        assert!(dash.contains(r#"href="/certificats""#) && dash.contains("injoignable"));
+        assert!(get_body(&app, "/alerts", &admin).await.1.contains("Certificats à traiter"));
+        assert!(!get_body(&app, "/alerts", &reader).await.1.contains("Certificats à traiter"));
+        let r = post(&app, &st, "/certificats/remove", &admin, &[("addr", "127.0.0.1:1")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert!(crate::certs::load_targets(&st.config.data_dir).is_empty());
     }
 
     #[tokio::test]

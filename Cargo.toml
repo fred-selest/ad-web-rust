@@ -3,7 +3,7 @@ members = ["crates/ad-core", "crates/ad-web"]
 resolver = "2"
 
 [workspace.package]
-version = "1.11.2"
+version = "1.12.0"
 edition = "2024"
 license = "MIT"
 

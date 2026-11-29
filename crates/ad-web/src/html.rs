@@ -59,7 +59,7 @@ const NAV_GROUPS: &[(&str, &[(&str, &str, &str, u8)])] = &[
     ]),
     ("Administration", &[
         ("/domains", "Domaines", "🌐", 0), ("/diagnostic", "Diagnostic", "🩺", 2), ("/update", "Mise à jour", "⬆️", 2),
-        ("/setup/https", "Configuration HTTPS", "🔏", 2),
+        ("/setup/https", "Configuration HTTPS", "🔏", 2), ("/certificats", "Certificats", "📜", 2),
     ]),
 ];
 
@@ -177,6 +177,8 @@ pub struct DashboardView<'a> {
     pub last_pw_audit: Option<ad_core::password_audit::AuditReport>,
     pub snapshot_today: Option<bool>,
     pub favorites: Vec<ad_core::favorites::Favorite>,
+    /// Synthèse de la dernière vérification des certificats (administrateurs, `None` si pas encore faite).
+    pub certs: Option<crate::certs::Summary>,
 }
 
 fn report_url(kind: &str) -> String { format!("/reports/accounts?kind={kind}") }
@@ -243,6 +245,10 @@ pub fn dashboard_page(csrf:&str, v:&DashboardView) -> String {
         });
         if v.snapshot_today == Some(false) {
             todo_admin.push_str(r#"<li><span class="n warn">!</span><a href="/history">pas encore de photo du domaine aujourd'hui</a></li>"#);
+        }
+        if let Some(c) = v.certs.as_ref().filter(|c| c.problems() > 0) {
+            todo_admin.push_str(&format!(r#"<li><span class="n {cls}">{n}</span><a href="/certificats">{txt}</a></li>"#,
+                cls = if c.expired + c.unreachable > 0 { "bad" } else { "warn" }, n = c.problems(), txt = e(&cert_problem_text(c))));
         }
     }
     let security = match v.score {
@@ -1540,14 +1546,77 @@ pub fn own_password_page(csrf:&str, error:Option<&str>)->String {
 <p class="muted">12 à 128 caractères, sans caractère de contrôle. LDAPS exigé.</p></div>"#, err=err, c=e(csrf)))
 }
 
-pub fn alerts_page(csrf:&str, a:&ad_core::models::AccountAlerts) -> String {
+pub fn alerts_page(csrf:&str, a:&ad_core::models::AccountAlerts, certs:&[crate::certs::CertStatus]) -> String {
     let ul = |v:&[String]| if v.is_empty() { "<p class=\"muted\">(aucun)</p>".to_string() }
         else { format!("<ul>{}</ul>", v.iter().map(|s|format!("<li>{}</li>", e(s))).collect::<String>()) };
-    layout_at("/users", "Alertes de comptes", csrf, &format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Comptes désactivés</h2></div>{d}
+    let bad: Vec<&crate::certs::CertStatus> = certs.iter().filter(|c| c.level() != crate::certs::Level::Good).collect();
+    let cert_card = if bad.is_empty() { String::new() } else {
+        format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Certificats à traiter</h2><a class="more" href="/certificats">Détail</a></div><ul>{}</ul></div>"#,
+            bad.iter().map(|c| format!("<li><span class=\"badge {}\">{}</span> {}</li>", cert_badge(c).0, e(&cert_badge(c).1), e(&cert_name(c)))).collect::<String>())
+    };
+    layout_at("/users", "Alertes de comptes", csrf, &format!(r#"{cert_card}<div class="card"><div class="card-header"><h2 class="card-title">Comptes désactivés</h2></div>{d}
 <div class="card-header"><h2 class="card-title">Comptes verrouillés</h2></div>{l}
 <div class="card-header"><h2 class="card-title">Expirations proches</h2></div>{x}
 <p class="muted">{s} · <a href="/alerts/export?format=csv">Exporter en CSV</a></p></div>"#,
         d=ul(&a.disabled), l=ul(&a.locked), x=ul(&a.expiring), s=e(&a.summary())))
+}
+
+fn cert_problem_text(c: &crate::certs::Summary) -> String {
+    let mut parts = Vec::new();
+    if c.expired > 0 { parts.push(format!("{} expiré(s)", c.expired)); }
+    if c.expiring > 0 { parts.push(format!("{} expire(nt) sous {} jours", c.expiring, crate::certs::WARN_DAYS)); }
+    if c.unreachable > 0 { parts.push(format!("{} injoignable(s)", c.unreachable)); }
+    if c.name_mismatch > 0 { parts.push(format!("{} au nom incorrect", c.name_mismatch)); }
+    format!("certificats : {}", parts.join(", "))
+}
+
+fn cert_name(c: &crate::certs::CertStatus) -> String {
+    let host = c.addr.rsplit_once(':').map(|x| x.0).unwrap_or("");
+    if c.addr.is_empty() { c.label.clone() } else if c.label.is_empty() || c.label == host { c.addr.clone() } else { format!("{} ({})", c.label, c.addr) }
+}
+
+/// Classe et texte du badge d'état d'un certificat.
+fn cert_badge(c: &crate::certs::CertStatus) -> (&'static str, String) {
+    if c.error.is_some() { ("bad", "injoignable".into()) }
+    else if c.days < 0 { ("bad", format!("expiré depuis {} j", -c.days)) }
+    else if c.days <= crate::certs::WARN_DAYS { ("warn", format!("expire dans {} j", c.days)) }
+    else if !c.name_ok { ("warn", "nom absent du certificat".into()) }
+    else { ("ok", format!("{} j", c.days)) }
+}
+
+/// Page `/certificats` : liste en lecture seule, ajout/retrait de cibles pour les administrateurs.
+pub fn certs_page(csrf: &str, list: &[crate::certs::CertStatus], age_secs: u64, can_edit: bool) -> String {
+    let c = e(csrf);
+    let rows: String = list.iter().map(|s| {
+        let (cls, txt) = cert_badge(s);
+        let names = if s.sans.is_empty() { s.cn.clone() } else { s.sans.join(", ") };
+        let detail = match &s.error {
+            Some(err) => format!("<td data-label=\"Détail\" colspan=\"3\" class=\"muted\">{}</td>", e(err)),
+            None => format!("<td data-label=\"Noms\">{}</td><td data-label=\"Émetteur\">{}{}</td><td data-label=\"Expire le\">{}</td>",
+                e(&names), e(&s.issuer), if s.self_signed { " <span class=\"badge warn\">auto-signé</span>" } else { "" }, e(&s.not_after)),
+        };
+        let action = if s.addr.is_empty() && s.label.starts_with("AD Web") {
+            r#"<a href="/setup/https">Renouveler…</a>"#.to_string()
+        } else if s.custom && can_edit {
+            format!(r#"<form method="post" action="/certificats/remove" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="addr" value="{a}"><button class="btn secondary">Retirer</button></form>"#, a = e(&s.addr))
+        } else { String::new() };
+        format!(r#"<tr><td data-label="Service"><strong>{label}</strong><br><span class="muted">{addr}</span></td><td data-label="État"><span class="badge {cls}">{txt}</span>{name}</td>{detail}<td data-label="Action">{action}</td></tr>"#,
+            label = e(&s.label), addr = e(if s.addr.is_empty() { "fichier local" } else { &s.addr }), txt = e(&txt),
+            name = if s.error.is_none() && !s.name_ok && s.days <= crate::certs::WARN_DAYS { " <span class=\"badge warn\">nom absent du certificat</span>" } else { "" })
+    }).collect();
+    let empty = if list.is_empty() { r#"<div class="empty-state"><p>Aucun certificat suivi.</p><p class="muted">Ajoutez les services HTTPS à surveiller ci-dessous.</p></div>"# } else { "" };
+    let when = if age_secs < 60 { "à l'instant".to_string() } else { format!("il y a {} min", age_secs / 60) };
+    let sum = crate::certs::Summary::of(list);
+    let banner = if sum.problems() == 0 { String::new() } else { format!("<div class=\"alert\">{}</div>", e(&cert_problem_text(&sum))) };
+    let add = if can_edit { format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Ajouter des services</h2></div>
+<form method="post" action="/certificats/add"><input type="hidden" name="csrf_token" value="{c}">
+<label>Un service par ligne : <code>nom[:port] libellé</code> (port 443 par défaut)<textarea name="targets" rows="5" required placeholder="truenas.selest.local:444 Interface TrueNAS&#10;www.exemple.fr Site public"></textarea></label>
+<button type="submit">Ajouter</button></form>
+<p class="hint">AD Web se connecte au service et lit le certificat présenté, sans l'approuver ni envoyer de données. Le certificat du contrôleur (LDAPS) et celui d'AD Web sont suivis d'office.</p></div>"#) } else { String::new() };
+    layout_at("/certificats", "Certificats", csrf, &format!(r#"{banner}<div class="card"><div class="card-header"><h2 class="card-title">Certificats suivis</h2>
+<form method="post" action="/certificats/refresh" class="inline"><input type="hidden" name="csrf_token" value="{c}"><button class="btn secondary">Vérifier maintenant</button></form></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">Service</th><th scope="col">État</th><th scope="col">Noms</th><th scope="col">Émetteur</th><th scope="col">Expire le</th><th scope="col">Action</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}
+<p class="muted">Dernière vérification {when} · contrôle automatique toutes les 6 h · alerte {w} jours avant l'expiration.</p></div>{add}"#, w = crate::certs::WARN_DAYS))
 }
 
 pub fn locked_page(csrf:&str, users:&[ad_core::models::User], can_write:bool) -> String {
@@ -1802,7 +1871,7 @@ mod tests {
         let stats = ad_core::models::AccountStats { users_total: 120, users_enabled: 100, users_disabled: 20, users_locked: 2,
             users_expiring: 3, groups_total: 40, groups_empty: 5, truncated: true, ..Default::default() };
         let base = |admin: bool| DashboardView { domain: "<d>", stats: Some(&stats), stats_error: None, score: Some(72), audit: &[],
-            admin, writer: admin, update: None, last_pw_audit: None, snapshot_today: Some(false), favorites: Vec::new() };
+            admin, writer: admin, update: None, last_pw_audit: None, snapshot_today: Some(false), favorites: Vec::new(), certs: None };
         let html = dashboard_page("t", &base(true));
         assert!(html.contains("&lt;d&gt;") && !html.contains("<d>"));
         assert!(html.contains(r#"<span class="kpi-n">120</span>"#) && html.contains("100 actifs") && html.contains("5 vides"));
