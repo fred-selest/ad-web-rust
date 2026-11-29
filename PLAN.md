@@ -156,6 +156,14 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.8.1 — correctif vue forêt
+
+`/api/forest` comptait les partitions d'application `DomainDnsZones`/`ForestDnsZones` comme des domaines (leur
+`dnsRoot` contient un point), lisait un niveau fonctionnel inexistant (`dsSchemaVersion` sur Configuration) et
+recopiait la liste des domaines dans `trusts`. Désormais : domaines = crossRef de `CN=Partitions` portant
+`FLAG_CR_NTDS_DOMAIN` (`systemFlags & 2`), niveaux = `msDS-Behavior-Version` de la forêt et du domaine,
+approbations = objets `trustedDomain` de `CN=System` (partenaire, type, sens).
+
 ### Reste à porter (par priorité)
 
 - P2 : M365 / boîtes partagées en écriture et envoi des identifiants ou d'alertes par mail : nécessitent Exchange
