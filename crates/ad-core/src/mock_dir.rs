@@ -133,6 +133,10 @@ impl MockDirectory {
 }
 
 impl Directory for MockDirectory {
+    fn enrollment_services(&self, _ctx: &AuthContext) -> Result<Vec<crate::models::CertAuthority>> {
+        Ok(vec![crate::models::CertAuthority { name: "SELEST-DEMO-CA".into(), host: "dc-demo.selest.local".into(),
+            templates: vec!["WebServer".into(), "Machine".into()] }])
+    }
     fn discover(&self, server: &str, _port: u16, _ssl: bool, _start_tls: bool) -> Result<crate::models::DomainInfo> {
         Ok(crate::models::DomainInfo { dns_domain: "selest.local".into(), base_dn: "DC=selest,DC=local".into(),
             dc_host: if server == "localhost" { "dc-demo.selest.local".into() } else { server.to_string() },

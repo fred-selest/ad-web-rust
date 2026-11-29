@@ -903,6 +903,23 @@ mod tests {
     }
 }
 
+/// Autorité de certification d'entreprise publiée dans l'annuaire (`pKIEnrollmentService`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertAuthority {
+    /// Nom de l'autorité (`cn`, ex. `SELEST-SRVDC2022-CA`).
+    pub name: String,
+    /// Serveur qui l'héberge (`dNSHostName`).
+    pub host: String,
+    /// Modèles de certificats proposés (`certificateTemplates`).
+    pub templates: Vec<String>,
+}
+
+impl CertAuthority {
+    /// Chaîne `-config` attendue par `certreq` : `serveur\autorité`.
+    pub fn config_string(&self) -> String { format!("{}\\{}", self.host, self.name) }
+    pub fn offers(&self, template: &str) -> bool { self.templates.iter().any(|t| t.eq_ignore_ascii_case(template)) }
+}
+
 /// Domaine détecté sur le contrôleur configuré (RootDSE, lecture anonyme sans mot de passe).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainInfo {

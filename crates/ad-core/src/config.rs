@@ -150,6 +150,25 @@ impl Config {
         w
     }
 
+    /// Certificat et clé posés par l'assistant `/setup/https` (dossier de données).
+    pub fn default_tls_files(&self) -> (PathBuf, PathBuf) {
+        let d = self.data_dir.join("tls");
+        (d.join("cert.pem"), d.join("key.pem"))
+    }
+
+    /// Sans `AD_TLS_*`, active HTTPS (port 5443) si l'assistant a installé un certificat dans
+    /// `<data>/tls` : l'activation ne modifie pas la configuration du service, un redémarrage suffit.
+    /// Redirection HTTP → HTTPS activée sauf si `AD_HTTP_REDIRECT` est fixé explicitement.
+    pub fn apply_tls_defaults(&mut self, redirect_explicit: bool) {
+        if self.tls_bind_addr.is_some() || self.tls_cert_file.is_some() || self.tls_key_file.is_some() { return; }
+        let (cert, key) = self.default_tls_files();
+        if !(cert.exists() && key.exists()) { return; }
+        self.tls_bind_addr = Some("0.0.0.0:5443".into());
+        self.tls_cert_file = Some(cert);
+        self.tls_key_file = Some(key);
+        if !redirect_explicit { self.redirect_http = true; }
+    }
+
     pub fn from_env() -> Result<Self> {
         let mock = matches!(var("AD_MOCK", "1").to_ascii_lowercase().as_str(), "1" | "true" | "yes");
         // Compatibilité avec le .env historique du service Windows (AD_SERVER/AD_PORT/AD_USE_SSL).
@@ -160,7 +179,7 @@ impl Config {
         let port: u16 = port_raw.trim().parse()
             .map_err(|_| AdError::Config("AD_LDAP_PORT/AD_PORT doit etre un entier".into()))?;
         let secret_key = resolve_secret_key(env::var("AD_SECRET_KEY").ok(), mock)?;
-        Ok(Self {
+        let mut cfg = Self {
             bind_addr: var("AD_BIND_ADDR", "127.0.0.1:8080"),
             data_dir: PathBuf::from(var("AD_DATA_DIR",
                 if cfg!(windows) { r"C:\AD-WebInterface\ad-web-rust\data" }
@@ -213,7 +232,9 @@ impl Config {
             update_check_hours: var("AD_UPDATE_CHECK_HOURS", "6").parse().unwrap_or(6).min(24 * 7),
             mfa_recovery_codes: env::var("AD_MFA_RECOVERY_CODES").unwrap_or_default()
                 .split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-        })
+        };
+        cfg.apply_tls_defaults(env::var("AD_HTTP_REDIRECT").is_ok());
+        Ok(cfg)
     }
 }
 
@@ -269,5 +290,25 @@ mod tests {
         assert!(cfg(true, false, false).ldap_target().is_err());
         assert!(cfg(true, true, false).ldap_target().is_ok());
         assert!(cfg(true, false, true).ldap_target().is_ok());
+    }
+
+    #[test]
+    fn tls_defaults_follow_files_installed_by_the_wizard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg(true, false, true);
+        c.data_dir = dir.path().into();
+        c.apply_tls_defaults(false);
+        assert!(c.tls_bind_addr.is_none(), "sans fichiers, rien ne change");
+        std::fs::create_dir_all(dir.path().join("tls")).unwrap();
+        std::fs::write(dir.path().join("tls/cert.pem"), "c").unwrap();
+        std::fs::write(dir.path().join("tls/key.pem"), "k").unwrap();
+        c.apply_tls_defaults(false);
+        assert_eq!(c.tls_bind_addr.as_deref(), Some("0.0.0.0:5443"));
+        assert!(c.redirect_http && c.tls_cert_file.as_ref().unwrap().ends_with("cert.pem"));
+        // Configuration explicite : jamais écrasée.
+        let mut d = cfg(true, false, true);
+        d.data_dir = dir.path().into(); d.tls_cert_file = Some("x.pem".into());
+        d.apply_tls_defaults(false);
+        assert!(d.tls_bind_addr.is_none());
     }
 }

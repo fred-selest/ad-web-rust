@@ -381,9 +381,10 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
         format!(r#"{toggle}<div class="card"><h2>Départ d'un collaborateur</h2><ol>{steps}</ol>
 <p class="muted">Un rapport est enregistré (OU et groupes d'origine) ; le départ est annulable depuis les <a href="/users/offboard/reports">rapports de départ</a>, sauf le changement de mot de passe.</p>
 <form method="post" action="/users/offboard"><input type="hidden" name="csrf_token" value="{c}">
-<input type="hidden" name="dn" value="{dn}"><label>OU de destination<input name="target_ou" value="OU=Anciens,DC=selest,DC=local"></label>
+<input type="hidden" name="dn" value="{dn}"><label>OU de destination<input name="target_ou" value="{ou}"></label>
 <button class="danger">Appliquer le départ</button></form></div>
 {edit}{reset}"#, toggle=toggle, c=e(csrf), dn=e(&u.dn), steps=steps,
+            ou=e(&format!("OU=Anciens,{}", u.dn.to_ascii_uppercase().find("DC=").map(|i| &u.dn[i..]).unwrap_or(""))),
             edit=format!(r#"<div class="card"><h2>Modifier le compte</h2><form method="post" action="/users/edit">
 <input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
 <label>Nom affiché<input name="display_name" value="{dnsp}"></label> <label>Prénom<input name="given_name"></label>
@@ -613,12 +614,112 @@ pub fn security_page(csrf:&str, r:&ad_core::security_audit::SecurityReport, can_
 }
 
 
-pub fn m365_page(csrf:&str, licenses:&str, mailboxes:&str, note:&str, upn:&str, org:&str)->String {
-    layout_at("/m365", "Microsoft 365", csrf, &format!(r#"<div class="card"><p class="muted">{note}</p></div>
-<div class="card"><div class="card-header"><h2 class="card-title">Organisation & synchronisation</h2></div>{org}</div>
+/// Données de la carte « Connexion » de `/m365`.
+pub struct M365View {
+    /// Identifiants en service, secret masqué.
+    pub creds: ad_core::m365::M365Credentials,
+    pub configured: bool,
+    pub can_manage: bool,
+    /// Issue du dernier assistant (réussite affichée une fois, échec jusqu'à fermeture).
+    pub flow: Option<crate::m365_setup::Stage>,
+    /// Nom de l'application qui sera créée dans Entra ID.
+    pub app_name: String,
+}
+
+fn m365_action(csrf: &str, action: &str, label: &str, class: &str) -> String {
+    format!(r#"<form method="post" action="/m365/connect" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="{a}"><button type="submit"{cls}>{l}</button></form>"#,
+        c = e(csrf), a = action, l = e(label), cls = if class.is_empty() { String::new() } else { format!(" class=\"{class}\"") })
+}
+
+/// Carte de connexion : bouton « Se connecter », état de la connexion, test, déconnexion.
+pub fn m365_connection_card(csrf: &str, v: &M365View) -> String {
+    use crate::m365_setup::Stage;
+    let outcome = match &v.flow {
+        Some(Stage::Done(msg)) => format!("<div class=\"flash ok\" role=\"status\"><span aria-hidden=\"true\">✓</span><span>{}</span></div>", e(msg)),
+        Some(Stage::Failed(msg)) => format!("<div class=\"alert error\"><p><strong>La connexion n'a pas abouti</strong> : {}</p>{}</div>",
+            e(msg), if v.can_manage { m365_action(csrf, "cancel", "Fermer", "btn secondary") } else { String::new() }),
+        _ => String::new(),
+    };
+    let start = m365_action(csrf, "start", "Se connecter à Microsoft 365", "");
+    if !v.configured {
+        if !v.can_manage {
+            return format!(r#"{outcome}<div class="card"><h2>Microsoft 365 non connecté</h2><p>Un administrateur d'AD Web (rôle Admin) peut connecter le tenant Microsoft 365 depuis cette page.</p></div>"#);
+        }
+        return format!(r#"{outcome}<div class="card"><h2>Connecter Microsoft 365</h2>
+<p>AD Web affiche alors les licences, les boîtes partagées, l'état de la synchronisation et les écarts de comptes entre l'annuaire et Microsoft 365. Accès en <strong>lecture seule</strong>.</p>
+<p>{start}</p>
+<p class="hint">Un code s'affiche : le saisir sur la page Microsoft avec un compte <strong>Administrateur général</strong> du tenant (une seule fois). AD Web crée ensuite l'application « {app} » limitée aux permissions <code>Organization.Read.All</code> et <code>User.Read.All</code>, et génère son secret. Le mot de passe Microsoft n'est jamais saisi ni conservé ici.</p>
+{manual}</div>"#, app = e(&v.app_name), manual = m365_manual_form(csrf));
+    }
+    let c = &v.creds;
+    let source = match c.source.as_str() {
+        "assistant" => "assistant de connexion", "manuel" => "saisie manuelle", "environnement" => "variables M365_* du service", _ => "—",
+    };
+    let app = if c.app_name.is_empty() { format!("<code>{}</code>", e(&c.client_id)) } else { format!("{} <span class=\"muted\">(<code>{}</code>)</span>", e(&c.app_name), e(&c.client_id)) };
+    let expiry = match c.secret_days_left() {
+        Some(d) if d < 0 => "<span class=\"badge bad\">secret expiré : relancer la connexion</span>".to_string(),
+        Some(d) if d <= 30 => format!("<span class=\"badge warn\">expire dans {d} jour(s) : renouveler</span>"),
+        Some(d) => format!("<span class=\"badge ok\">valide encore {d} jours</span>"),
+        None => "<span class=\"muted\">inconnue</span>".to_string(),
+    };
+    let when = if c.connected_at.is_empty() { String::new() } else {
+        format!("<dt>Connecté le</dt><dd><time datetime=\"{t}\">{t}</time>{by}</dd>", t = e(c.connected_at.get(..16).unwrap_or(&c.connected_at)),
+            by = if c.connected_by.is_empty() { String::new() } else { format!(" par {}", e(&c.connected_by)) }) };
+    let actions = if !v.can_manage { String::new() } else {
+        let renew = if c.source == "environnement" { String::new() } else { m365_action(csrf, "start", "Renouveler le secret", "btn secondary") };
+        let disconnect = if c.source == "environnement" { "<p class=\"hint\">Connexion définie par les variables M365_* du service : la modifier dans sa configuration, ou utiliser « Se connecter » pour la remplacer.</p>".to_string() } else {
+            format!(r#"<details><summary>Déconnecter</summary><form method="post" action="/m365/connect"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="disconnect">
+<p class="hint">AD Web oublie les identifiants. L'application reste dans Entra ID : la supprimer là-bas pour révoquer l'accès.</p>
+<label><input type="checkbox" name="confirm" value="1" required> confirmer</label> <button type="submit" class="danger">Déconnecter Microsoft 365</button></form></details>"#, c = e(csrf)) };
+        let replace = if c.source == "environnement" { format!("<p>{start}</p>{}", m365_manual_form(csrf)) } else { String::new() };
+        format!("<p>{} {}</p>{}{}", m365_action(csrf, "test", "Tester la connexion", ""), renew, replace, disconnect)
+    };
+    format!(r#"{outcome}<div class="card"><div class="card-header"><h2 class="card-title">Connexion</h2><span class="badge ok">Connecté</span></div>
+<dl class="props"><dt>Tenant</dt><dd><code>{tenant}</code></dd><dt>Application</dt><dd>{app}</dd><dt>Configurée par</dt><dd>{source}</dd>{when}<dt>Secret</dt><dd>{expiry}</dd></dl>{actions}</div>"#,
+        tenant = e(&c.tenant_id))
+}
+
+fn m365_manual_form(csrf: &str) -> String {
+    format!(r#"<details id="manuel"><summary>Saisie manuelle (application déjà créée dans Entra ID)</summary>
+<ol class="hint"><li>Entra ID → Inscriptions d'applications → Nouvelle inscription (compte de cette organisation uniquement).</li>
+<li>Autorisations d'API → Microsoft Graph → <em>Autorisations d'application</em> : <code>Organization.Read.All</code> et <code>User.Read.All</code>, puis « Accorder un consentement d'administrateur ».</li>
+<li>Certificats &amp; secrets → Nouveau secret client : copier sa <strong>valeur</strong>.</li></ol>
+<form method="post" action="/m365/connect" autocomplete="off"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="manual">
+<label>ID de l'annuaire (tenant)<input name="tenant_id" required maxlength="128" placeholder="00000000-0000-0000-0000-000000000000 ou contoso.onmicrosoft.com" spellcheck="false"></label>
+<label>ID d'application (client)<input name="client_id" required maxlength="36" placeholder="00000000-0000-0000-0000-000000000000" spellcheck="false"></label>
+<label>Valeur du secret client<input type="password" name="client_secret" required maxlength="256" autocomplete="new-password"></label>
+<button type="submit">Vérifier et enregistrer</button></form>
+<p class="hint">La connexion est testée avant l'enregistrement. Le secret est conservé sur ce serveur, lisible seulement par le service et les administrateurs, et n'est jamais réaffiché.</p></details>"#, c = e(csrf))
+}
+
+/// Assistant en cours : code à saisir chez Microsoft, puis avancement (rafraîchissement automatique).
+pub fn m365_flow_page(csrf: &str, stage: &crate::m365_setup::Stage, can_manage: bool) -> String {
+    use crate::m365_setup::{STEPS, Stage, step_index};
+    let current = step_index(stage);
+    let head = match stage {
+        Stage::Waiting { user_code, uri } => format!(r#"<div class="card"><h2>Validez la connexion chez Microsoft</h2><ol>
+<li>Ouvrir <a href="{u}" target="_blank" rel="noopener noreferrer"><strong>{u}</strong></a></li>
+<li>Saisir le code <strong class="code" style="font-size:1.6em;letter-spacing:.12em;font-family:monospace">{code}</strong></li>
+<li>Se connecter avec un compte <strong>Administrateur général</strong> du tenant et accepter les autorisations demandées.</li></ol>
+<p class="hint">Les droits demandés servent uniquement à créer l'application AD Web en lecture seule ; ils ne sont pas conservés. Le code expire au bout de 15 minutes.</p></div>"#,
+            u = e(uri), code = e(user_code)),
+        Stage::Working(step) => format!("<div class=\"card\"><p>{} en cours…</p></div>", e(step)),
+        _ => String::new(),
+    };
+    let card = progress_card("Connexion à Microsoft 365", None, &STEPS, current, "Cette page se met à jour toute seule.");
+    let cancel = if can_manage && matches!(stage, Stage::Waiting { .. }) { format!("<p>{}</p>", m365_action(csrf, "cancel", "Annuler", "btn secondary")) } else { String::new() };
+    with_refresh(layout_at("/m365", "Microsoft 365", csrf, &format!("{head}{card}{cancel}")), 4, "/m365")
+}
+
+/// Page `/m365` : connexion puis, si connecté, données Graph (organisation, licences, boîtes, UPN).
+pub fn m365_page(csrf:&str, conn:&str, data: Option<(&str, &str, &str, &str)>)->String {
+    let data = match data {
+        None => String::new(),
+        Some((org, licenses, mailboxes, upn)) => format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Organisation & synchronisation</h2></div>{org}</div>
 <div class="card"><div class="card-header"><h2 class="card-title">Licences</h2></div>{licenses}</div><div class="card"><div class="card-header"><h2 class="card-title">Boîtes partagées</h2></div>{mailboxes}</div>
-<div class="card"><div class="card-header"><h2 class="card-title">Rapprochement UPN AD / Graph</h2></div>{upn}</div>"#,
-        note=e(note), licenses=licenses, mailboxes=mailboxes, upn=upn, org=org))
+<div class="card"><div class="card-header"><h2 class="card-title">Rapprochement UPN AD / Graph</h2></div>{upn}</div>"#),
+    };
+    layout_at("/m365", "Microsoft 365", csrf, &format!("{conn}{data}"))
 }
 
 pub fn audit_page(csrf:&str, page:&ad_core::audit::AuditPage, event:&str) -> String {
@@ -978,6 +1079,101 @@ fn progress_card(title: &str, value: Option<u8>, steps: &[&str], current: usize,
     }).collect();
     format!(r#"<div class="card progress-card" role="status" aria-live="polite"><h2>{t}</h2>{bar}<ol class="steps">{items}</ol><p class="muted">{n}</p></div>"#,
         t = e(title), n = e(note))
+}
+
+/// Données de la page `/setup/https`.
+pub struct HttpsView {
+    /// Écoute HTTPS en service.
+    pub active: bool,
+    pub port: u16,
+    /// Certificat servi (ou installé, en attente de redémarrage) ; `None` si aucun fichier.
+    pub cert: Option<Result<crate::https_setup::CertInfo, String>>,
+    pub pending: Option<crate::https_setup::Pending>,
+    /// Autorité d'entreprise trouvée dans l'annuaire (`serveur\autorité`).
+    pub ca: Option<String>,
+    /// Nom proposé pour le certificat.
+    pub fqdn: String,
+    pub template: String,
+    /// Le certificat peut être remplacé sans redémarrage.
+    pub hot_reload: bool,
+}
+
+pub fn https_page(csrf: &str, v: &HttpsView) -> String {
+    let c = e(csrf);
+    let state = if v.active { format!("<span class=\"badge ok\">🔒 Actif (port {})</span>", v.port) }
+        else { "<span class=\"badge warn\">Inactif : le site est servi en HTTP non chiffré</span>".to_string() };
+    let cert_rows = match &v.cert {
+        None => "<dt>Certificat</dt><dd class=\"muted\">aucun</dd>".to_string(),
+        Some(Err(err)) => format!("<dt>Certificat</dt><dd><span class=\"badge bad\">illisible</span> {}</dd>", e(err)),
+        Some(Ok(i)) => {
+            let (cls, txt) = if i.days < 0 { ("bad", "expiré".to_string()) }
+                else if i.days <= 30 { ("warn", format!("dans {} jour(s) : à renouveler", i.days)) }
+                else { ("ok", format!("dans {} jours", i.days)) };
+            let names = if i.sans.is_empty() { i.cn.clone() } else { i.sans.join(", ") };
+            format!("<dt>Certificat pour</dt><dd>{}</dd><dt>Délivré par</dt><dd>{}</dd><dt>Expire le</dt><dd>{} <span class=\"badge {cls}\">{}</span></dd>",
+                e(&names), e(&i.issuer), e(&i.not_after), e(&txt))
+        }
+    };
+    let ca = match &v.ca {
+        Some(ca) => format!("<code>{}</code>", e(ca)),
+        None => "<span class=\"badge warn\">aucune trouvée</span> <span class=\"hint\">certificat à obtenir à la main, ou auto-signé</span>".to_string(),
+    };
+    let waiting = if !v.active && matches!(v.cert, Some(Ok(_))) {
+        "<div class=\"alert\">Un certificat est installé : HTTPS démarrera au prochain redémarrage du service.</div>"
+    } else { "" };
+    let expiring = matches!(&v.cert, Some(Ok(i)) if i.days <= 30);
+    let (button, explain) = if v.pending.is_some() {
+        ("Recommencer la demande", "Abandonne la demande en cours et en soumet une nouvelle à l'autorité.")
+    } else if v.active {
+        ("Renouveler le certificat", if v.hot_reload {
+            "Demande un nouveau certificat à l'autorité de l'annuaire et le met en service immédiatement, sans coupure. L'ancien est conservé en copie de sauvegarde."
+        } else { "Demande un nouveau certificat à l'autorité de l'annuaire ; il sera utilisé au prochain redémarrage du service." })
+    } else {
+        ("Activer HTTPS", "Demande un certificat à l'autorité de l'annuaire, l'installe puis redémarre le service une fois (quelques secondes) : la page s'ouvrira ensuite en https://.")
+    };
+    let btn_class = if v.active && !expiring && v.pending.is_none() { " class=\"btn secondary\"" } else { "" };
+    let main = format!(r#"<div class="card"><h2>État</h2>{waiting}<dl class="props"><dt>HTTPS</dt><dd>{state}</dd>{cert_rows}<dt>Autorité de certification</dt><dd>{ca}</dd></dl>
+<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="request">
+<p><button type="submit"{btn_class}>{button}</button></p><p class="hint">{explain}</p>
+<details><summary>Options avancées</summary>
+<label>Nom du serveur dans le certificat<input name="fqdn" value="{fqdn}" required></label><p class="hint">Nom complet utilisé dans l'adresse du site (par défaut, celui de ce serveur).</p>
+<label>Modèle de certificat<input name="template" value="{tpl}"></label><p class="hint">Modèle de l'autorité à utiliser en premier ; DomainController et Machine sont essayés ensuite.</p>
+</details></form></div>"#,
+        fqdn = e(&v.fqdn), tpl = e(&v.template));
+    let pending = match &v.pending {
+        None => String::new(),
+        Some(p) => {
+            let reason = if p.error.is_empty() { String::new() } else { format!("<div class=\"alert error\">{}</div>", e(&p.error)) };
+            let retrieve = if p.request_id.is_empty() { String::new() } else { format!(
+                r#"<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="retrieve"><button type="submit">Vérifier si le certificat est délivré</button></form><p class="hint">Une fois la demande n° {} approuvée sur l'autorité.</p>"#, e(&p.request_id)) };
+            format!(r#"<div class="card"><h2>Demande en cours</h2>{reason}
+<p>Certificat demandé pour <strong>{fqdn}</strong> le {created}{via}.</p>{retrieve}
+<h3>Terminer à la main</h3><ol>
+<li><a href="/setup/https/csr" download>Télécharger la demande</a> (fichier .csr).</li>
+<li>La faire signer par l'autorité, par exemple sur le serveur de certificats : <code>certreq -submit -attrib "CertificateTemplate:WebServer" ad-web-request.csr cert.cer</code></li>
+<li>Coller ci-dessous le contenu du certificat obtenu.</li></ol>
+<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="install">
+<label>Certificat (texte commençant par -----BEGIN CERTIFICATE-----)<textarea name="cert" rows="8" required></textarea></label>
+<button type="submit">Installer le certificat</button></form>
+<h3>Sans autorité de certification</h3><form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="selfsigned"><button type="submit" class="btn secondary">Utiliser un certificat auto-signé</button></form>
+<p class="hint">Chiffre la connexion tout de suite, mais les navigateurs afficheront une alerte tant que le certificat n'est pas approuvé sur les postes. À remplacer dès qu'une autorité est disponible (bouton Renouveler).</p>
+<form method="post" action="/setup/https"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="cancel"><p><button type="submit" class="btn secondary">Annuler la demande</button></p></form></div>"#,
+                fqdn = e(&p.fqdn), created = e(&p.created),
+                via = if p.ca.is_empty() { String::new() } else { format!(" auprès de <code>{}</code>{}", e(&p.ca),
+                    if p.template.is_empty() { String::new() } else { format!(" (modèle {})", e(&p.template)) }) })
+        }
+    };
+    layout_at("/setup/https", "Configuration HTTPS", csrf, &format!("{main}{pending}"))
+}
+
+/// Après la première installation : redémarrage puis ouverture de la page en HTTPS.
+pub fn https_restart_page(csrf: &str, url: &str) -> String {
+    let card = progress_card("Activation de HTTPS", None,
+        &["Certificat obtenu et vérifié", "Redémarrage du service", "Ouverture en HTTPS"], 2,
+        "Cette page s'ouvre en HTTPS dans 20 s. Si elle ne répond pas, utiliser le lien ci-dessous.");
+    with_refresh(layout_at("/setup/https", "Activation de HTTPS", csrf, &format!(
+        "<div class=\"flash ok\" role=\"status\"><span>Certificat installé. Le service redémarre pour activer HTTPS.</span></div>{card}<p><a href=\"{u}\">{u}</a></p>",
+        u = e(url))), 20, url)
 }
 
 /// Page de redémarrage : revient seule sur /update (meta refresh, aucun script).

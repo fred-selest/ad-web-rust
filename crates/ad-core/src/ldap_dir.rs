@@ -1062,6 +1062,21 @@ impl Directory for LdapDirectory {
         crate::forest::read_forest(ctx, self, limit)
     }
 
+    fn enrollment_services(&self, ctx: &AuthContext) -> Result<Vec<crate::models::CertAuthority>> {
+        // Partition de configuration lue sur la RootDSE : correcte aussi dans un domaine enfant de la forêt.
+        let config_nc = self.search_entries(ctx, "", Scope::Base, "(objectClass=*)", &["configurationNamingContext"], 1)
+            .ok().and_then(|v| v.first().map(|e| attr(e, "configurationNamingContext")))
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| format!("CN=Configuration,{}", ctx.base_dn));
+        let base = format!("CN=Enrollment Services,CN=Public Key Services,CN=Services,{config_nc}");
+        let found = self.search_entries(ctx, &base, Scope::OneLevel, "(objectClass=pKIEnrollmentService)",
+            &["cn", "dNSHostName", "certificateTemplates"], 20)?;
+        Ok(found.iter().map(|e| crate::models::CertAuthority {
+            name: attr(e, "cn"), host: attr(e, "dNSHostName").to_ascii_lowercase(),
+            templates: e.attrs.get("certificateTemplates").cloned().unwrap_or_default(),
+        }).filter(|c| !c.name.is_empty() && !c.host.is_empty()).collect())
+    }
+
     fn list_domain_shares(&self, ctx: &AuthContext, limit: usize) -> Result<Vec<Share>> {
         let found = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
             "(objectClass=volume)", &["cn", "name", "uNCName", "description", "hostComputer"], limit)?;
