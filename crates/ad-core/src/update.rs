@@ -48,6 +48,30 @@ pub struct UpdateManifest {
     #[serde(default)] pub created: String,
 }
 
+/// Clés publiques séparées par des virgules (rotation : l'ancienne et la nouvelle clé pendant la transition).
+pub fn parse_public_keys(raw: &str) -> std::result::Result<Vec<Vec<u8>>, String> {
+    let keys: Vec<Vec<u8>> = raw.split(',').map(str::trim).filter(|k| !k.is_empty())
+        .map(parse_public_key).collect::<std::result::Result<_, _>>()?;
+    if keys.is_empty() { return Err("aucune clé publique".into()); }
+    if keys.len() > 4 { return Err("4 clés publiques au maximum".into()); }
+    Ok(keys)
+}
+
+/// Vérifie avec la première clé qui accepte la signature.
+pub fn verify_manifest_any(manifest: &[u8], signature_b64: &[u8], keys: &[Vec<u8>], current: Version)
+    -> std::result::Result<(UpdateManifest, Version), String> {
+    let mut last = String::from("aucune clé publique");
+    for k in keys {
+        match verify_manifest(manifest, signature_b64, k, current) {
+            Ok(v) => return Ok(v),
+            // Signature valide mais contenu refusé (version, cible…) : inutile d'essayer les autres clés.
+            Err(e) if !e.contains("INVALIDE") => return Err(e),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 /// Clé publique Ed25519 brute (32 octets) encodée en base64.
 pub fn parse_public_key(b64: &str) -> std::result::Result<Vec<u8>, String> {
     let k = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| "clé publique : base64 invalide".to_string())?;
@@ -99,9 +123,33 @@ pub struct ReleaseInfo {
     pub binary_name: String,
 }
 
+/// Lit `GET /repos/{repo}/releases` : releases publiées (ni brouillon ni pré-version) au numéro valide,
+/// de la plus récente à la plus ancienne.
+pub fn parse_releases(json: &[u8], api_base: &str) -> std::result::Result<Vec<ReleaseInfo>, String> {
+    let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| format!("réponse GitHub illisible : {e}"))?;
+    let arr = v.as_array().ok_or("réponse GitHub inattendue (liste attendue)")?;
+    let mut out: Vec<ReleaseInfo> = arr.iter()
+        .filter(|r| !r.get("draft").and_then(|d| d.as_bool()).unwrap_or(false))
+        .filter(|r| !r.get("prerelease").and_then(|d| d.as_bool()).unwrap_or(false))
+        .filter_map(|r| release_from_value(r, api_base).ok())
+        .filter(|r| r.version.is_some())
+        .collect();
+    out.sort_by(|a, b| b.version.cmp(&a.version));
+    Ok(out)
+}
+
+/// Releases strictement postérieures à `current` (les plus récentes d'abord).
+pub fn newer_than(releases: &[ReleaseInfo], current: Version) -> Vec<&ReleaseInfo> {
+    releases.iter().filter(|r| r.version.is_some_and(|v| v > current)).collect()
+}
+
 /// Lit la réponse de `GET /repos/{repo}/releases/latest`. Seules les URL d'assets de l'API GitHub sont retenues.
 pub fn parse_release(json: &[u8], api_base: &str) -> std::result::Result<ReleaseInfo, String> {
     let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| format!("réponse GitHub illisible : {e}"))?;
+    release_from_value(&v, api_base)
+}
+
+fn release_from_value(v: &serde_json::Value, api_base: &str) -> std::result::Result<ReleaseInfo, String> {
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
     let tag = s("tag_name");
     if tag.is_empty() { return Err("aucune release publiée".into()); }
@@ -134,6 +182,8 @@ pub struct UpdateState {
     #[serde(default)] pub pending: Option<PendingInstall>,
     /// Dernier résultat lisible (affiché sur la page).
     #[serde(default)] pub last_result: String,
+    /// Dernière version signalée comme disponible (une seule trace d'audit par version).
+    #[serde(default)] pub notified: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,8 +192,54 @@ pub struct PendingInstall {
     pub to: String,
     pub by: String,
     pub at: String,
-    /// `install` ou `rollback`.
+    /// `install`, `rollback` ou `auto_rollback`.
     pub kind: String,
+    /// Démarrages de la nouvelle version sans confirmation de bon fonctionnement.
+    #[serde(default)]
+    pub boots: u32,
+}
+
+/// Au-delà de ce nombre de démarrages non confirmés, la version précédente est remise automatiquement.
+pub const MAX_UNCONFIRMED_BOOTS: u32 = 3;
+
+/// Décision prise au démarrage pour une installation en attente.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootDecision {
+    /// Rien en attente.
+    Nothing,
+    /// Opération terminée (retour arrière, version inattendue) : message final, audit, `pending` effacé.
+    Finished { event: &'static str, message: String, by: String },
+    /// Nouvelle version démarrée : confirmer après contrôle de santé.
+    AwaitConfirmation { from: String, to: String, by: String, boots: u32 },
+    /// Trop de démarrages ratés : remettre la version précédente et redémarrer.
+    AutoRollback { from: String, to: String, by: String, boots: u32 },
+}
+
+/// Calcule la décision et met à jour l'état (compteur de démarrages, `pending` effacé si terminé).
+pub fn boot_decision(state: &mut UpdateState, running: &str) -> BootDecision {
+    let Some(p) = state.pending.as_mut() else { return BootDecision::Nothing };
+    let by = p.by.clone();
+    let decision = match p.kind.as_str() {
+        "rollback" => BootDecision::Finished { event: "update_rollback_done", by,
+            message: format!("Retour à la version précédente effectué : {running} en service (depuis {}).", p.from) },
+        "auto_rollback" => BootDecision::Finished { event: "update_auto_rollback_done", by,
+            message: format!("Retour automatique effectué : la version {} n'a pas démarré correctement, {running} est remise en service.", p.from) },
+        _ if p.to == running => {
+            p.boots += 1;
+            if p.boots > MAX_UNCONFIRMED_BOOTS {
+                BootDecision::AutoRollback { from: p.from.clone(), to: p.to.clone(), by, boots: p.boots }
+            } else {
+                BootDecision::AwaitConfirmation { from: p.from.clone(), to: p.to.clone(), by, boots: p.boots }
+            }
+        }
+        _ => BootDecision::Finished { event: "update_unexpected_version", by,
+            message: format!("Version {} attendue après installation, {running} en service : vérifier le binaire.", p.to) },
+    };
+    if let BootDecision::Finished { message, .. } = &decision {
+        state.last_result = message.clone();
+        state.pending = None;
+    }
+    decision
 }
 
 pub struct UpdateStore {
@@ -296,6 +392,50 @@ mod tests {
         assert_eq!(r.binary_url.as_deref(), Some("https://api.github.com/repos/o/r/releases/assets/1"));
         assert!(r.signature_url.is_none(), "URL hors API refusée");
         assert!(valid_repo("fred-selest/ad-web-rust") && !valid_repo("a/b/c") && !valid_repo("../x") && !valid_repo("a"));
+    }
+
+    #[test]
+    fn several_public_keys_allow_rotation() {
+        let key = parse_public_key(PUB).unwrap();
+        let keys = parse_public_keys(&format!("{}, {PUB}", "A".repeat(43) + "=")).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[1], key);
+        assert!(parse_public_keys("").is_err() && parse_public_keys("AAAA").is_err());
+        // La signature est acceptée par la seconde clé (la première est fausse).
+        let manifest = with_target(MANIFEST);
+        if manifest == MANIFEST {
+            assert!(verify_manifest_any(MANIFEST.as_bytes(), SIG.as_bytes(), &keys, Version(1, 0, 0)).is_ok());
+        } else {
+            let e = verify_manifest_any(MANIFEST.as_bytes(), SIG.as_bytes(), &keys, Version(1, 0, 0)).unwrap_err();
+            assert!(e.contains("ce serveur est"), "signature acceptée puis cible refusée : {e}");
+        }
+    }
+
+    #[test]
+    fn release_list_skips_drafts_prereleases_and_sorts() {
+        let api = "https://api.github.com/repos/o/r";
+        let json = r#"[{"tag_name":"v1.5.1","draft":false,"prerelease":false},{"tag_name":"v1.6.0","draft":true},
+            {"tag_name":"v1.7.0-rc1","prerelease":true},{"tag_name":"v1.5.2"},{"tag_name":"nimporte"},{"tag_name":"v1.4.0"}]"#;
+        let r = parse_releases(json.as_bytes(), api).unwrap();
+        assert_eq!(r.iter().map(|x| x.tag.as_str()).collect::<Vec<_>>(), ["v1.5.2", "v1.5.1", "v1.4.0"]);
+        assert_eq!(newer_than(&r, Version(1, 5, 0)).len(), 2);
+    }
+
+    #[test]
+    fn boot_decisions_confirm_count_and_roll_back() {
+        let pending = |kind: &str, to: &str| UpdateState { pending: Some(PendingInstall { from: "1.5.0".into(), to: to.into(),
+            by: "admin".into(), at: String::new(), kind: kind.into(), boots: 0 }), ..Default::default() };
+        let mut st = pending("install", "1.5.1");
+        for n in 1..=MAX_UNCONFIRMED_BOOTS {
+            assert!(matches!(boot_decision(&mut st, "1.5.1"), BootDecision::AwaitConfirmation { boots, .. } if boots == n));
+        }
+        assert!(matches!(boot_decision(&mut st, "1.5.1"), BootDecision::AutoRollback { .. }));
+        let mut st = pending("install", "1.5.1");
+        assert!(matches!(boot_decision(&mut st, "1.5.0"), BootDecision::Finished { event: "update_unexpected_version", .. }));
+        assert!(st.pending.is_none());
+        let mut st = pending("auto_rollback", "");
+        assert!(matches!(boot_decision(&mut st, "1.5.0"), BootDecision::Finished { event: "update_auto_rollback_done", .. }));
+        assert_eq!(boot_decision(&mut UpdateState::default(), "1.5.0"), BootDecision::Nothing);
     }
 
     #[test]

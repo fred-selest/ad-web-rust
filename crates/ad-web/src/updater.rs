@@ -72,6 +72,38 @@ pub trait SystemHooks: Send + Sync {
     /// Arrête le processus après la réponse HTTP : le gestionnaire de service (WinSW `onfailure restart`,
     /// systemd `Restart=on-failure`) relance le binaire remplacé.
     fn restart(&self);
+    /// Contrôle de santé du service en cours : `/api/health` en HTTP local (version attendue) et
+    /// écoute HTTPS si elle est configurée.
+    fn health_probe(&self, config: &ad_core::config::Config) -> Result<(), String>;
+}
+
+/// `0.0.0.0:5000` -> `127.0.0.1:5000` (on sonde l'écoute locale).
+fn local_addr(bind: &str) -> Result<std::net::SocketAddr, String> {
+    let addr: std::net::SocketAddr = bind.parse().map_err(|_| format!("adresse d'écoute illisible : {bind}"))?;
+    Ok(if addr.ip().is_unspecified() {
+        std::net::SocketAddr::new(if addr.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() } else { std::net::Ipv6Addr::LOCALHOST.into() }, addr.port())
+    } else { addr })
+}
+
+/// Sonde réelle, sans dépendance : HTTP/1.0 brut sur la boucle locale, connexion TCP au port HTTPS.
+pub fn probe_listeners(config: &ad_core::config::Config) -> Result<(), String> {
+    use std::io::Write;
+    let timeout = Duration::from_secs(5);
+    let http = local_addr(&config.bind_addr)?;
+    let mut s = std::net::TcpStream::connect_timeout(&http, timeout).map_err(|e| format!("HTTP {http} injoignable : {e}"))?;
+    s.set_read_timeout(Some(timeout)).ok();
+    s.write_all(b"GET /api/health HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n").map_err(|e| e.to_string())?;
+    let mut body = String::new();
+    s.take(64 * 1024).read_to_string(&mut body).map_err(|e| format!("réponse HTTP illisible : {e}"))?;
+    let want = format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"));
+    if !body.contains("\"status\":\"healthy\"") || !body.contains(&want) {
+        return Err(format!("/api/health inattendu : {}", body.lines().last().unwrap_or("").chars().take(200).collect::<String>()));
+    }
+    if let Some(tls) = &config.tls_bind_addr {
+        let a = local_addr(tls)?;
+        std::net::TcpStream::connect_timeout(&a, timeout).map_err(|e| format!("HTTPS {a} n'écoute pas : {e}"))?;
+    }
+    Ok(())
 }
 
 pub struct RealHooks;
@@ -104,6 +136,8 @@ impl SystemHooks for RealHooks {
         let tail: String = format!("{out} {err}").chars().take(400).collect();
         Err(format!("auto-test échoué ({status}) : {}", tail.trim()))
     }
+
+    fn health_probe(&self, config: &ad_core::config::Config) -> Result<(), String> { probe_listeners(config) }
 
     fn restart(&self) {
         tokio::spawn(async {

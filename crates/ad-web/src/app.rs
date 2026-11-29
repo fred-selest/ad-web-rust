@@ -48,7 +48,7 @@ pub struct AppState {
     pub fetcher: Arc<dyn crate::updater::Fetcher>,
     pub hooks: Arc<dyn crate::updater::SystemHooks>,
     /// Dernière lecture de la release GitHub (10 min) : la page ne sollicite pas GitHub à chaque affichage.
-    pub release_cache: Arc<std::sync::Mutex<Option<(std::time::Instant, std::result::Result<ad_core::update::ReleaseInfo, String>)>>>,
+    pub release_cache: Arc<std::sync::Mutex<Option<(std::time::Instant, std::result::Result<Vec<ad_core::update::ReleaseInfo>, String>)>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -973,7 +973,8 @@ async fn dashboard(State(st): State<AppState>, headers: header::HeaderMap) -> Re
         && !st.history.taken_today(&ctx.domain).unwrap_or(true) {
         spawn_snapshot(&st, &ctx, &format!("{} (photo quotidienne)", session.username));
     }
-    html(StatusCode::OK, h::dashboard_page(&session.csrf, &ctx.domain, &format!("{:?}", ctx.role), &users, &groups, &computers, score, &audit))
+    let update_notice = if ctx.role.allows(Permission::ManageUpdates) { cached_newer_version(&st) } else { None };
+    html(StatusCode::OK, h::dashboard_page(&session.csrf, &ctx.domain, &format!("{:?}", ctx.role), &users, &groups, &computers, score, &audit, update_notice.as_deref()))
 }
 
 /// Libellé d'un compteur ; une erreur d'annuaire donne « n/d » (jamais un faux chiffre).
@@ -2642,62 +2643,165 @@ fn current_version() -> ad_core::update::Version {
 
 fn api_base(st: &AppState) -> String { format!("https://api.github.com/repos/{}", st.config.update_repo) }
 
-/// Lit la dernière release (réseau, à appeler hors runtime async).
-fn fetch_release(st: &AppState) -> std::result::Result<ad_core::update::ReleaseInfo, String> {
+/// Releases publiées, de la plus récente à la plus ancienne (réseau, à appeler hors runtime async).
+fn fetch_releases(st: &AppState) -> std::result::Result<Vec<ad_core::update::ReleaseInfo>, String> {
     if !ad_core::update::valid_repo(&st.config.update_repo) { return Err("AD_UPDATE_REPO invalide (attendu : propriétaire/dépôt)".into()); }
     let base = api_base(st);
-    let body = st.fetcher.get(&format!("{base}/releases/latest"), "application/vnd.github+json", 1024 * 1024)?;
-    ad_core::update::parse_release(&body, &base)
+    let body = st.fetcher.get(&format!("{base}/releases?per_page=30"), "application/vnd.github+json", 4 * 1024 * 1024)?;
+    ad_core::update::parse_releases(&body, &base)
 }
 
-/// Finalise une installation au démarrage : la version qui tourne est-elle celle attendue ?
-pub fn finish_pending_update(st: &AppState) {
-    let Ok(mut state) = st.updates.state() else { return };
-    let Some(p) = state.pending.take() else { return };
-    let (event, msg) = if p.kind == "rollback" {
-        ("update_rollback_done", format!("Retour à la version précédente effectué : {CURRENT_VERSION} en service (depuis {}).", p.from))
-    } else if p.to == CURRENT_VERSION {
-        ("update_applied", format!("Mise à jour {} → {} installée et démarrée.", p.from, p.to))
-    } else {
-        ("update_unexpected_version", format!("Version {} attendue après installation, {CURRENT_VERSION} en service : vérifier le binaire.", p.to))
+/// Dernière release publiée.
+fn fetch_release(st: &AppState) -> std::result::Result<ad_core::update::ReleaseInfo, String> {
+    fetch_releases(st)?.into_iter().next().ok_or_else(|| "aucune release publiée".to_string())
+}
+
+/// Lecture des releases avec cache de 10 min (`fresh` force la relecture).
+async fn cached_releases(st: &AppState, fresh: bool) -> std::result::Result<Vec<ad_core::update::ReleaseInfo>, String> {
+    let cached = st.release_cache.lock().ok().and_then(|c| c.clone())
+        .filter(|(at, _)| !fresh && at.elapsed() < std::time::Duration::from_secs(600)).map(|(_, r)| r);
+    if let Some(r) = cached { return r; }
+    let st2 = st.clone();
+    let r = tokio::task::spawn_blocking(move || fetch_releases(&st2)).await.unwrap_or_else(|e| Err(e.to_string()));
+    if let Ok(mut c) = st.release_cache.lock() { *c = Some((std::time::Instant::now(), r.clone())); }
+    r
+}
+
+/// Version disponible plus récente d'après le **cache** (aucun appel réseau) : bandeau du tableau de bord.
+fn cached_newer_version(st: &AppState) -> Option<String> {
+    let cache = st.release_cache.lock().ok()?;
+    let (_, Ok(list)) = cache.as_ref()? else { return None };
+    list.first().and_then(|r| r.version).filter(|v| *v > current_version()).map(|v| v.to_string())
+}
+
+/// Vérification périodique : met le cache à jour et trace une seule fois chaque nouvelle version.
+pub fn spawn_update_checker(st: &AppState) {
+    let hours = st.config.update_check_hours;
+    if hours == 0 || !ad_core::update::valid_repo(&st.config.update_repo) { return; }
+    let st = st.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(hours * 3600));
+        loop {
+            tick.tick().await;
+            match cached_releases(&st, true).await {
+                Ok(_) => if let Some(v) = cached_newer_version(&st) {
+                    if let Ok(mut s) = st.updates.state() {
+                        if s.notified != v {
+                            s.notified = v.clone();
+                            let _ = st.updates.save_state(&s);
+                            audit_result(&st, "update_available", "système", "", &format!("{CURRENT_VERSION} -> {v}"));
+                            tracing::info!("mise à jour disponible : {v} (installée : {CURRENT_VERSION})");
+                        }
+                    }
+                },
+                Err(e) => tracing::warn!(error = %e, "vérification des mises à jour impossible"),
+            }
+        }
+    });
+}
+
+/// Au démarrage, suite d'une installation : `false` = le processus doit s'arrêter (retour automatique fait).
+pub fn update_on_boot(st: &AppState) -> bool {
+    use ad_core::update::BootDecision;
+    let Ok(mut state) = st.updates.state() else { return true };
+    let decision = ad_core::update::boot_decision(&mut state, CURRENT_VERSION);
+    let save = |s: &ad_core::update::UpdateState| if let Err(e) = st.updates.save_state(s) {
+        tracing::error!(error = %e, "état de mise à jour non enregistré");
     };
-    state.last_result = msg.clone();
-    if let Err(e) = st.updates.save_state(&state) { tracing::error!(error = %e, "état de mise à jour non enregistré"); }
-    audit_result(st, event, &p.by, "", &msg);
-    tracing::info!("{msg}");
+    match decision {
+        BootDecision::Nothing => true,
+        BootDecision::Finished { event, message, by } => {
+            save(&state);
+            audit_result(st, event, &by, "", &message);
+            tracing::info!("{message}");
+            true
+        }
+        BootDecision::AwaitConfirmation { to, boots, .. } => {
+            save(&state);
+            tracing::info!("version {to} démarrée (essai {boots}/{}) : contrôle de santé en attente", ad_core::update::MAX_UNCONFIRMED_BOOTS);
+            true
+        }
+        BootDecision::AutoRollback { from, to, by, boots } => {
+            let msg = format!("{to} : {boots} démarrages sans confirmation, retour automatique à {from}");
+            auto_rollback(st, &mut state, &from, &to, &by, &msg);
+            false
+        }
+    }
+}
+
+/// Remet la version précédente et prépare le message affiché au redémarrage.
+fn auto_rollback(st: &AppState, state: &mut ad_core::update::UpdateState, from: &str, to: &str, by: &str, reason: &str) {
+    tracing::error!("{reason}");
+    let res = st.hooks.exe_path().and_then(|exe| ad_core::update::rollback_binary(&exe));
+    match res {
+        Ok(()) => {
+            state.pending = Some(ad_core::update::PendingInstall { from: to.into(), to: from.into(), by: by.into(),
+                at: chrono::Utc::now().to_rfc3339(), kind: "auto_rollback".into(), boots: 0 });
+            state.last_result = format!("Retour automatique en cours : {reason}.");
+            audit_result(st, "update_auto_rollback", by, "", reason);
+        }
+        Err(e) => {
+            // Pas de version précédente utilisable : on garde le binaire et on le signale, sans boucle de redémarrage.
+            state.pending = None;
+            state.last_result = format!("Contrôle de santé échoué ({reason}) et retour automatique impossible : {e}. Intervention manuelle requise.");
+            audit_result(st, "update_auto_rollback_fail", by, "", &state.last_result.clone());
+        }
+    }
+    if let Err(e) = st.updates.save_state(state) { tracing::error!(error = %e, "état de mise à jour non enregistré"); }
+}
+
+/// Après `delay`, contrôle de santé de la nouvelle version : succès = installation confirmée,
+/// échec = retour automatique à la version précédente puis redémarrage.
+pub async fn confirm_update_after(st: AppState, delay: std::time::Duration) {
+    let Ok(state) = st.updates.state() else { return };
+    let Some(p) = state.pending.clone().filter(|p| p.kind == "install" && p.to == CURRENT_VERSION) else { return };
+    tokio::time::sleep(delay).await;
+    let (hooks, cfg) = (st.hooks.clone(), st.config.clone());
+    let probe = tokio::task::spawn_blocking(move || hooks.health_probe(&cfg)).await.unwrap_or_else(|e| Err(e.to_string()));
+    let Ok(mut state) = st.updates.state() else { return };
+    match probe {
+        Ok(()) => {
+            state.pending = None;
+            state.last_result = format!("Mise à jour {} → {} installée, démarrée et contrôlée (santé HTTP/HTTPS OK).", p.from, p.to);
+            if let Err(e) = st.updates.save_state(&state) { tracing::error!(error = %e, "état de mise à jour non enregistré"); }
+            audit_result(&st, "update_applied", &p.by, "", &state.last_result);
+            tracing::info!("{}", state.last_result);
+        }
+        Err(e) => {
+            let reason = format!("contrôle de santé de {} échoué : {e}", p.to);
+            auto_rollback(&st, &mut state, &p.from, &p.to, &p.by, &reason);
+            if state.pending.is_some() { st.hooks.restart(); }
+        }
+    }
 }
 
 async fn update_page(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
     let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
     if let Err(r) = require_perm(&st, &session, Permission::ManageUpdates) { return r; }
     let fresh = q.get("refresh").is_some_and(|v| v == "1");
-    let cached = st.release_cache.lock().ok().and_then(|c| c.clone())
-        .filter(|(at, _)| !fresh && at.elapsed() < std::time::Duration::from_secs(600)).map(|(_, r)| r);
-    let release = match cached {
-        Some(r) => r,
-        None => {
-            let st2 = st.clone();
-            let r = tokio::task::spawn_blocking(move || fetch_release(&st2)).await.unwrap_or_else(|e| Err(e.to_string()));
-            if let Ok(mut c) = st.release_cache.lock() { *c = Some((std::time::Instant::now(), r.clone())); }
-            r
-        }
-    };
+    let releases = cached_releases(&st, fresh).await;
+    let release = releases.as_ref().map_err(Clone::clone)
+        .and_then(|l| l.first().cloned().ok_or_else(|| "aucune release publiée".to_string()));
+    let newer: Vec<ad_core::update::ReleaseInfo> = releases.as_ref().map(|l| ad_core::update::newer_than(l, current_version())
+        .into_iter().cloned().collect()).unwrap_or_default();
     let state = st.updates.state().unwrap_or_default();
     let exe = st.hooks.exe_path().ok();
     let has_previous = exe.as_deref().is_some_and(|e| ad_core::update::previous_binary(e).exists());
+    let keys = ad_core::update::parse_public_keys(&st.config.update_pubkey);
     html(StatusCode::OK, h::update_page(&session.csrf, &h::UpdateView {
         current: CURRENT_VERSION, target: &ad_core::update::current_target(), repo: &st.config.update_repo,
-        signing_ready: ad_core::update::parse_public_key(&st.config.update_pubkey).is_ok(),
+        signing_keys: keys.as_ref().map(Vec::len).unwrap_or(0),
         pubkey_set: !st.config.update_pubkey.trim().is_empty(),
-        release: &release, newer: release.as_ref().ok().and_then(|r| r.version).is_some_and(|v| v > current_version()),
-        state: &state, has_previous, exe: exe.as_deref(),
+        release: &release, newer: !newer.is_empty(), newer_releases: &newer,
+        state: &state, has_previous, exe: exe.as_deref(), check_hours: st.config.update_check_hours,
     }))
 }
 
 async fn update_download(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
     let w = match write_prelude(&st, &headers, &f.csrf_token, "update_download") { Ok(w) => w, Err(r) => return r };
     if let Err(r) = require_write_perm(&st, &w, "update_download", Permission::ManageUpdates) { return r; }
-    let key = match ad_core::update::parse_public_key(&st.config.update_pubkey) {
+    let keys = match ad_core::update::parse_public_keys(&st.config.update_pubkey) {
         Ok(k) => k,
         Err(m) => return page(StatusCode::CONFLICT, &w.session.csrf, "Mise à jour impossible",
             &format!("AD_UPDATE_PUBKEY non configurée ou invalide ({m}) : aucune installation sans vérification de signature.")),
@@ -2714,7 +2818,7 @@ async fn update_download(State(st): State<AppState>, headers: header::HeaderMap,
         let raw = "application/octet-stream";
         let manifest = st2.fetcher.get(&mu, raw, ad_core::update::MAX_MANIFEST_SIZE).map_err(fail)?;
         let sig = st2.fetcher.get(&su, raw, 1024).map_err(fail)?;
-        let (m, v) = ad_core::update::verify_manifest(&manifest, &sig, &key, current_version()).map_err(fail)?;
+        let (m, v) = ad_core::update::verify_manifest_any(&manifest, &sig, &keys, current_version()).map_err(fail)?;
         if rel.version != Some(v) { return Err(fail(format!("le manifeste annonce {v}, la release est {}", rel.tag))); }
         let binary = st2.fetcher.get(&bu, raw, m.size).map_err(fail)?;
         st2.updates.stage(&binary, &m, &by)?;
@@ -2749,7 +2853,7 @@ async fn update_apply(State(st): State<AppState>, headers: header::HeaderMap, Fo
         ad_core::update::swap_binary(&exe, &staged).map_err(fail)?;
         let mut s = st2.updates.state()?;
         s.pending = Some(ad_core::update::PendingInstall { from: CURRENT_VERSION.into(), to: m.version.clone(), by: by.clone(),
-            at: chrono::Utc::now().to_rfc3339(), kind: "install".into() });
+            at: chrono::Utc::now().to_rfc3339(), kind: "install".into(), boots: 0 });
         s.last_result = format!("Installation de {} lancée, redémarrage du service…", m.version);
         st2.updates.save_state(&s)?;
         st2.updates.clear_staged()?;
@@ -2758,8 +2862,8 @@ async fn update_apply(State(st): State<AppState>, headers: header::HeaderMap, Fo
     match res {
         Ok(v) => {
             st.hooks.restart();
-            page(StatusCode::OK, &w.session.csrf, "Redémarrage en cours",
-                &format!("La version {v} est installée. Le service redémarre : rechargez la page Mise à jour dans une quinzaine de secondes. L'ancienne version est conservée pour un retour arrière."))
+            html(StatusCode::OK, h::restart_page(&w.session.csrf,
+                &format!("La version {v} est installée. Le service redémarre ; un contrôle de santé confirmera l'installation (sinon retour automatique à {CURRENT_VERSION}). Cette page revient sur Mise à jour dans 20 s.")))
         }
         Err(r) => r,
     }
@@ -2777,7 +2881,7 @@ async fn update_rollback(State(st): State<AppState>, headers: header::HeaderMap,
         ad_core::update::rollback_binary(&exe).map_err(fail)?;
         let mut s = st2.updates.state()?;
         s.pending = Some(ad_core::update::PendingInstall { from: CURRENT_VERSION.into(), to: String::new(), by,
-            at: chrono::Utc::now().to_rfc3339(), kind: "rollback".into() });
+            at: chrono::Utc::now().to_rfc3339(), kind: "rollback".into(), boots: 0 });
         s.last_result = "Retour à la version précédente lancé, redémarrage du service…".into();
         st2.updates.save_state(&s)?;
         Ok(())
@@ -2785,7 +2889,7 @@ async fn update_rollback(State(st): State<AppState>, headers: header::HeaderMap,
     match res {
         Ok(()) => {
             st.hooks.restart();
-            page(StatusCode::OK, &w.session.csrf, "Redémarrage en cours", "La version précédente est remise en place. Le service redémarre : rechargez la page dans une quinzaine de secondes.")
+            html(StatusCode::OK, h::restart_page(&w.session.csrf, "La version précédente est remise en place. Le service redémarre ; cette page revient sur Mise à jour dans 20 s."))
         }
         Err(r) => r,
     }
@@ -3038,7 +3142,7 @@ mod tests {
             rate_api_max: rate_api, rate_write_max: rate_write,
             alert_interval: Duration::from_secs(3600), alert_expiry_days: 14,
             mfa_required: false, mfa_enrollment: true, mfa_recovery_codes: vec![], history_auto_daily: false,
-            update_repo: "o/r".into(), update_pubkey: String::new(), update_token: String::new(),
+            update_repo: "o/r".into(), update_pubkey: String::new(), update_token: String::new(), update_check_hours: 0,
         };
         let mock = Arc::new(MockDirectory::default());
         let state = AppState {
@@ -4148,14 +4252,15 @@ mod tests {
         }
     }
 
-    struct FakeHooks { exe: std::path::PathBuf, restarted: std::sync::atomic::AtomicUsize, self_test_ok: std::sync::atomic::AtomicBool }
+    struct FakeHooks { exe: std::path::PathBuf, restarted: std::sync::atomic::AtomicUsize, self_test_ok: std::sync::atomic::AtomicBool,
+        healthy: std::sync::atomic::AtomicBool }
 
     impl FakeHooks {
         fn new(dir: &std::path::Path) -> Self {
             let exe = dir.join("bin").join("ad-web.exe");
             std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
             std::fs::write(&exe, b"binaire-actuel").unwrap();
-            Self { exe, restarted: 0.into(), self_test_ok: true.into() }
+            Self { exe, restarted: 0.into(), self_test_ok: true.into(), healthy: true.into() }
         }
     }
 
@@ -4165,6 +4270,9 @@ mod tests {
             if self.self_test_ok.load(std::sync::atomic::Ordering::SeqCst) { Ok(()) } else { Err("auto-test échoué".into()) }
         }
         fn restart(&self) { self.restarted.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+        fn health_probe(&self, _c: &ad_core::config::Config) -> std::result::Result<(), String> {
+            if self.healthy.load(std::sync::atomic::Ordering::SeqCst) { Ok(()) } else { Err("HTTPS 127.0.0.1:5443 n'écoute pas".into()) }
+        }
     }
 
     const API: &str = "https://api.github.com/repos/o/r";
@@ -4183,7 +4291,7 @@ mod tests {
             {{"name":"{bin_name}","url":"{API}/releases/assets/1"}},{{"name":"ad-web-update.json","url":"{API}/releases/assets/2"}},
             {{"name":"ad-web-update.json.sig","url":"{API}/releases/assets/3"}}]}}"#);
         let mut f = gh.files.lock().unwrap();
-        f.insert(format!("{API}/releases/latest"), release.into_bytes());
+        f.insert(format!("{API}/releases?per_page=30"), format!("[{release}]").into_bytes());
         f.insert(format!("{API}/releases/assets/1"), binary.to_vec());
         f.insert(format!("{API}/releases/assets/2"), manifest);
         f.insert(format!("{API}/releases/assets/3"), sig.into_bytes());
@@ -4227,21 +4335,134 @@ mod tests {
         assert_eq!(post(&app, &st, "/update/download", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(st.updates.state().unwrap().staged.unwrap().version, "99.0.0");
         assert_eq!(post(&app, &st, "/update/apply", &admin, &[], None).await.status(), StatusCode::BAD_REQUEST, "confirmation exigée");
-        assert_eq!(post(&app, &st, "/update/apply", &admin, &[("confirm", "1")], None).await.status(), StatusCode::OK);
+        let r = post(&app, &st, "/update/apply", &admin, &[("confirm", "1")], None).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let page = body_of(r).await;
+        let head = page.split("</head>").next().unwrap();
+        assert!(head.contains(r#"<meta http-equiv="refresh" content="20;url=/update">"#), "{head}");
         assert_eq!(std::fs::read(&hooks.exe).unwrap(), b"nouveau-binaire");
         assert_eq!(std::fs::read(ad_core::update::previous_binary(&hooks.exe)).unwrap(), b"binaire-actuel");
         assert_eq!(hooks.restarted.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(post(&app, &st, "/update/apply", &admin, &[("confirm", "1")], None).await.status(), StatusCode::CONFLICT, "déjà en attente");
         // Au redémarrage, la version en service n'est pas 99.0.0 (binaire factice) : signalé, pas masqué.
-        finish_pending_update(&st);
+        assert!(update_on_boot(&st));
         let state = st.updates.state().unwrap();
         assert!(state.pending.is_none() && state.last_result.contains("attendue"));
         assert_eq!(post(&app, &st, "/update/rollback", &admin, &[("confirm", "1")], None).await.status(), StatusCode::OK);
         assert_eq!(std::fs::read(&hooks.exe).unwrap(), b"binaire-actuel");
-        finish_pending_update(&st);
+        assert!(update_on_boot(&st));
         assert!(st.updates.state().unwrap().last_result.contains("Retour"));
         let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
         assert!(log.contains("update_download_ok") && log.contains("update_apply_ok") && log.contains("update_rollback_ok"));
+    }
+
+    /// État « installation en attente » de la version courante, avec un `.old` à remettre.
+    fn pending_for_current(st: &AppState, hooks: &FakeHooks) {
+        std::fs::write(ad_core::update::previous_binary(&hooks.exe), b"binaire-precedent").unwrap();
+        std::fs::write(&hooks.exe, b"binaire-nouveau").unwrap();
+        let mut s = st.updates.state().unwrap();
+        s.pending = Some(ad_core::update::PendingInstall { from: "1.0.0".into(), to: CURRENT_VERSION.into(), by: "admin".into(),
+            at: String::new(), kind: "install".into(), boots: 0 });
+        st.updates.save_state(&s).unwrap();
+    }
+
+    #[tokio::test]
+    async fn healthy_new_version_is_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _gh, hooks) = update_state(dir.path(), "");
+        pending_for_current(&st, &hooks);
+        assert!(update_on_boot(&st));
+        assert_eq!(st.updates.state().unwrap().pending.unwrap().boots, 1);
+        confirm_update_after(st.clone(), Duration::ZERO).await;
+        let s = st.updates.state().unwrap();
+        assert!(s.pending.is_none() && s.last_result.contains("contrôlée"), "{}", s.last_result);
+        assert_eq!(std::fs::read(&hooks.exe).unwrap(), b"binaire-nouveau");
+        assert!(std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap().contains("update_applied"));
+    }
+
+    #[tokio::test]
+    async fn failed_health_check_rolls_back_automatically() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _gh, hooks) = update_state(dir.path(), "");
+        pending_for_current(&st, &hooks);
+        hooks.healthy.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(update_on_boot(&st));
+        confirm_update_after(st.clone(), Duration::ZERO).await;
+        assert_eq!(std::fs::read(&hooks.exe).unwrap(), b"binaire-precedent", "ancienne version remise");
+        assert_eq!(hooks.restarted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let s = st.updates.state().unwrap();
+        assert_eq!(s.pending.as_ref().unwrap().kind, "auto_rollback");
+        // Redémarrage sur l'ancienne version : message final, plus rien en attente.
+        assert!(update_on_boot(&st));
+        let s = st.updates.state().unwrap();
+        assert!(s.pending.is_none() && s.last_result.contains("Retour automatique effectué"), "{}", s.last_result);
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(log.contains("update_auto_rollback") && log.contains("update_auto_rollback_done"));
+    }
+
+    #[tokio::test]
+    async fn crash_loop_rolls_back_after_max_boots() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _gh, hooks) = update_state(dir.path(), "");
+        pending_for_current(&st, &hooks);
+        // Démarrages successifs sans jamais atteindre la confirmation (plantage avant 45 s).
+        for _ in 0..ad_core::update::MAX_UNCONFIRMED_BOOTS { assert!(update_on_boot(&st)); }
+        assert!(!update_on_boot(&st), "le processus doit s'arrêter pour relancer l'ancienne version");
+        assert_eq!(std::fs::read(&hooks.exe).unwrap(), b"binaire-precedent");
+        // Sans version précédente : pas de boucle, message d'intervention manuelle.
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _gh, hooks) = update_state(dir.path(), "");
+        pending_for_current(&st, &hooks);
+        std::fs::remove_file(ad_core::update::previous_binary(&hooks.exe)).unwrap();
+        for _ in 0..ad_core::update::MAX_UNCONFIRMED_BOOTS { update_on_boot(&st); }
+        update_on_boot(&st);
+        let s = st.updates.state().unwrap();
+        assert!(s.pending.is_none() && s.last_result.contains("Intervention manuelle"));
+    }
+
+    #[tokio::test]
+    async fn intermediate_release_notes_and_dashboard_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = keypair();
+        let pubkey = publish(&FakeGitHub::default(), &key, "99.0.0", b"x", false);
+        let (st, gh, _) = update_state(dir.path(), &pubkey);
+        publish(&gh, &key, "99.1.0", b"bin", false);
+        let latest = String::from_utf8(gh.files.lock().unwrap()[&format!("{API}/releases?per_page=30")].clone()).unwrap();
+        let older = latest.replace("99.1.0", "99.0.0").replace("Notes <b>gras</b>", "Notes de la 99.0.0");
+        let both = format!("[{},{},{}]", &latest[1..latest.len() - 1], &older[1..older.len() - 1],
+            r#"{"tag_name":"v99.2.0","draft":true}"#);
+        gh.files.lock().unwrap().insert(format!("{API}/releases?per_page=30"), both.into_bytes());
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let operator = session_cookie(&st, Role::Operator);
+        // Le tableau de bord n'appelle pas GitHub : pas de bandeau tant que le cache est vide.
+        assert!(!get_body(&app, "/dashboard", &admin).await.1.contains("Mise à jour disponible"));
+        let (_, body) = get_body(&app, "/update", &admin).await;
+        assert!(body.contains("v99.1.0") && body.contains("Notes de la 99.0.0") && body.contains("2 versions publiées"), "{body}");
+        assert!(!body.contains("v99.2.0"), "brouillon ignoré");
+        assert!(get_body(&app, "/dashboard", &admin).await.1.contains("Mise à jour disponible : version 99.1.0"));
+        assert!(!get_body(&app, "/dashboard", &operator).await.1.contains("Mise à jour disponible"), "réservé aux Admin");
+    }
+
+    #[test]
+    fn real_probe_checks_http_version_and_https_listener() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let st = test_state(dir.path(), "");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(axum::serve(listener, router(st).into_make_service_with_connect_info::<SocketAddr>()).into_future());
+            let mut cfg = test_state(dir.path(), "").config.as_ref().clone();
+            cfg.bind_addr = format!("0.0.0.0:{}", addr.port());
+            let c2 = cfg.clone();
+            assert_eq!(tokio::task::spawn_blocking(move || crate::updater::probe_listeners(&c2)).await.unwrap(), Ok(()));
+            // HTTPS configuré mais personne n'écoute : échec.
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            cfg.tls_bind_addr = Some(format!("0.0.0.0:{free}"));
+            let err = tokio::task::spawn_blocking(move || crate::updater::probe_listeners(&cfg)).await.unwrap().unwrap_err();
+            assert!(err.contains("HTTPS"), "{err}");
+        });
     }
 
     #[tokio::test]

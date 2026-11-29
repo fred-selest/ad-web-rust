@@ -88,7 +88,8 @@ pub fn login_page(csrf: &str, error: Option<&str>) -> String {
 }
 
 /// Les compteurs sont des libellés déjà formatés (`Count::label()` ou « n/d ») : jamais `len()` d'une liste tronquée.
-pub fn dashboard_page(csrf:&str, domain:&str, role:&str, users:&str, groups:&str, computers:&str, score:u8, audit:&[Value]) -> String {
+#[allow(clippy::too_many_arguments)]
+pub fn dashboard_page(csrf:&str, domain:&str, role:&str, users:&str, groups:&str, computers:&str, score:u8, audit:&[Value], update:Option<&str>) -> String {
     let rows: String = audit.iter().map(|v| format!("<li><time datetime=\"{ts}\">{ts}</time><code>{ev}</code><span>{detail}</span></li>",
         ts = e(v.get("ts").and_then(Value::as_str).unwrap_or("")),
         ev = e(v.get("event").and_then(Value::as_str).unwrap_or("?")),
@@ -97,7 +98,8 @@ pub fn dashboard_page(csrf:&str, domain:&str, role:&str, users:&str, groups:&str
     let rows_log = if rows.is_empty() {
         r#"<div class="empty-state"><p>Journal vide.</p><p class="muted">Les écritures (connexions, déverrouillages, départs) apparaîtront ici.</p></div>"#.to_string()
     } else { format!(r#"<ul class="log">{rows}</ul>"#, rows = rows) };
-    let body = format!(r#"<div class="grid">
+    let notice = update.map(|v| format!(r#"<p class="alert" role="status">Mise à jour disponible : version {} (installée : {VERSION}). <a href="/update">Voir et installer</a></p>"#, e(v))).unwrap_or_default();
+    let body = notice + &format!(r#"<div class="grid">
 <div class="card"><div class="card-header"><h2 class="card-title">Domaine actif</h2></div>
 <dl class="props"><dt>Domaine</dt><dd>{domain}</dd><dt>Rôle</dt><dd>{role}</dd></dl></div>
 <a class="kpi" href="/users"><span class="kpi-n">{users} utilisateurs</span><span class="kpi-l">Comptes</span></a>
@@ -695,13 +697,23 @@ pub struct UpdateView<'a> {
     pub current: &'a str,
     pub target: &'a str,
     pub repo: &'a str,
-    pub signing_ready: bool,
+    /// Nombre de clés publiques valides (0 = installation impossible).
+    pub signing_keys: usize,
     pub pubkey_set: bool,
     pub release: &'a Result<ad_core::update::ReleaseInfo, String>,
     pub newer: bool,
+    /// Releases postérieures à la version installée (notes de chaque version intermédiaire).
+    pub newer_releases: &'a [ad_core::update::ReleaseInfo],
+    pub check_hours: u64,
     pub state: &'a ad_core::update::UpdateState,
     pub has_previous: bool,
     pub exe: Option<&'a std::path::Path>,
+}
+
+/// Page de redémarrage : revient seule sur /update (meta refresh, aucun script).
+pub fn restart_page(csrf:&str, message:&str) -> String {
+    layout_at("/update", "Redémarrage en cours", csrf, &format!("<div class=\"card\"><p>{}</p><p><a href=\"/update\">Mise à jour</a></p></div>", e(message)))
+        .replacen("</title>", "</title><meta http-equiv=\"refresh\" content=\"20;url=/update\">", 1)
 }
 
 pub fn update_page(csrf:&str, v:&UpdateView) -> String {
@@ -709,7 +721,8 @@ pub fn update_page(csrf:&str, v:&UpdateView) -> String {
         r#"<form method="post" action="{a}" class="inline"><input type="hidden" name="csrf_token" value="{c}">{cf}<button{cls}>{l}</button></form>"#,
         a=e(action), c=e(csrf), l=e(label), cls=if danger { " class=\"danger\"" } else { "" },
         cf=if confirm { "<label><input type=\"checkbox\" name=\"confirm\" value=\"1\" required> confirmer</label> " } else { "" });
-    let key = if v.signing_ready { "<span class=\"badge ok\">configurée ✓</span>".to_string() }
+    let signing_ready = v.signing_keys > 0;
+    let key = if signing_ready { format!("<span class=\"badge ok\">configurée ✓</span>{}", if v.signing_keys > 1 { format!(" ({} clés : rotation en cours)", v.signing_keys) } else { String::new() }) }
         else if v.pubkey_set { "<span class=\"badge bad\">invalide ✘</span> (32 octets en base64 attendus)".to_string() }
         else { "<span class=\"badge bad\">absente ✘</span> — consultation seule, installation impossible".to_string() };
     let release = match v.release {
@@ -719,8 +732,15 @@ pub fn update_page(csrf:&str, v:&UpdateView) -> String {
             let missing: Vec<&str> = [(r.binary_url.is_none(), r.binary_name.as_str()), (r.manifest_url.is_none(), ad_core::update::MANIFEST_ASSET),
                 (r.signature_url.is_none(), ad_core::update::SIGNATURE_ASSET)].into_iter().filter(|(m, _)| *m).map(|(_, n)| n).collect();
             let assets = if missing.is_empty() { String::new() } else { format!("<p class=\"alert\">Fichiers absents de la release : {}</p>", e(&missing.join(", "))) };
-            let notes = if r.notes.trim().is_empty() { String::new() } else { format!("<details><summary>Notes de version</summary><pre class=\"notes\">{}</pre></details>", e(&r.notes)) };
-            let dl = if v.newer && v.signing_ready && missing.is_empty() { form("/update/download", "Télécharger et vérifier", false, false) } else { String::new() };
+            let notes: String = if v.newer_releases.is_empty() {
+                if r.notes.trim().is_empty() { String::new() } else { format!("<details><summary>Notes de version {}</summary><pre class=\"notes\">{}</pre></details>", e(&r.tag), e(&r.notes)) }
+            } else {
+                v.newer_releases.iter().enumerate().map(|(i, x)| format!("<details{}><summary>Notes de version {} ({})</summary><pre class=\"notes\">{}</pre></details>",
+                    if i == 0 { " open" } else { "" }, e(&x.tag), e(&x.published_at), e(if x.notes.trim().is_empty() { "(aucune note)" } else { &x.notes }))).collect()
+            };
+            let behind = if v.newer_releases.len() > 1 { format!("<p class=\"muted\">{} versions publiées depuis la vôtre ; l'installation passe directement à la plus récente.</p>", v.newer_releases.len()) } else { String::new() };
+            let notes = behind + &notes;
+            let dl = if v.newer && signing_ready && missing.is_empty() { form("/update/download", "Télécharger et vérifier", false, false) } else { String::new() };
             format!(r#"<dl class="props"><dt>Dernière release</dt><dd><a href="{url}" rel="noreferrer">{tag}</a> {status}</dd><dt>Publiée</dt><dd>{date}</dd></dl>{assets}{notes}{dl}"#,
                 url=e(&r.html_url), tag=e(&r.tag), status=status, date=e(&r.published_at), assets=assets, notes=notes, dl=dl)
         }
@@ -741,10 +761,15 @@ pub fn update_page(csrf:&str, v:&UpdateView) -> String {
 <div class="card"><h2>Fonctionnement</h2><ul>
 <li>Seul un binaire dont le manifeste est signé par la clé de release (AD_UPDATE_PUBKEY) et dont l'empreinte SHA-256 correspond est installé.</li>
 <li>Une version inférieure ou égale à la version installée est refusée.</li>
+<li>Après redémarrage, un contrôle de santé (HTTP et HTTPS) confirme l'installation ; en cas d'échec, ou après {max} démarrages sans confirmation, la version précédente est remise automatiquement.</li>
+<li>Vérification automatique des releases : {check}.</li>
+<li>Rotation de clé : AD_UPDATE_PUBKEY accepte plusieurs clés séparées par des virgules.</li>
 <li>Le redémarrage repose sur le gestionnaire de service (WinSW <code>&lt;onfailure action="restart"/&gt;</code>).</li>
 <li>Accès sortant requis : api.github.com et l'hôte de téléchargement des fichiers de release GitHub.</li></ul></div>"#,
         cur=e(v.current), target=e(v.target), exe=e(&v.exe.map(|p| p.display().to_string()).unwrap_or_else(|| "inconnu".into())),
-        repo=e(v.repo), key=key, pending=pending, last=last, release=release, staged=staged, rollback=rollback))
+        repo=e(v.repo), key=key, pending=pending, last=last, release=release, staged=staged, rollback=rollback,
+        max=ad_core::update::MAX_UNCONFIRMED_BOOTS,
+        check=if v.check_hours == 0 { "désactivée (AD_UPDATE_CHECK_HOURS=0)".to_string() } else { format!("toutes les {} h, bandeau sur le tableau de bord des Admin", v.check_hours) }))
 }
 
 pub fn bitlocker_page(csrf:&str, rows:&[ad_core::models::BitlockerKey]) -> String {
@@ -942,7 +967,7 @@ mod tests {
 
     #[test]
     fn dashboard_prints_exact_labels_and_escapes_them() {
-        let html = dashboard_page("t", "d", "Admin", "plus de 20000 (tronqué)", "3", "<n/d>", 90, &[]);
+        let html = dashboard_page("t", "d", "Admin", "plus de 20000 (tronqué)", "3", "<n/d>", 90, &[], None);
         assert!(html.contains("plus de 20000 (tronqué) utilisateurs") && html.contains("&lt;n/d&gt;"));
     }
 
