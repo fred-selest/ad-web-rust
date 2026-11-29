@@ -547,27 +547,55 @@ pub fn domains_page(csrf:&str, domains:&[String], active:&str) -> String {
     layout_at("/domains", "Domaines", csrf, &body)
 }
 
-pub fn security_page(csrf:&str, snapshot:&SecuritySnapshot) -> String {
-    let findings: String = snapshot.findings.iter().map(|f| finding_html(f)).collect();
-    let cls = if snapshot.score >= 80 { "ok" } else if snapshot.score >= 50 { "warn" } else { "bad" };
-    let body=format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Note de sécurité</h2></div>
-<p class="score">{score} / 100</p><span class="meter {cls}" role="img" aria-label="Note de sécurité {score} sur 100"><span style="width:{score}%"></span></span></div>
-<div class="grid">{findings}</div>"#, score=snapshot.score, cls=cls, findings=findings);
-    layout_at("/security", "Sécurité", csrf, &body)
+pub fn security_page(csrf:&str, r:&ad_core::security_audit::SecurityReport, can_fix:bool) -> String {
+    use ad_core::models::Severity;
+    let open: Vec<_> = r.findings.iter().filter(|f| f.open()).collect();
+    let count = |s: Severity| open.iter().filter(|f| f.severity == s).count();
+    let failed: Vec<_> = r.findings.iter().filter(|f| f.error.is_some()).collect();
+    let ok: Vec<_> = r.findings.iter().filter(|f| !f.open() && f.error.is_none()).collect();
+    let head = format!(r#"<div class="card"><div class="gauge">{g}<div><h2>Audit de sécurité du domaine</h2>
+<p class="muted">{n} contrôles · {o} constat(s) ouvert(s) : <strong>{c}</strong> critique(s), <strong>{hi}</strong> élevé(s), <strong>{m}</strong> moyen(s), <strong>{l}</strong> faible(s){nv}.</p>
+<p class="muted">Calculé le {date} (cache 5 min). <a href="/security?refresh=1">Relancer l'audit</a></p></div></div></div>"#,
+        g = gauge_svg(r.score), n = r.findings.len(), o = open.len(), c = count(Severity::Critical), hi = count(Severity::High),
+        m = count(Severity::Medium), l = count(Severity::Low), date = e(&fmt_date(&r.created)),
+        nv = if failed.is_empty() { String::new() } else { format!(", {} non vérifié(s)", failed.len()) });
+    let cards: String = open.iter().map(|f| {
+        let items: String = f.items.iter().map(|it| {
+            let act = match (can_fix, f.fix) {
+                (true, Some(fix)) => format!(r#"<form method="post" action="/security/fix" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="check" value="{id}"><input type="hidden" name="dn" value="{dn}">{cf}<button{cls}>{l}</button></form>"#,
+                    c = e(csrf), id = e(&f.id), dn = e(&it.dn), l = e(fix.label()),
+                    cls = if fix.destructive() { " class=\"danger\"" } else { "" },
+                    cf = if fix.destructive() { "<label><input type=\"checkbox\" name=\"confirm\" value=\"1\" required> confirmer</label>" } else { "" }),
+                _ => String::new(),
+            };
+            let link = if it.dn.to_ascii_uppercase().starts_with("CN=") && !it.dn.eq_ignore_ascii_case(&it.label) {
+                format!("<a href=\"/users/detail?dn={}\">{}</a>", urlencode(&it.dn), e(&it.label))
+            } else { e(&it.label) };
+            format!("<tr><td data-label=\"Objet\">{link}</td><td data-label=\"Détail\">{}</td><td data-label=\"Action\">{act}</td></tr>", e(&it.detail))
+        }).collect();
+        let more = if f.count > f.items.len() { format!("<p class=\"muted\">… et {} autre(s) (liste limitée à {}).</p>", f.count - f.items.len(), f.items.len()) } else { String::new() };
+        let bulk = match (can_fix, f.fix) {
+            (true, Some(fix)) if f.items.len() > 1 => format!(r#"<form method="post" action="/security/fix" class="bulk"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="check" value="{id}"><input type="hidden" name="all" value="1"><label><input type="checkbox" name="confirm" value="1" required> confirmer pour les {n} objets listés</label><button{cls}>{l} — tous</button></form>"#,
+                c = e(csrf), id = e(&f.id), n = f.items.len(), l = e(fix.label()), cls = if fix.destructive() { " class=\"danger\"" } else { "" }),
+            _ => String::new(),
+        };
+        let table = if f.items.is_empty() { String::new() } else {
+            format!(r#"<details{open}><summary>{n} objet(s) concerné(s)</summary><div class="table-wrap"><table><thead><tr><th scope="col">Objet</th><th scope="col">Détail</th><th scope="col">Action</th></tr></thead><tbody>{items}</tbody></table></div>{more}{bulk}</details>"#,
+                open = if f.items.len() <= 10 { " open" } else { "" }, n = f.count) };
+        format!(r#"<div class="card finding" id="{id}"><div class="card-header">{sev}<span class="chip">{cat}</span><h3 class="card-title">{t}</h3><span class="more"><strong>{n}</strong></span></div>
+<p><strong>Risque :</strong> {why}</p><p><strong>Correction :</strong> {rem}</p>{table}</div>"#,
+            id = e(&f.id), sev = sev_badge(f.severity), cat = e(&f.category), t = e(&f.title), n = f.count, why = e(&f.why), rem = e(&f.remediation))
+    }).collect();
+    let failed_html = if failed.is_empty() { String::new() } else {
+        format!(r#"<div class="card"><h2>Contrôles non vérifiés</h2><ul>{}</ul><p class="muted">Ces contrôles n'ont pas pu s'exécuter : ils ne sont pas comptés comme conformes.</p></div>"#,
+            failed.iter().map(|f| format!("<li><strong>{}</strong> : {}</li>", e(&f.title), e(f.error.as_deref().unwrap_or("")))).collect::<String>()) };
+    let ok_html = if ok.is_empty() { String::new() } else {
+        format!(r#"<details class="card"><summary>{} contrôle(s) conforme(s)</summary><ul class="todo">{}</ul></details>"#, ok.len(),
+            ok.iter().map(|f| format!("<li><span class=\"n ok\">✓</span>{} <span class=\"chip\">{}</span></li>", e(&f.title), e(&f.category))).collect::<String>()) };
+    let fixes = if can_fix { "" } else { r#"<p class="muted">Les corrections en un clic sont réservées au rôle Admin.</p>"# };
+    layout_at("/security", "Sécurité", csrf, &format!("{head}{fixes}{cards}{failed_html}{ok_html}"))
 }
 
-fn finding_html(f:&Finding)->String {
-    let sev = format!("{:?}", f.severity).to_ascii_lowercase();
-    let (cls, sym) = match sev.as_str() {
-        "critical" => ("bad", "✘"),
-        "high" => ("warn", "▲"),
-        "medium" => ("warn", "◆"),
-        _ => ("off", "·"),
-    };
-    format!(r#"<div class="card"><div class="card-header"><span class="badge {cls}">{sym} {sev}</span><h3 class="card-title">{title}</h3></div>
-<p><strong>Pourquoi :</strong> {why}</p><p><strong>Action :</strong> {action}</p></div>"#,
-        cls=cls, sym=sym, sev=e(&sev), title=e(&f.title), why=e(&f.why), action=e(&f.action))
-}
 
 pub fn m365_page(csrf:&str, licenses:&str, mailboxes:&str, note:&str, upn:&str, org:&str)->String {
     layout_at("/m365", "Microsoft 365", csrf, &format!(r#"<div class="card"><p class="muted">{note}</p></div>
@@ -782,7 +810,7 @@ pub fn password_reset_done_page(csrf:&str, sam:&str, generated:Option<&str>, mus
 fn sev_badge(s: ad_core::models::Severity) -> &'static str {
     use ad_core::models::Severity::*;
     match s { Critical => "<span class=\"badge bad\">critique</span>", High => "<span class=\"badge off\">élevée</span>",
-              Medium => "<span class=\"badge warn\">moyenne</span>", Low => "<span class=\"badge ok\">faible</span>" }
+              Medium => "<span class=\"badge warn\">moyenne</span>", Low => "<span class=\"badge off\">faible</span>" }
 }
 
 pub fn password_audit_page(csrf:&str, history:&[ad_core::password_audit::AuditReport], can_run:bool) -> String {

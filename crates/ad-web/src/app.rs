@@ -49,6 +49,8 @@ pub struct AppState {
     /// Statistiques de comptes par domaine (5 min) : le tableau de bord ne relance pas ~15 recherches à chaque affichage.
     /// Avancement du téléchargement de mise à jour en cours (barre de progression de /update).
     pub update_progress: Arc<std::sync::Mutex<crate::updater::UpdateProgress>>,
+    /// Rapport d'audit de sécurité par domaine (5 min) : ~25 recherches LDAP, partagées avec le tableau de bord.
+    pub security_cache: Arc<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, ad_core::security_audit::SecurityReport)>>>,
     pub stats_cache: Arc<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, ad_core::models::AccountStats)>>>,
     /// Démarrage du processus (durée de fonctionnement affichée par le diagnostic).
     pub started: std::time::Instant,
@@ -819,6 +821,7 @@ pub fn router(state: AppState) -> Router {
         .route("/history/revert", post(history_revert))
         .route("/update", get(update_page))
         .route("/diagnostic", get(diagnostic_page))
+        .route("/security/fix", post(security_fix))
         .route("/theme", post(theme_set))
         .route("/reports/accounts", get(account_reports))
         .route("/favorites/toggle", post(favorite_toggle))
@@ -1085,8 +1088,10 @@ async fn dashboard(State(st): State<AppState>, headers: header::HeaderMap) -> Re
     let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
     let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
     let stats = account_stats_cached(&st, &ctx).await;
-    let (dir, c2) = (st.directory.clone(), ctx.clone());
-    let score = run_blocking(move || dir.security_snapshot(&c2)).await.ok().map(|s| s.score);
+    let score = match security_report_cached(&st, &ctx, false).await {
+        Ok(r) => Some(r.score),
+        Err(_) => { let (dir, c2) = (st.directory.clone(), ctx.clone()); run_blocking(move || dir.security_snapshot(&c2)).await.ok().map(|s| s.score) }
+    };
     let audit = st.audit.tail(8).unwrap_or_default();
     let admin = ctx.role.allows(Permission::ViewSecurity);
     if st.config.history_auto_daily && ctx.role.allows(Permission::ViewHistory)
@@ -1577,14 +1582,89 @@ async fn domain_connect(State(st): State<AppState>, headers: header::HeaderMap,
     redirect("/dashboard")
 }
 
-async fn security_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+async fn security_page(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
     let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
     let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c)=>c, Err(r)=>return r };
-    let dir=st.directory.clone();
-    match run_blocking(move || dir.security_snapshot(&ctx)).await {
-        Ok(s)=>html(StatusCode::OK,h::security_page(&session.csrf,&s)),
-        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
+    match security_report_cached(&st, &ctx, q.get("refresh").is_some_and(|v| v == "1")).await {
+        Ok(r) => html(StatusCode::OK, h::security_page(&session.csrf, &r, ctx.role.allows(Permission::FixSecurity))),
+        Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e),
     }
+}
+
+/// Rapport d'audit de sécurité avec cache de 5 minutes par domaine (`fresh` force le recalcul).
+async fn security_report_cached(st: &AppState, ctx: &AuthContext, fresh: bool) -> std::result::Result<ad_core::security_audit::SecurityReport, String> {
+    let key = ctx.domain.to_ascii_lowercase();
+    if !fresh {
+        if let Some((at, r)) = st.security_cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+            if at.elapsed() < std::time::Duration::from_secs(300) { return Ok(r); }
+        }
+    }
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    let findings = run_blocking(move || dir.security_audit(&c2)).await.map_err(|e| e.to_string())?;
+    let r = ad_core::security_audit::SecurityReport::new(findings);
+    if let Ok(mut c) = st.security_cache.lock() { c.insert(key, (std::time::Instant::now(), r.clone())); }
+    Ok(r)
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SecurityFixForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub check: String,
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub all: String,
+    #[serde(default)] pub confirm: String,
+}
+
+/// Correction d'un constat de l'audit : le constat est recalculé (jamais le cache) et l'objet visé doit
+/// encore y figurer ; « tous » ne vise que les objets listés par ce nouveau calcul.
+async fn security_fix(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<SecurityFixForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "security_fix") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "security_fix", Permission::FixSecurity) { return r; }
+    let report = match security_report_cached(&st, &w.ctx, true).await {
+        Ok(r) => r, Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e),
+    };
+    let Some(finding) = report.find(&f.check).cloned() else {
+        return page(StatusCode::NOT_FOUND, &w.session.csrf, "Introuvable", "Contrôle inconnu.");
+    };
+    let Some(fix) = finding.fix else {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Ce constat n'a pas de correction automatique.");
+    };
+    let all = f.all == "1";
+    let targets: Vec<ad_core::security_audit::SecItem> = if all {
+        if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+        finding.items.clone()
+    } else {
+        if fix.destructive() { if let Err(r) = require_confirm(&w, &f.confirm) { return r; } }
+        match finding.items.iter().find(|i| i.dn.eq_ignore_ascii_case(&f.dn)) {
+            Some(i) => vec![i.clone()],
+            None => {
+                audit_result(&st, "security_fix_denied_target", &w.session.username, &w.ctx.domain, &format!("{} : {}", f.check, f.dn));
+                return page(StatusCode::CONFLICT, &w.session.csrf, "Refusé", "Cet objet ne figure plus dans le constat (déjà corrigé ?).");
+            }
+        }
+    };
+    if targets.is_empty() { return redirect("/security"); }
+    let summary = format!("{} [{}] : {} objet(s)", finding.title, fix.label(), targets.len());
+    if let Err(r) = audit_required(&st, &w.session.csrf, "security_fix_attempt", &w.session.username, &w.ctx.domain, &summary) { return r; }
+    let (mut ok, mut failed) = (0usize, Vec::new());
+    for t in &targets {
+        let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), t.dn.clone());
+        match run_blocking(move || dir.security_fix(&c2, fix, &dn)).await {
+            Ok(()) => { ok += 1; audit_net(&st, "security_fix_ok", &w.session.username, &w.ctx.domain, &format!("{} : {}", f.check, t.dn), None, Some(true)); }
+            Err(e) => {
+                audit_net(&st, "security_fix_fail", &w.session.username, &w.ctx.domain, &format!("{} : {} : {e}", f.check, t.dn), None, Some(false));
+                failed.push(format!("{} ({e})", t.label));
+            }
+        }
+    }
+    if let Ok(mut c) = st.security_cache.lock() { c.remove(&w.ctx.domain.to_ascii_lowercase()); }
+    if let Ok(mut c) = st.stats_cache.lock() { c.remove(&w.ctx.domain.to_ascii_lowercase()); }
+    if failed.is_empty() {
+        note_action("ok", &format!("{} : {ok} objet(s) corrigé(s).", fix.label()));
+    } else {
+        note_action("warn", &format!("{} : {ok} corrigé(s), {} échec(s) : {}", fix.label(), failed.len(), failed.join(", ")));
+    }
+    redirect(&format!("/security#{}", f.check))
 }
 
 /// Page `/setup/https` : assistant HTTPS en 3 étapes (générer CSR → importer cert → activer).
@@ -3391,6 +3471,7 @@ mod tests {
             favorites: Arc::new(ad_core::favorites::FavoriteStore::new(dir).unwrap()),
             stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             update_progress: Arc::new(std::sync::Mutex::new(Default::default())),
+            security_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             started: std::time::Instant::now(),
         };
         (state, mock)
@@ -4951,6 +5032,47 @@ mod tests {
         assert!(csv.trim_start_matches('\u{feff}').starts_with("dn,compte,nom") && csv.contains("mmartin"));
         assert_eq!(status(&app, "/reports/accounts?kind=bidon", &reader).await, StatusCode::BAD_REQUEST);
         assert_eq!(status(&app, "/reports/accounts?kind=inactive&days=0", &reader).await, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn security_audit_page_and_server_side_checked_fixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(status(&app, "/security", &operator).await, StatusCode::FORBIDDEN);
+        let (code, page) = get_body(&app, "/security", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(page.contains("Tout utilisateur peut joindre 10 machine(s)") && page.contains("Passer le quota à 0"));
+        assert!(page.contains("Contrôles non vérifiés") && page.contains("LAPS"), "contrôle en échec jamais compté conforme");
+        // Correction simple : l'objet doit figurer dans le constat recalculé.
+        let base = "DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/security/fix", &operator, &[("check", "machine_quota"), ("dn", base)], None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "machine_quota"), ("dn", "OU=Autre,DC=selest,DC=local")], None).await.status(), StatusCode::CONFLICT);
+        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "inconnu"), ("dn", base)], None).await.status(), StatusCode::NOT_FOUND);
+        let r = post(&app, &st, "/security/fix", &admin, &[("check", "machine_quota"), ("dn", base)], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let (_, page) = get_body(&app, "/security", &admin).await;
+        assert!(page.contains("Passer le quota à 0 : 1 objet(s) corrigé(s).") && !page.contains("joindre 10 machine(s)"), "message puis constat refermé (cache invalidé)");
+        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "machine_quota"), ("dn", base)], None).await.status(), StatusCode::CONFLICT, "plus rien à corriger");
+        // Correction destructive : confirmation exigée, puis correction de masse.
+        for name in ["Vide-A", "Vide-B"] {
+            post(&app, &st, "/groups/create", &admin, &[("name", name), ("ou", "CN=Users,DC=selest,DC=local")], None).await;
+        }
+        let ga = "CN=Vide-A,CN=Users,DC=selest,DC=local";
+        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "empty_groups"), ("dn", ga)], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "empty_groups"), ("all", "1")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "empty_groups"), ("all", "1"), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        let groups = st.directory.list_groups(&ctx_of(&st, &admin), 50).unwrap();
+        assert!(groups.iter().all(|g| !g.name.starts_with("Vide-")) && groups.iter().any(|g| g.name == "Domain Admins"), "groupes privilégiés jamais supprimés");
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(log.contains("security_fix_attempt") && log.contains("security_fix_ok") && log.contains("security_fix_denied_target"));
+        // Le tableau de bord reprend la note de cet audit.
+        let report = st.security_cache.lock().unwrap().get("selest.local").map(|x| x.1.score);
+        let (_, dash) = get_body(&app, "/dashboard", &admin).await;
+        let score = st.security_cache.lock().unwrap().get("selest.local").map(|x| x.1.score).or(report).unwrap();
+        assert!(dash.contains(&format!("Note de sécurité {score} sur 100")));
     }
 
     #[tokio::test]

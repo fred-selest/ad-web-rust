@@ -26,12 +26,12 @@ h1{font-size:24px;line-height:1.25;margin:0}h2{font-size:17px;margin:0 0 12px}h3
 /* ---- Coque : barre latérale + colonne principale. ---- */
 .shell{display:grid;grid-template-columns:var(--side-w) 1fr;min-height:100vh;background:linear-gradient(to right,var(--side) var(--side-w),transparent var(--side-w))}
 .sidebar{background:var(--side);color:var(--side-fg);position:sticky;top:0;height:100vh;overflow-y:auto;display:flex;flex-direction:column;padding:0 0 var(--sp-md)}
-.brand{display:flex;align-items:center;gap:10px;padding:18px 20px;color:#fff;text-decoration:none;font-weight:700;font-size:17px;border-bottom:1px solid #ffffff14}
+.brand{display:flex;align-items:center;gap:10px;padding:14px 20px;color:#fff;text-decoration:none;font-weight:700;font-size:17px;border-bottom:1px solid #ffffff14}
 .brand-mark{display:grid;place-items:center;width:32px;height:32px;border-radius:8px;background:var(--primary);font-size:15px}
 .brand small{display:block;font-weight:400;font-size:12px;color:var(--side-muted)}
-.nav-group{padding:var(--sp-md) 12px 0}
+.nav-group{padding:12px 12px 0}
 .nav-title{display:block;padding:0 10px 6px;color:var(--side-muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em;font-weight:700}
-.sidebar nav a{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:7px;color:var(--side-fg);text-decoration:none;font-size:14px}
+.sidebar nav a{display:flex;align-items:center;gap:10px;padding:5px 10px;border-radius:7px;color:var(--side-fg);text-decoration:none;font-size:14px}
 .sidebar nav a:hover{background:#ffffff12;color:#fff}
 .sidebar nav a[aria-current="page"]{background:var(--side-active-bg);color:var(--side-active);font-weight:600}
 .nav-ico{width:20px;text-align:center;font-size:15px;line-height:1}
@@ -112,6 +112,12 @@ details.card[open]>summary{margin-bottom:var(--sp-sm)}
 .quick{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:var(--sp-sm)}
 .quick a{display:flex;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;text-decoration:none;color:var(--fg);font-size:14px;background:var(--card)}
 .quick a:hover{border-color:var(--primary);background:var(--primary-soft)}
+
+/* ---- Audit de sécurité. ---- */
+.finding .card-header{align-items:center}
+.finding details{margin-top:var(--sp-sm)}
+.finding summary{cursor:pointer;font-weight:600;margin-bottom:var(--sp-sm)}
+form.bulk{display:flex;align-items:center;gap:var(--sp-sm);flex-wrap:wrap;margin-top:var(--sp-sm)}
 
 /* ---- Barre de progression (mise à jour). ---- */
 progress.upd{width:100%;height:14px;accent-color:var(--primary);border-radius:7px;overflow:hidden;appearance:none;-webkit-appearance:none;background:var(--chart-track);border:0}

@@ -231,6 +231,7 @@ async fn main() -> anyhow::Result<()> {
         favorites: Arc::new(ad_core::favorites::FavoriteStore::new(&config.data_dir)?),
         stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         update_progress: Arc::new(std::sync::Mutex::new(Default::default())),
+        security_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         started: std::time::Instant::now(),
     };
     // Suite d'une mise à jour : compteur de démarrages, retour automatique si la nouvelle version ne tient pas.

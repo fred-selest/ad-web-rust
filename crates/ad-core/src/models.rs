@@ -304,6 +304,8 @@ pub enum Permission {
     ManageUpdates,
     /// Liens, état et héritage des GPO : Admin.
     ManageGpo,
+    /// Corrections proposées par l'audit de sécurité : Admin.
+    FixSecurity,
 }
 
 impl Permission {
@@ -314,7 +316,7 @@ impl Permission {
             Permission::ViewAudit | Permission::ViewSecurity | Permission::ViewM365
             | Permission::ViewReports | Permission::ApiDeleted | Permission::ApiShares
             | Permission::ViewLaps | Permission::ViewBitlocker | Permission::DirectoryDelete | Permission::ManageOu
-            | Permission::ViewHistory | Permission::RevertChanges | Permission::ManageUpdates | Permission::ManageGpo => Role::Admin,
+            | Permission::ViewHistory | Permission::RevertChanges | Permission::ManageUpdates | Permission::ManageGpo | Permission::FixSecurity => Role::Admin,
         }
     }
 }

@@ -1243,6 +1243,253 @@ impl Directory for LdapDirectory {
         Ok(policy)
     }
 
+    fn security_audit(&self, ctx: &AuthContext) -> Result<Vec<crate::security_audit::SecFinding>> {
+        use crate::security_audit::{obsolete_os, rid, sid_rid, uac as U, Fix, SecFinding, SecItem};
+        use Severity::*;
+        let now = chrono::Utc::now().timestamp();
+        let days_ago = |d: i64| unix_to_filetime(now - d * 86_400);
+        let p = USERS_BASE_FILTER;
+        let active = format!("(!{DISABLED})");
+        let bit = |b: u32| format!("(userAccountControl:1.2.840.113556.1.4.803:={b})");
+        let not_dc = format!("(!{})", bit(U::SERVER_TRUST_ACCOUNT));
+        // Objets d'un filtre : (éléments listés, total exact).
+        let query = |filter: &str, computer: bool| -> Result<(Vec<SecItem>, usize)> {
+            let mut items = Vec::new();
+            let (n, _) = self.scan_paged(ctx, &ctx.base_dn, Scope::Subtree, filter,
+                &["sAMAccountName", "displayName", "cn", "operatingSystem", "lastLogonTimestamp"], MAX_SCAN, |i, e| {
+                    if i < crate::security_audit::MAX_ITEMS {
+                        let e = SearchEntry::construct(e);
+                        let label = if computer { attr(&e, "cn") } else {
+                            let d = attr(&e, "displayName"); let s = attr(&e, "sAMAccountName");
+                            if d.is_empty() { s } else { format!("{d} ({s})") } };
+                        let detail = if computer { attr(&e, "operatingSystem") } else {
+                            crate::models::filetime_to_iso(&attr(&e, "lastLogonTimestamp")).map(|d| format!("dernière connexion {}", &d[..10])).unwrap_or_default() };
+                        items.push(SecItem { dn: e.dn.clone(), label, detail });
+                    }
+                })?;
+            Ok((items, n))
+        };
+        let mut out: Vec<SecFinding> = Vec::new();
+        // Contrôle à partir d'un filtre ; une erreur LDAP devient « non vérifié » au lieu d'interrompre l'audit.
+        #[allow(clippy::too_many_arguments)]
+        let mut check = |out: &mut Vec<SecFinding>, id: &str, cat: &str, title: &str, sev: Severity, filter: String, computer: bool,
+                         why: &str, fix_txt: &str, fix: Option<Fix>| {
+            match query(&filter, computer) {
+                Ok((items, n)) => out.push(SecFinding::new(id, cat, title, sev, items, n, why, fix_txt, fix)),
+                Err(e) => out.push(SecFinding::failed(id, cat, title, sev, &e.to_string())),
+            }
+        };
+
+        // ---- Groupes sensibles par RID (indépendant de la langue).
+        let mut priv_groups: Vec<(u32, String, usize)> = Vec::new();
+        let groups = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            "(&(objectClass=group)(isCriticalSystemObject=TRUE))", &["objectSid", "member", "cn"], 500).unwrap_or_default();
+        for g in &groups {
+            let sid = g.bin_attrs.get("objectSid").and_then(|v| v.first()).cloned()
+                .or_else(|| g.attrs.get("objectSid").and_then(|v| v.first()).map(|s| s.as_bytes().to_vec())).unwrap_or_default();
+            if let Some(r) = sid_rid(&sid) {
+                priv_groups.push((r, g.dn.clone(), g.attrs.get("member").map(|m| m.len()).unwrap_or(0)));
+            }
+        }
+        let dn_of = |r: u32| priv_groups.iter().find(|g| g.0 == r).map(|g| g.1.clone());
+        let chain = |dn: &str| format!("(memberOf:1.2.840.113556.1.4.1941:={})", escape_ldap_filter(dn));
+        if let Some(da) = dn_of(rid::DOMAIN_ADMINS) {
+            match query(&format!("(&{p}{})", chain(&da)), false) {
+                Ok((items, n)) => {
+                    let sev = if n > 5 { High } else { Low };
+                    let shown = if n > 5 { n } else { 0 };
+                    out.push(SecFinding::new("domain_admins", "Privilèges", &format!("{n} membre(s) effectif(s) de Domain Admins"), sev,
+                        if shown > 0 { items } else { Vec::new() }, shown,
+                        "Chaque administrateur du domaine est une cible prioritaire : au-delà de 5, la surface d'attaque devient difficile à maîtriser.",
+                        "Retirer les comptes non indispensables, utiliser des comptes d'administration dédiés et la délégation par OU.", None));
+                }
+                Err(e) => out.push(SecFinding::failed("domain_admins", "Privilèges", "Membres de Domain Admins", High, &e.to_string())),
+            }
+        }
+        for (r, id, title, sev) in [(rid::SCHEMA_ADMINS, "schema_admins", "Schema Admins peuplé", Medium),
+                                    (rid::ENTERPRISE_ADMINS, "enterprise_admins", "Enterprise Admins peuplé", Medium),
+                                    (rid::ACCOUNT_OPERATORS, "account_operators", "Opérateurs de compte peuplé", Medium),
+                                    (rid::SERVER_OPERATORS, "server_operators", "Opérateurs de serveur peuplé", Medium),
+                                    (rid::PRINT_OPERATORS, "print_operators", "Opérateurs d'impression peuplé", Low),
+                                    (rid::BACKUP_OPERATORS, "backup_operators", "Opérateurs de sauvegarde peuplé", Medium)] {
+            if let Some(dn) = dn_of(r) {
+                check(&mut out, id, "Privilèges", title, sev, format!("(&(|(objectClass=user)(objectClass=group))(memberOf={}))", escape_ldap_filter(&dn)), false,
+                    "Ces groupes donnent un accès de niveau domaine (contrôleurs de domaine, schéma, sauvegardes) : ils devraient rester vides hors intervention.",
+                    "Vider le groupe et n'y ajouter un compte que le temps d'une intervention.", None);
+            }
+        }
+        if let Some((_, dn, n)) = priv_groups.iter().find(|g| g.0 == rid::PROTECTED_USERS) {
+            let empty = *n == 0;
+            out.push(SecFinding::new("protected_users", "Privilèges", "Groupe Protected Users vide", High,
+                if empty { vec![SecItem { dn: dn.clone(), label: "Protected Users".into(), detail: String::new() }] } else { Vec::new() },
+                usize::from(empty),
+                "Protected Users interdit NTLM, la délégation et le cache d'identifiants pour ses membres : protection gratuite des comptes d'administration.",
+                "Y ajouter les comptes d'administration (après test : plus de NTLM ni de délégation pour eux).", None));
+        }
+        let priv_rids = [rid::DOMAIN_ADMINS, rid::SCHEMA_ADMINS, rid::ENTERPRISE_ADMINS, rid::ADMINISTRATORS,
+                         rid::ACCOUNT_OPERATORS, rid::SERVER_OPERATORS, rid::PRINT_OPERATORS, rid::BACKUP_OPERATORS];
+        let in_priv: String = priv_groups.iter().filter(|g| priv_rids.contains(&g.0)).map(|g| chain(&g.1)).collect();
+        if !in_priv.is_empty() {
+            check(&mut out, "orphan_admincount", "Privilèges", "adminCount=1 sans appartenance privilégiée", Low,
+                format!("(&{p}(adminCount=1)(!(sAMAccountName=krbtgt))(!(|{in_priv})))"), false,
+                "Ces comptes ont été privilégiés : AdminSDHolder a figé leurs droits et coupé l'héritage, même après leur retrait.",
+                "Remettre adminCount à 0 et réactiver l'héritage des autorisations (onglet Sécurité › Avancé).", None);
+        }
+
+        // ---- Kerberos et délégation.
+        check(&mut out, "unconstrained_delegation", "Kerberos", "Délégation sans contrainte (hors contrôleurs de domaine)", High,
+            format!("(&(objectClass=user){}{not_dc}{active})", bit(U::TRUSTED_FOR_DELEGATION)), false,
+            "Un service à délégation sans contrainte reçoit le TGT de chaque utilisateur qui s'y connecte : sa compromission vaut celle des administrateurs.",
+            "Retirer la délégation ou la remplacer par une délégation contrainte (KCD) ou basée sur les ressources.", Some(Fix::ClearUac(U::TRUSTED_FOR_DELEGATION)));
+        check(&mut out, "no_preauth", "Kerberos", "Pré-authentification Kerberos désactivée (AS-REP roasting)", High,
+            format!("(&{p}{active}{})", bit(U::DONT_REQ_PREAUTH)), false,
+            "N'importe qui peut obtenir une réponse chiffrée avec le mot de passe de ces comptes et la casser hors ligne.",
+            "Exiger la pré-authentification Kerberos.", Some(Fix::ClearUac(U::DONT_REQ_PREAUTH)));
+        check(&mut out, "des_only", "Kerberos", "Chiffrement DES uniquement", Medium,
+            format!("(&(objectClass=user){active}{})", bit(U::USE_DES_KEY_ONLY)), false,
+            "DES est cassable en quelques heures ; il est désactivé par défaut depuis Windows 7 / 2008 R2.",
+            "Retirer l'option et laisser AES.", Some(Fix::ClearUac(U::USE_DES_KEY_ONLY)));
+        check(&mut out, "kerberoastable_admin", "Kerberos", "Compte privilégié avec SPN (Kerberoasting)", Critical,
+            format!("(&{p}{active}(adminCount=1)(servicePrincipalName=*)(!(sAMAccountName=krbtgt)))"), false,
+            "Tout utilisateur du domaine peut demander un ticket de service et casser hors ligne le mot de passe de ce compte privilégié.",
+            "Retirer le SPN ou remplacer le compte par un gMSA ; à défaut, mot de passe de 25 caractères aléatoires.", None);
+        check(&mut out, "krbtgt_old", "Kerberos", "Mot de passe krbtgt de plus de 180 jours", High,
+            format!("(&(sAMAccountName=krbtgt)(pwdLastSet<={}))", days_ago(180)), false,
+            "Un hash krbtgt volé permet de forger des tickets d'or tant que ce mot de passe n'a pas été changé deux fois.",
+            "Renouveler le mot de passe krbtgt deux fois (script New-KrbtgtKeys), à 10 h d'intervalle au moins.", None);
+
+        // ---- Mots de passe.
+        check(&mut out, "passwd_notreqd", "Mots de passe", "Mot de passe non requis (PASSWD_NOTREQD)", Critical,
+            format!("(&{p}{active}{})", bit(U::PASSWD_NOTREQD)), false,
+            "Ces comptes peuvent avoir un mot de passe vide malgré la stratégie du domaine.",
+            "Exiger un mot de passe puis le réinitialiser.", Some(Fix::ClearUac(U::PASSWD_NOTREQD)));
+        check(&mut out, "reversible", "Mots de passe", "Chiffrement réversible autorisé", Critical,
+            format!("(&{p}{active}{})", bit(U::ENCRYPTED_TEXT_PWD_ALLOWED)), false,
+            "Le mot de passe est stocké de façon récupérable en clair par quiconque lit la base AD.",
+            "Interdire le chiffrement réversible puis faire changer le mot de passe.", Some(Fix::ClearUac(U::ENCRYPTED_TEXT_PWD_ALLOWED)));
+        check(&mut out, "admin_pwd_never_expires", "Mots de passe", "Compte privilégié dont le mot de passe n'expire jamais", Critical,
+            format!("(&{p}{active}(adminCount=1){})", bit(U::DONT_EXPIRE_PASSWORD)), false,
+            "Un mot de passe d'administration volé reste valable indéfiniment.",
+            "Activer l'expiration ou placer ces comptes sous une stratégie affinée (PSO).", Some(Fix::ClearUac(U::DONT_EXPIRE_PASSWORD)));
+        check(&mut out, "pwd_never_expires", "Mots de passe", "Mot de passe qui n'expire jamais", Medium,
+            format!("(&{p}{active}(!(adminCount=1)){})", bit(U::DONT_EXPIRE_PASSWORD)), false,
+            "Un mot de passe divulgué reste utilisable sans limite de temps.",
+            "Activer l'expiration ; pour les comptes de service, préférer un gMSA.", Some(Fix::ClearUac(U::DONT_EXPIRE_PASSWORD)));
+        match self.password_policy(ctx) {
+            Ok(pol) => {
+                let issues = pol.findings();
+                let n = issues.len();
+                out.push(SecFinding::new("password_policy", "Mots de passe", "Stratégie de mot de passe du domaine insuffisante", Medium,
+                    issues.into_iter().map(|t| SecItem { dn: ctx.base_dn.clone(), label: t, detail: String::new() }).collect(), n,
+                    "La stratégie par défaut s'applique à tous les comptes sans PSO.",
+                    "Longueur minimale 12, complexité, verrouillage après 5 à 10 essais (GPO Default Domain Policy).", None));
+            }
+            Err(e) => out.push(SecFinding::failed("password_policy", "Mots de passe", "Stratégie de mot de passe du domaine", Medium, &e.to_string())),
+        }
+
+        // ---- Comptes.
+        check(&mut out, "inactive_users", "Comptes", "Comptes actifs inutilisés depuis 90 jours", Medium,
+            format!("(&{p}{active}(lastLogonTimestamp<={}))", days_ago(90)), false,
+            "Un compte oublié n'est surveillé par personne : c'est une porte d'entrée discrète.",
+            "Désactiver les comptes qui ne sont plus utilisés (restaurables à tout moment).", Some(Fix::DisableAccount));
+        let created_before = (chrono::Utc::now() - chrono::Duration::days(30)).format("%Y%m%d%H%M%S.0Z").to_string();
+        check(&mut out, "never_logged", "Comptes", "Comptes actifs créés il y a plus de 30 jours et jamais utilisés", Low,
+            format!("(&{p}{active}(!(lastLogonTimestamp=*))(whenCreated<={created_before}))"), false,
+            "Souvent des comptes créés « au cas où », avec un mot de passe initial connu de plusieurs personnes.",
+            "Désactiver ou supprimer ces comptes.", Some(Fix::DisableAccount));
+        check(&mut out, "no_manager", "Comptes", "Comptes actifs sans responsable (manager)", Low,
+            format!("(&{p}{active}(!(manager=*))(!(adminCount=1)))"), false,
+            "Sans responsable, personne ne valide les départs ni les droits de ces comptes.",
+            "Renseigner l'attribut Manager (onglet Organisation) lors de la création des comptes.", None);
+        let guests: Vec<SecItem> = self.search_entries(ctx, &ctx.base_dn, Scope::Subtree,
+            &format!("(&{p}(isCriticalSystemObject=TRUE){active})"), &["objectSid", "sAMAccountName"], 50).unwrap_or_default()
+            .into_iter().filter(|e| e.bin_attrs.get("objectSid").and_then(|v| v.first()).and_then(|s| sid_rid(s)) == Some(rid::GUEST))
+            .map(|e| SecItem { label: attr(&e, "sAMAccountName"), dn: e.dn, detail: String::new() }).collect();
+        let n = guests.len();
+        out.push(SecFinding::new("guest_enabled", "Comptes", "Compte Invité activé", High, guests, n,
+            "Le compte Invité permet un accès sans identité nominative.", "Désactiver le compte Invité.", Some(Fix::DisableAccount)));
+
+        // ---- Groupes.
+        check(&mut out, "empty_groups", "Groupes", "Groupes de sécurité vides", Low,
+            "(&(objectClass=group)(groupType:1.2.840.113556.1.4.803:=2147483648)(!(member=*))(!(isCriticalSystemObject=TRUE)))".into(), false,
+            "Des groupes inutilisés encombrent l'annuaire et peuvent recevoir des droits sans que personne ne s'en aperçoive.",
+            "Supprimer les groupes devenus inutiles (restaurables depuis la corbeille AD si elle est activée).", Some(Fix::DeleteEmptyGroup));
+
+        // ---- Postes et serveurs.
+        let computers = format!("(&(objectCategory=computer){active}{not_dc}");
+        check(&mut out, "inactive_computers", "Postes", "Ordinateurs inutilisés depuis 90 jours", Medium,
+            format!("{computers}(lastLogonTimestamp<={}))", days_ago(90)), true,
+            "Un compte ordinateur abandonné garde un mot de passe valide et peut être réutilisé.",
+            "Désactiver puis supprimer les postes disparus du parc.", Some(Fix::DisableComputer));
+        match query(&format!("{computers}(operatingSystem=*))"), true) {
+            Ok((items, _)) => {
+                let old: Vec<SecItem> = items.into_iter().filter(|i| obsolete_os(&i.detail)).collect();
+                let n = old.len();
+                out.push(SecFinding::new("obsolete_os", "Postes", "Systèmes sans support éditeur", High, old, n,
+                    "Plus aucun correctif de sécurité n'est publié pour ces systèmes.", "Migrer ou isoler ces machines.", None));
+            }
+            Err(e) => out.push(SecFinding::failed("obsolete_os", "Postes", "Systèmes sans support éditeur", High, &e.to_string())),
+        }
+        check(&mut out, "laps_missing", "Postes", "Ordinateurs sans mot de passe LAPS", Medium,
+            format!("{computers}(!(ms-LAPS-PasswordExpirationTime=*))(!(ms-Mcs-AdmPwdExpirationTime=*)))"), true,
+            "Sans LAPS, le mot de passe administrateur local est souvent identique sur tous les postes : un poste compromis les ouvre tous.",
+            "Déployer Windows LAPS par GPO sur les OU de postes et de serveurs.", None);
+
+        // ---- Domaine.
+        match self.search_entries(ctx, &ctx.base_dn, Scope::Base, "(objectClass=*)", &["ms-DS-MachineAccountQuota"], 1) {
+            Ok(v) => {
+                let quota: i64 = v.first().map(|e| attr(e, "ms-DS-MachineAccountQuota")).and_then(|q| q.trim().parse().ok()).unwrap_or(0);
+                let open = quota > 0;
+                out.push(SecFinding::new("machine_quota", "Domaine", &format!("Tout utilisateur peut joindre {quota} machine(s) au domaine"), Medium,
+                    if open { vec![SecItem { dn: ctx.base_dn.clone(), label: format!("ms-DS-MachineAccountQuota = {quota}"), detail: String::new() }] } else { Vec::new() },
+                    usize::from(open),
+                    "Un compte ordinaire peut créer des comptes ordinateurs, base de plusieurs attaques (RBCD, relais).",
+                    "Passer le quota à 0 et déléguer la jonction au domaine à un groupe dédié.", Some(Fix::MachineQuotaZero)));
+            }
+            Err(e) => out.push(SecFinding::failed("machine_quota", "Domaine", "Quota de jonction des machines", Medium, &e.to_string())),
+        }
+        Ok(out)
+    }
+
+    fn security_fix(&self, ctx: &AuthContext, fix: crate::security_audit::Fix, dn: &str) -> Result<()> {
+        use crate::security_audit::{uac as U, Fix};
+        if !dn_within(dn, &ctx.base_dn) { return Err(AdError::Directory("objet hors du domaine actif".into())); }
+        match fix {
+            Fix::ClearUac(mask) => {
+                let e = self.search_entries(ctx, dn, Scope::Base, "(objectClass=user)", &["userAccountControl"], 1)?
+                    .into_iter().next().ok_or_else(|| AdError::NotFound(dn.into()))?;
+                let v: u32 = attr(&e, "userAccountControl").trim().parse()
+                    .map_err(|_| AdError::Directory("userAccountControl illisible, abandon".into()))?;
+                if v & (U::SERVER_TRUST_ACCOUNT | U::PARTIAL_SECRETS_ACCOUNT) != 0 {
+                    return Err(AdError::Directory("cible refusée : contrôleur de domaine".into()));
+                }
+                if v & mask == 0 { return Ok(()); }
+                let new = (v & !mask).to_string();
+                let shared = self.conn(&ctx.id)?;
+                let mut conn = Self::lock_conn(&shared)?;
+                conn.with_timeout(self.op_timeout).modify(dn, vec![Mod::Replace("userAccountControl", HashSet::from([new.as_str()]))])?.success()?;
+                Ok(())
+            }
+            Fix::DisableAccount => self.disable_user(ctx, dn),
+            Fix::DisableComputer => self.set_computer_enabled(ctx, dn, false),
+            Fix::DeleteEmptyGroup => {
+                let e = self.search_entries(ctx, dn, Scope::Base, "(objectClass=group)", &["member"], 1)?
+                    .into_iter().next().ok_or_else(|| AdError::NotFound(dn.into()))?;
+                if e.attrs.get("member").is_some_and(|m| !m.is_empty()) {
+                    return Err(AdError::Directory("le groupe n'est plus vide : suppression annulée".into()));
+                }
+                self.delete_group(ctx, dn)
+            }
+            Fix::MachineQuotaZero => {
+                if !dn.eq_ignore_ascii_case(&ctx.base_dn) { return Err(AdError::Directory("le quota se règle sur la racine du domaine".into())); }
+                let shared = self.conn(&ctx.id)?;
+                let mut conn = Self::lock_conn(&shared)?;
+                conn.with_timeout(self.op_timeout).modify(dn, vec![Mod::Replace("ms-DS-MachineAccountQuota", HashSet::from(["0"]))])?.success()?;
+                Ok(())
+            }
+        }
+    }
+
     fn account_stats(&self, ctx: &AuthContext) -> Result<crate::models::AccountStats> {
         use crate::models::ReportKind::*;
         let now = chrono::Utc::now().timestamp();

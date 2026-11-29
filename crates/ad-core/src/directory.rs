@@ -115,6 +115,10 @@ pub trait Directory: Send + Sync {
     /// Rapport de comptes (au plus `limit` lignes, `truncated` si davantage).
     fn account_report(&self, _ctx: &AuthContext, _kind: crate::models::ReportKind, _days: u32, _limit: usize)
         -> Result<(Vec<crate::models::AccountRow>, bool)> { Err(unsupported("rapports de comptes")) }
+    /// Audit de sécurité complet (lecture seule).
+    fn security_audit(&self, _ctx: &AuthContext) -> Result<Vec<crate::security_audit::SecFinding>> { Err(unsupported("audit de sécurité")) }
+    /// Applique une correction de l'audit à un objet (`dn`), avec les garde-fous propres à chaque correction.
+    fn security_fix(&self, _ctx: &AuthContext, _fix: crate::security_audit::Fix, _dn: &str) -> Result<()> { Err(unsupported("correction de sécurité")) }
     /// Photo de l'état du domaine pour le journal des changements (lecture seule).
     fn snapshot(&self, _ctx: &AuthContext) -> Result<crate::history::SnapshotData> { Err(unsupported("photo du domaine")) }
     /// Remplace le gPLink d'une OU ou du domaine (annulation d'un changement de liens). Vide = aucun lien.

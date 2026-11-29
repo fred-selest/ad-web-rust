@@ -137,6 +137,25 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
    export CSV.
 5. Correctifs d'affichage sur AD réel : dates de dernière connexion en FILETIME brut, colonne Groupes en DN complets.
 
+## Phase 12 (v1.8.0, suite) — audit de sécurité complet, progression de la mise à jour, publications rapides
+
+1. `/security` : audit de sécurité complet (porté et enrichi de `core/security_audit.py`), 20 contrôles en lecture
+   LDAP, groupes sensibles identifiés par RID (indépendant de la langue) : membres effectifs de Domain Admins,
+   Schema/Enterprise Admins et groupes opérateurs peuplés, Protected Users vide, adminCount orphelins, délégation
+   sans contrainte, pré-authentification désactivée, DES seul, Kerberoasting de comptes privilégiés, krbtgt ancien,
+   mot de passe non requis, chiffrement réversible, mot de passe permanent (privilégiés et autres), stratégie faible,
+   comptes inactifs / jamais utilisés / sans manager, compte Invité activé, groupes de sécurité vides, postes
+   inactifs, systèmes obsolètes, postes sans LAPS, quota de jonction des machines. Note sur 100 (reprise par le
+   tableau de bord), cache 5 min, contrôles en échec affichés « non vérifié » (jamais conformes).
+2. Corrections en un clic (Admin) : retrait de drapeaux userAccountControl, désactivation de comptes et de postes,
+   suppression de groupes vides, quota à 0 ; par objet ou pour tout le constat (confirmation). Le constat est
+   recalculé au moment du clic et l'objet doit encore y figurer ; contrôleurs de domaine et groupes privilégiés
+   toujours refusés ; chaque objet journalisé.
+3. Mise à jour : téléchargement en tâche de fond avec barre de progression réelle (octets, étapes), page
+   rafraîchie sans script, suivi du contrôle de santé, page de redémarrage animée.
+4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
+   (environ 10 min → quelques minutes avec cache).
+
 ### Reste à porter (par priorité)
 
 - P2 : M365 / boîtes partagées en écriture et envoi des identifiants ou d'alertes par mail : nécessitent Exchange
