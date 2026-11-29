@@ -1689,6 +1689,9 @@ pub struct SiteRow {
     pub site: crate::sites::Site,
     /// Jours restants et date d'expiration du certificat installé.
     pub cert: Option<(i64, String)>,
+    /// Contrôle de connexion au service interne (durée en ms ou erreur ; `None` : non contrôlé).
+    pub probe: Option<Result<u128, String>>,
+    pub traffic: crate::sites::Traffic,
 }
 
 pub struct SitesView {
@@ -1724,6 +1727,23 @@ pub fn sites_page(csrf: &str, v: &SitesView, can_edit: bool) -> String {
             (None, true) => r#"<span class="badge warn">aucun certificat</span>"#.to_string(),
         };
         let dns = if s.dns_ip.is_empty() { r#"<span class="muted">non géré ici</span>"#.to_string() } else { format!("A {} <span class=\"muted\">(créé par AD Web)</span>", e(&s.dns_ip)) };
+        let probe = match &r.probe {
+            Some(Ok(ms)) => format!(r#"<span class="badge ok">joignable</span> <span class="muted">{ms} ms</span>"#),
+            Some(Err(err)) => format!(r#"<span class="badge bad">injoignable</span><br><span class="muted">{}</span>"#, e(err)),
+            None => String::new(),
+        };
+        let t = &r.traffic;
+        let traffic = if t.requests == 0 { r#"<br><span class="muted">aucune requête depuis le démarrage</span>"#.to_string() } else {
+            format!(r#"<br><span class="muted">{} requête{} relayée{}, dernière le {}{}</span>{}"#, t.requests,
+                if t.requests > 1 { "s" } else { "" }, if t.requests > 1 { "s" } else { "" },
+                e(t.last_request.as_deref().unwrap_or("")),
+                if t.errors > 0 { format!(" · {} en échec", t.errors) } else { String::new() },
+                t.last_error.as_ref().map(|(w, m)| format!(r#"<br><span class="muted">Dernière erreur ({}) : {}</span>"#, e(w), e(m))).unwrap_or_default())
+        };
+        let edit = if can_edit {
+            format!(r#"<details><summary class="muted">Modifier</summary><form method="post" action="/sites/edit"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="name" value="{n}"><label>Nouvelle adresse interne<input name="upstream" required value="{u}" autocomplete="off"></label><button class="btn secondary">Enregistrer</button></form></details>"#,
+                n = e(&s.name), u = e(&s.upstream))
+        } else { String::new() };
         let actions = if can_edit {
             let n = e(&s.name);
             let grant = if s.error.contains("0x80094012") {
@@ -1734,7 +1754,7 @@ pub fn sites_page(csrf: &str, v: &SitesView, can_edit: bool) -> String {
 <form method="post" action="/sites/remove" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="name" value="{n}"><button class="btn secondary">Retirer</button></form>"#,
                 t = if r.cert.is_some() && s.error.is_empty() { "Renouveler" } else { "Obtenir le certificat" })
         } else { String::new() };
-        format!(r#"<tr><td data-label="Site"><a href="https://{n}{port}/" target="_blank" rel="noopener"><strong>{n}</strong></a></td><td data-label="Adresse interne"><code>{u}</code></td><td data-label="Certificat">{cert}</td><td data-label="DNS">{dns}</td><td data-label="Action">{actions}</td></tr>"#,
+        format!(r#"<tr><td data-label="Site"><a href="https://{n}{port}/" target="_blank" rel="noopener"><strong>{n}</strong></a></td><td data-label="Adresse interne"><code>{u}</code><br>{probe}{traffic}{edit}</td><td data-label="Certificat">{cert}</td><td data-label="DNS">{dns}</td><td data-label="Action">{actions}</td></tr>"#,
             n = e(&s.name), u = e(&s.upstream))
     }).collect();
     let empty = if v.rows.is_empty() { r#"<div class="empty-state"><p>Aucun site publié.</p><p class="muted">Ajoutez un service interne ci-dessous : AD Web lui donne un nom en HTTPS avec un certificat de l'autorité du domaine.</p></div>"# } else { "" };
@@ -1764,7 +1784,7 @@ pub fn sites_page(csrf: &str, v: &SitesView, can_edit: bool) -> String {
 <label class="check"><input type="checkbox" name="dns" value="1" required> Je confirme</label>
 <button class="danger">Libérer les ports {ports} pour AD Web</button></form></div>"#,
             title = if paused { "Relais arrêté : ports rendus à IIS".to_string() } else { format!("Port{} {} occupé{}", if v.ports_down.len() > 1 { "s" } else { "" }, ports_list(&v.ports_down), if v.ports_down.len() > 1 { "s" } else { "" }) },
-            gw_txt = if gw { " et arrête la passerelle Bureau à distance (TSGateway)" } else { " (et arrête la passerelle Bureau à distance si elle garde le port)" },
+            gw_txt = if gw || v.holders.iter().any(|h| h.contains("KPSSVC")) { " et arrête les services Windows qui gardent le port (passerelle Bureau à distance, proxy KDC)" } else { " (et arrête la passerelle Bureau à distance ou le proxy KDC s'ils gardent le port)" },
             ports = if paused { "443 et 80".to_string() } else { ports_list(&v.ports_down) })
     } else { String::new() };
     let restore = match &v.released {
