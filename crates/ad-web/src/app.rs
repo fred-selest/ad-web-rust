@@ -227,6 +227,52 @@ pub struct UserCreateForm {
     #[serde(default)] pub email: String,
     #[serde(default)] pub target_ou: String,
     #[serde(default)] pub password: String,
+    #[serde(default)] pub upn_suffix: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct NamingForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub login: String,
+    #[serde(default)] pub display: String,
+    #[serde(default)] pub upn_suffix: String,
+}
+
+/// Règle de nommage du domaine actif et domaines utilisables dans l'UPN (au pire, le domaine de l'annuaire).
+async fn naming_view(st: &AppState, ctx: &AuthContext) -> h::NamingView {
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    let mut suffixes = run_blocking(move || dir.upn_suffixes(&c2)).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "suffixes UPN illisibles");
+        Vec::new()
+    });
+    let own = ctx.domain.to_ascii_lowercase();
+    if !suffixes.contains(&own) { suffixes.insert(0, own); }
+    h::NamingView { rule: ad_core::naming::load(&st.config.data_dir, &ctx.domain), suffixes }
+}
+
+/// Enregistre la règle de nommage du domaine actif (administrateurs).
+async fn naming_save(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<NamingForm>) -> Response {
+    use ad_core::naming::{DisplayPattern, LoginPattern, NamingRule};
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "naming_save") { Ok(w)=>w, Err(r)=>return r };
+    if let Err(r) = require_write_perm(&st, &w, "naming_save", Permission::ManageOu) { return r; }
+    let (Some(login), Some(display)) = (LoginPattern::parse(&f.login), DisplayPattern::parse(&f.display)) else {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Format d'identifiant ou de nom affiché inconnu.");
+    };
+    let view = naming_view(&st, &w.ctx).await;
+    let suffix = f.upn_suffix.trim().to_ascii_lowercase();
+    if !view.suffixes.contains(&suffix) {
+        return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Ce domaine n'est pas déclaré dans l'annuaire (suffixes UPN).");
+    }
+    // Domaine de l'annuaire = valeur par défaut : rien à mémoriser.
+    let upn_suffix = if suffix == w.ctx.domain.to_ascii_lowercase() { String::new() } else { suffix };
+    let rule = NamingRule { login, display, upn_suffix };
+    if let Err(e) = ad_core::naming::save(&st.config.data_dir, &w.ctx.domain, &rule) {
+        return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &format!("Règle non enregistrée : {e}"));
+    }
+    audit_result(&st, "naming_save", &w.session.username, &w.ctx.domain,
+        &format!("identifiant {} · nom affiché {} · domaine {}", login.code(), display.code(), if rule.upn_suffix.is_empty() { &w.ctx.domain } else { &rule.upn_suffix }));
+    note_action("ok", "Règle de nommage enregistrée.");
+    redirect("/templates#nommage")
 }
 
 #[derive(Debug, Deserialize)]
@@ -866,6 +912,7 @@ pub fn router(state: AppState) -> Router {
         .route("/templates", get(templates_list))
         .route("/templates/save", post(template_save))
         .route("/templates/delete", post(template_delete))
+        .route("/naming/save", post(naming_save))
         .route("/password-audit", get(password_audit_list))
         .route("/password-audit/run", post(password_audit_run))
         .route("/password-audit/report", get(password_audit_report))
@@ -925,6 +972,7 @@ pub fn router(state: AppState) -> Router {
         .route("/laps/configure", post(laps_configure))
         .route("/laps/refresh", post(laps_refresh))
         .route("/static/app.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], h::css()) }))
+        .route("/static/naming.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], h::NAMING_JS) }))
         .route("/favicon.ico", get(|| async { ([(header::CONTENT_TYPE, "image/x-icon"), (header::CACHE_CONTROL, "public, max-age=86400")], h::FAVICON_ICO) }))
         .route("/static/favicon.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "public, max-age=86400")], h::FAVICON_SVG) }))
         .route("/static/apple-touch-icon.png", get(|| async { ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=86400")], h::TOUCH_ICON) }))
@@ -1251,7 +1299,8 @@ async fn users_list(State(st): State<AppState>, headers: header::HeaderMap, Quer
     // Modèles affichés au mieux : un fichier illisible ne doit pas bloquer la liste des comptes.
     let templates = if can_write { st.templates.list().unwrap_or_else(|e| { tracing::error!(error = %e, "modèles illisibles"); Vec::new() }) } else { Vec::new() };
     let ous = list_ous_quiet(&st, &ctx).await;
-    html(StatusCode::OK, h::users_page(&session.csrf, &users, &ctx.domain, &search, &ctx.base_dn, can_write, &templates, &ous))
+    let naming = if can_write { naming_view(&st, &ctx).await } else { h::NamingView::default() };
+    html(StatusCode::OK, h::users_page(&session.csrf, &users, &ctx.domain, &search, &ctx.base_dn, can_write, &templates, &ous, &naming))
 }
 
 async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<ActionForm>) -> Response {
@@ -2658,9 +2707,20 @@ async fn user_create_form(State(st): State<AppState>, headers: header::HeaderMap
         return page(StatusCode::BAD_REQUEST,&session.csrf,"Erreur","Mot de passe initial : 12 à 128 caractères.");
     }
     let t = template.clone().unwrap_or_default();
-    let nw = match ad_core::models::validate_new_user(NewUser { sam:f.sam.clone(), given_name:f.given_name.clone(), surname:f.surname.clone(),
-        display_name:f.display_name.clone(), email:f.email.clone(), department: t.department.clone(), title: t.title.clone(),
-        description: t.user_description.clone() }) {
+    // Règle de nommage : appliquée aux champs laissés vides (le navigateur les remplit déjà, script actif).
+    let naming = naming_view(&st, ctx).await;
+    let rule = &naming.rule;
+    let sam = if f.sam.trim().is_empty() { ad_core::naming::login(rule.login, &f.given_name, &f.surname) } else { f.sam.clone() };
+    let display_name = if f.display_name.trim().is_empty() { ad_core::naming::display(rule.display, &f.given_name, &f.surname) } else { f.display_name.clone() };
+    let suffix = match f.upn_suffix.trim().to_ascii_lowercase() { s if s.is_empty() => naming.default_suffix(), s => s };
+    if !naming.suffixes.contains(&suffix) {
+        audit_result(&st, "user_create_form_denied_suffix", &session.username, &ctx.domain, &suffix);
+        return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "Domaine non déclaré dans l'annuaire (suffixes UPN).");
+    }
+    let upn_suffix = if suffix == ctx.domain.to_ascii_lowercase() { String::new() } else { suffix.clone() };
+    let nw = match ad_core::models::validate_new_user(NewUser { sam, given_name:f.given_name.clone(), surname:f.surname.clone(),
+        display_name, email:f.email.clone(), department: t.department.clone(), title: t.title.clone(),
+        description: t.user_description.clone(), upn_suffix }) {
         Ok(u) => u, Err(m) => return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", &m),
     };
     // Groupes du modèle résolus et contrôlés AVANT la création : un groupe interdit ou inconnu annule tout.
@@ -2671,7 +2731,7 @@ async fn user_create_form(State(st): State<AppState>, headers: header::HeaderMap
             return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", &m);
         }
     };
-    let detail = format!("{} -> {ou}{}", nw.sam, template.as_ref().map(|t| format!(" (modèle {})", t.name)).unwrap_or_default());
+    let detail = format!("{}@{suffix} -> {ou}{}", nw.sam, template.as_ref().map(|t| format!(" (modèle {})", t.name)).unwrap_or_default());
     let (dir, c2, pw, ou2) = (st.directory.clone(), ctx.clone(), f.password.clone(), ou.clone());
     let dn = match audited(&st, &w, "user_create_form", &detail, move || dir.create_user(&c2, &nw, &ou2, &pw)).await {
         Ok(dn) => dn, Err(r) => return r,
@@ -3129,7 +3189,8 @@ async fn templates_list(State(st): State<AppState>, headers: header::HeaderMap, 
     let all = match st.templates.list() { Ok(v) => v, Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()) };
     let editing = all.iter().find(|t| !q.id.is_empty() && t.id == q.id);
     let ous = list_ous_quiet(&st, &ctx).await;
-    html(StatusCode::OK, h::templates_page(&session.csrf, &all, &ctx.base_dn, editing, &ous))
+    let naming = naming_view(&st, &ctx).await;
+    html(StatusCode::OK, h::templates_page(&session.csrf, &all, &ctx.base_dn, editing, &ous, &naming, ctx.role.allows(Permission::ManageOu)))
 }
 
 async fn template_save(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<TemplateForm>) -> Response {
@@ -4775,6 +4836,42 @@ mod tests {
         let r = post(&app, &st, "/certificats/remove", &admin, &[("addr", "127.0.0.1:1")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert!(crate::certs::load_targets(&st.config.data_dir).is_empty());
+    }
+
+    #[tokio::test]
+    async fn naming_rule_prefills_creation_and_is_admin_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let (operator, admin) = (session_cookie(&st, Role::Operator), session_cookie(&st, Role::Admin));
+        let (code, js) = get_body(&app, "/static/naming.js", "").await;
+        assert!(code == StatusCode::OK && js.contains("data-naming"));
+        // Règle par défaut : fdupont, « Prénom Nom », domaine de l'annuaire.
+        let (_, users) = get_body(&app, "/users", &operator).await;
+        assert!(users.contains(r#"data-login="initial_surname""#) && users.contains("/static/naming.js") && users.contains("@selest-demo.fr"));
+        // Un opérateur voit la règle sans pouvoir la changer.
+        let (_, tpl) = get_body(&app, "/templates", &operator).await;
+        assert!(tpl.contains("Règle de nommage") && !tpl.contains(r#"action="/naming/save""#));
+        let rule = [("login", "first_dot_surname"), ("display", "first_upper_surname"), ("upn_suffix", "selest-demo.fr")];
+        assert_ne!(post(&app, &st, "/naming/save", &operator, &rule, None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(ad_core::naming::load(&st.config.data_dir, "selest.local"), Default::default());
+        // Domaine non déclaré ou format inconnu : refusés.
+        assert_eq!(post(&app, &st, "/naming/save", &admin, &[("login", "first_dot_surname"), ("display", "first_surname"), ("upn_suffix", "pirate.com")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/naming/save", &admin, &[("login", "x"), ("display", "first_surname"), ("upn_suffix", "selest.local")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/naming/save", &admin, &rule, None).await.status(), StatusCode::SEE_OTHER);
+        assert!(get_body(&app, "/templates", &admin).await.1.contains(r#"value="first_dot_surname" selected"#));
+        // Champs laissés vides : le serveur applique la règle (navigateur sans script).
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Élodie"), ("surname", "Le Gall"), ("password", "Initial-Secret-123")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER, "{}", body_of(r).await);
+        let u = user_of(&st, &operator, "CN=Élodie LE GALL,OU=Utilisateurs,DC=selest,DC=local");
+        assert_eq!((u.sam_account_name.as_str(), u.display_name.as_str()), ("elodie.legall", "Élodie LE GALL"));
+        assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("elodie.legall@selest-demo.fr")));
+        // Valeurs saisies à la main conservées ; domaine inventé refusé.
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Fred"), ("surname", "Dupont"), ("sam", "fd"), ("display_name", "Fred D."), ("upn_suffix", "selest.local"), ("password", "Initial-Secret-123")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(user_of(&st, &operator, "CN=Fred D.,OU=Utilisateurs,DC=selest,DC=local").sam_account_name, "fd");
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Eve"), ("surname", "Pirate"), ("upn_suffix", "pirate.com"), ("password", "Initial-Secret-123")], None).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

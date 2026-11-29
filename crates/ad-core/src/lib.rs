@@ -24,6 +24,7 @@ pub mod login_guard;
 pub mod proxy;
 pub mod jsonstore;
 pub mod templates;
+pub mod naming;
 pub mod password_audit;
 pub mod history;
 pub mod update;

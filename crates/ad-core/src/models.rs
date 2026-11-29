@@ -414,6 +414,8 @@ pub struct NewUser {
     pub department: String,
     pub title: String,
     pub description: String,
+    /// Domaine de l'UPN (`identifiant@domaine`) ; vide = domaine DNS de l'annuaire.
+    pub upn_suffix: String,
 }
 
 /// Édition des attributs principaux ; une valeur vide = attribut inchangé (jamais d'effacement).
