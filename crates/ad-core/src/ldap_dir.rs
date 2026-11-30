@@ -504,8 +504,11 @@ impl Directory for LdapDirectory {
             .success()
             .map_err(|e| { tracing::warn!(error = %e, "bind LDAP refusé"); AdError::Auth("identifiants invalides".into()) })?;
 
+        // L'identifiant saisi peut être `DOMAINE\\jean` ou `jean@domaine` : ni l'un ni l'autre ne correspond à
+        // sAMAccountName, ce qui laissait la liste des groupes (donc les rôles configurés) vide.
+        let sam = escape_ldap_filter(&sam_of(&username));
         let escaped = escape_ldap_filter(&username);
-        let filter = format!("(&(objectClass=user)(|(sAMAccountName={escaped})(userPrincipalName={escaped})))");
+        let filter = format!("(&(objectClass=user)(|(sAMAccountName={sam})(userPrincipalName={escaped})))");
         let groups: Vec<String> = match conn.search(base_dn, Scope::Subtree, &filter,
             &["memberOf", "distinguishedName"]) {
             Ok(result) => match result.success() {
