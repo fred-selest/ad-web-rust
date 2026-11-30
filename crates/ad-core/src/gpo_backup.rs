@@ -45,6 +45,42 @@ pub fn source_dir(detail: &GpoDetail, domain: &str, sysvol_root: Option<&Path>) 
     Ok(PathBuf::from(raw))
 }
 
+/// Racine SYSVOL locale du domaine `domain` sur ce serveur (contrôleur de domaine), sans réglage :
+/// `forced` (AD_SYSVOL_ROOT) s'il est donné, sinon le chemin SYSVOL déclaré au service Netlogon (registre), puis
+/// les emplacements standard (`%SystemRoot%\SYSVOL\domain`, `%SystemRoot%\SYSVOL\sysvol\<domaine>`).
+/// Retenue seulement si elle contient `Policies`. `None` : chemin réseau `\\domaine\SysVol\…` de chaque GPO.
+pub fn detect_sysvol_root(forced: Option<&Path>, domain: &str) -> Option<PathBuf> {
+    if let Some(p) = forced { return Some(p.to_path_buf()); }
+    pick_sysvol(&sysvol_candidates(domain), |p| p.join("Policies").is_dir())
+}
+
+/// Premier candidat valide (séparé pour les tests).
+pub fn pick_sysvol(candidates: &[PathBuf], valid: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    candidates.iter().find(|p| valid(p)).cloned()
+}
+
+fn sysvol_candidates(domain: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        // Valeur « SysVol » de Netlogon, ex. C:\Windows\SYSVOL\sysvol (dossier qui contient un sous-dossier par domaine).
+        if let Ok(o) = std::process::Command::new("reg")
+            .args(["query", r"HKLM\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters", "/v", "SysVol"]).output() {
+            let text = String::from_utf8_lossy(&o.stdout);
+            if let Some(v) = text.lines().find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim().to_string())).filter(|v| !v.is_empty()) {
+                out.push(PathBuf::from(&v).join(domain));
+                if let Some(parent) = Path::new(&v).parent() { out.push(parent.join("domain")); }
+            }
+        }
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        out.push(Path::new(&root).join("SYSVOL").join("domain"));
+        out.push(Path::new(&root).join("SYSVOL").join("sysvol").join(domain));
+    }
+    #[cfg(not(windows))]
+    let _ = domain;
+    out
+}
+
 /// Identifiant de sauvegarde : `AAAAMMJJTHHMMSS-<GUID sans accolades>`, seul format accepté en lecture/suppression.
 pub fn valid_id(id: &str) -> bool {
     let Some((ts, guid)) = id.split_once('-') else { return false };
@@ -168,6 +204,17 @@ mod tests {
         // Source absente : erreur, aucun reste sur le disque.
         assert!(backup(root.path(), &src.path().join("absent"), &detail(""), "selest.local", "admin").is_err());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn sysvol_is_detected_without_setting() {
+        let d = tempfile::tempdir().unwrap();
+        let good = d.path().join("SYSVOL").join("domain");
+        fs::create_dir_all(good.join("Policies")).unwrap();
+        let cands = vec![d.path().join("absent"), good.clone()];
+        assert_eq!(pick_sysvol(&cands, |p| p.join("Policies").is_dir()), Some(good));
+        assert_eq!(detect_sysvol_root(Some(Path::new("/force")), "x"), Some(PathBuf::from("/force")), "réglage forcé prioritaire");
+        assert!(pick_sysvol(&[d.path().join("absent")], |p| p.join("Policies").is_dir()).is_none());
     }
 
     #[test]

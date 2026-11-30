@@ -93,10 +93,12 @@ pub async fn collect(st: &AppState, ctx: &AuthContext) -> Vec<Check> {
         Some(p) => out.push(check("Annuaire", "AC interne LDAP", Bad, format!("fichier introuvable : {}", p.display()))),
         None => out.push(check("Annuaire", "AC interne LDAP", Info, "non configurée (magasin système)")),
     }
-    match &cfg.sysvol_root {
-        Some(p) if p.join("Policies").is_dir() => out.push(check("Annuaire", "SYSVOL (sauvegarde des GPO)", Good, p.display().to_string())),
-        Some(p) => out.push(check("Annuaire", "SYSVOL (sauvegarde des GPO)", Bad, format!("dossier Policies introuvable sous {}", p.display()))),
-        None => out.push(check("Annuaire", "SYSVOL (sauvegarde des GPO)", Info, "chemin réseau de chaque GPO (AD_SYSVOL_ROOT non défini)")),
+    let domain = ctx.domain.clone();
+    match ad_core::gpo_backup::detect_sysvol_root(cfg.sysvol_root.as_deref(), &domain) {
+        Some(p) if p.join("Policies").is_dir() => out.push(check("Annuaire", "SYSVOL (GPO, stratégie de mot de passe)", Good,
+            format!("{}{}", p.display(), if cfg.sysvol_root.is_some() { " (AD_SYSVOL_ROOT)" } else { " (détecté)" }))),
+        Some(p) => out.push(check("Annuaire", "SYSVOL (GPO, stratégie de mot de passe)", Bad, format!("dossier Policies introuvable sous {}", p.display()))),
+        None => out.push(check("Annuaire", "SYSVOL (GPO, stratégie de mot de passe)", Info, "non trouvé sur ce serveur : chemin réseau de chaque GPO (AD Web n'est pas sur un contrôleur de domaine ?)")),
     }
 
     // ---- HTTPS

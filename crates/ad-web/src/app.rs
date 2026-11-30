@@ -3371,6 +3371,11 @@ async fn gpo_resultant(State(st): State<AppState>, headers: header::HeaderMap, Q
 
 fn gpo_backup_root(st: &AppState) -> std::path::PathBuf { st.config.data_dir.join("gpo-backups") }
 
+/// SYSVOL local du domaine, détecté automatiquement (AD_SYSVOL_ROOT seulement pour forcer un autre chemin).
+fn sysvol_root(st: &AppState, domain: &str) -> Option<std::path::PathBuf> {
+    ad_core::gpo_backup::detect_sysvol_root(st.config.sysvol_root.as_deref(), domain)
+}
+
 /// Sauvegardes des GPO du domaine actif (Admin).
 async fn gpo_backups(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
     let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
@@ -3381,7 +3386,7 @@ async fn gpo_backups(State(st): State<AppState>, headers: header::HeaderMap) -> 
     }
     let (root, domain) = (gpo_backup_root(&st), ctx.domain.clone());
     let list = tokio::task::spawn_blocking(move || ad_core::gpo_backup::list(&root, &domain)).await.unwrap_or_default();
-    html(StatusCode::OK, h::gpo_backups_page(&session.csrf, &list, st.config.sysvol_root.as_deref()))
+    html(StatusCode::OK, h::gpo_backups_page(&session.csrf, &list, sysvol_root(&st, &ctx.domain).as_deref()))
 }
 
 /// Copie le dossier SYSVOL et les attributs d'une GPO dans `data/gpo-backups` (lecture seule sur l'annuaire).
@@ -3390,7 +3395,7 @@ async fn gpo_backup(State(st): State<AppState>, headers: header::HeaderMap, Form
     if let Err(r) = require_write_perm(&st, &w, "gpo_backup", Permission::ManageGpo) { return r; }
     let Some(guid) = ad_core::models::normalize_guid(&f.guid) else { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "GUID de GPO invalide."); };
     let (dir, c2, g2, root, sysvol, actor) = (st.directory.clone(), w.ctx.clone(), guid.clone(), gpo_backup_root(&st),
-        st.config.sysvol_root.clone(), w.session.username.clone());
+        sysvol_root(&st, &w.ctx.domain), w.session.username.clone());
     match audited(&st, &w, "gpo_backup", &guid, move || {
         let detail = dir.get_gpo(&c2, &g2)?.ok_or_else(|| AdError::NotFound(g2.clone()))?;
         let src = ad_core::gpo_backup::source_dir(&detail, &c2.domain, sysvol.as_deref())?;
@@ -3407,7 +3412,7 @@ async fn gpo_backup_all(State(st): State<AppState>, headers: header::HeaderMap, 
     if let Err(r) = require_write_perm(&st, &w, "gpo_backup_all", Permission::ManageGpo) { return r; }
     let (user, domain) = (w.session.username.clone(), w.ctx.domain.clone());
     if let Err(r) = audit_required(&st, &w.session.csrf, "gpo_backup_all_attempt", &user, &domain, "") { return r; }
-    let (dir, c2, root, sysvol, actor) = (st.directory.clone(), w.ctx.clone(), gpo_backup_root(&st), st.config.sysvol_root.clone(), user.clone());
+    let (dir, c2, root, sysvol, actor) = (st.directory.clone(), w.ctx.clone(), gpo_backup_root(&st), sysvol_root(&st, &w.ctx.domain), user.clone());
     let res = run_blocking(move || {
         std::fs::create_dir_all(&root)?;
         let mut out: Vec<(String, std::result::Result<String, String>)> = Vec::new();
@@ -4153,7 +4158,7 @@ fn apply_password_policy(dir: &dyn Directory, ctx: &AuthContext, edit: &ad_core:
     edit.validate().map_err(AdError::Directory)?;
     let detail = dir.get_gpo(ctx, pp::DEFAULT_DOMAIN_POLICY)?.ok_or_else(|| AdError::NotFound("Default Domain Policy".into()))?;
     let src = ad_core::gpo_backup::source_dir(&detail, &ctx.domain, sysvol)?;
-    if !src.is_dir() { return Err(AdError::Directory(format!("dossier SYSVOL de la Default Domain Policy inaccessible ({}) : définir AD_SYSVOL_ROOT", src.display()))); }
+    if !src.is_dir() { return Err(AdError::Directory(format!("dossier SYSVOL de la Default Domain Policy inaccessible ({}) : AD Web doit tourner sur un contrôleur de domaine (ou AD_SYSVOL_ROOT désigner le SYSVOL du domaine)", src.display()))); }
     std::fs::create_dir_all(backups)?;
     let backup = ad_core::gpo_backup::backup(backups, &src, &detail, &ctx.domain, actor)?;
     let inf = pp::INF_PATH.iter().fold(src.clone(), |p, part| p.join(part));
@@ -4176,7 +4181,7 @@ async fn password_policy_save(State(st): State<AppState>, headers: header::Heade
         min_age_days: f.min_age_days, complexity: f.complexity == "1", lockout_threshold: f.lockout_threshold,
         lockout_duration_min: f.lockout_duration_min, lockout_window_min: f.lockout_window_min };
     if let Err(m) = edit.validate() { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &m); }
-    let (dir, c2, sysvol, root, actor, e2) = (st.directory.clone(), w.ctx.clone(), st.config.sysvol_root.clone(), gpo_backup_root(&st),
+    let (dir, c2, sysvol, root, actor, e2) = (st.directory.clone(), w.ctx.clone(), sysvol_root(&st, &w.ctx.domain), gpo_backup_root(&st),
         w.session.username.clone(), edit.clone());
     match audited(&st, &w, "password_policy_save", &edit.summary(),
         move || apply_password_policy(dir.as_ref(), &c2, &e2, sysvol.as_deref(), &root, &actor)).await {
