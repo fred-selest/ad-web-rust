@@ -90,6 +90,11 @@ pub async fn collect(st: &AppState, ctx: &AuthContext) -> Vec<Check> {
         Some(p) => out.push(check("Annuaire", "AC interne LDAP", Bad, format!("fichier introuvable : {}", p.display()))),
         None => out.push(check("Annuaire", "AC interne LDAP", Info, "non configurée (magasin système)")),
     }
+    match &cfg.sysvol_root {
+        Some(p) if p.join("Policies").is_dir() => out.push(check("Annuaire", "SYSVOL (sauvegarde des GPO)", Good, p.display().to_string())),
+        Some(p) => out.push(check("Annuaire", "SYSVOL (sauvegarde des GPO)", Bad, format!("dossier Policies introuvable sous {}", p.display()))),
+        None => out.push(check("Annuaire", "SYSVOL (sauvegarde des GPO)", Info, "chemin réseau de chaque GPO (AD_SYSVOL_ROOT non défini)")),
+    }
 
     // ---- HTTPS
     match (&cfg.tls_bind_addr, &cfg.tls_cert_file) {

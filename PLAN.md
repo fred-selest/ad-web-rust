@@ -156,6 +156,19 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.19.0 — stratégies appliquées et sauvegarde des GPO
+
+1. `/gpo/resultant` (porté des vues « applied » / « scope » de `routes/gpo`) : GPO qui s'appliquent à un compte,
+   un ordinateur ou une OU, avec leur priorité, calculées à partir des liens du domaine et des OU parentes
+   (ordre de traitement Windows, blocage d'héritage, liens imposés, liens et parties désactivés, doublons, liens
+   orphelins). Liens écartés expliqués. Non évalués et signalés : sites, filtrage de sécurité, WMI, loopback.
+   Accès depuis la fiche utilisateur, la liste des ordinateurs et la page des OU.
+2. Sauvegarde des GPO (Admin, journalisée) : bouton « Sauvegarder » sur la fiche d'une GPO, copie du dossier
+   SYSVOL et des attributs (`gpo.json`) dans `data/gpo-backups`, liste et suppression sur `/gpo/backups`.
+   Chemin source vérifié (dossier exact de la GPO dans ce domaine), liens symboliques ignorés, plafonds
+   5 000 fichiers / 200 Mo. `AD_SYSVOL_ROOT` facultatif (SYSVOL local sur le contrôleur). Restauration manuelle
+   documentée sur la page (pas d'écriture SYSVOL depuis le web).
+
 ## v1.18.0 — journal du relais
 
 1. Page Sites locaux : « Dernières requêtes relayées » (100 au plus, tous sites, en mémoire) — date, site, IP
@@ -313,7 +326,7 @@ approbations = objets `trustedDomain` de `CN=System` (partenaire, type, sens).
 
 - P2 : M365 / boîtes partagées en écriture et envoi des identifiants ou d'alertes par mail : nécessitent Exchange
   Online (PowerShell, hors Graph) et un relais SMTP à configurer, à cadrer.
-- P3 : sauvegarde/restauration des GPO (SYSVOL), sauvegardes, page d'administration (configuration actuelle
+- P3 : restauration des GPO depuis le web (sauvegarde livrée en v1.19.0), sauvegardes de l'application, page d'administration (configuration actuelle
   par variables d'environnement), analyse des journaux Windows.
 - P3 : partages SMB (droits NTFS, dossiers personnels) et résilience ransomware : appels PowerShell/SMB distants,
   à cadrer avant tout portage (voir hors périmètre).

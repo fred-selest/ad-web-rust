@@ -492,6 +492,7 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
 <dt>Mot de passe</dt><dd>{pne}</dd>
 <dt>Dernière connexion</dt><dd>{last}</dd>
 <dt>Groupes</dt><dd>{grp}</dd>
+<dt>Stratégies (GPO)</dt><dd><a href="/gpo/resultant?kind=user&amp;dn={dnu}">Voir les stratégies appliquées</a></dd>
 </dl><details class="tech"><summary>Détails techniques</summary><p><code>{dn}</code></p></details></div>{actions}
 <p><a href="/users">← Retour aux utilisateurs</a></p>"#,
         name=e(if u.display_name.trim().is_empty() { &u.sam_account_name } else { &u.display_name }), sam=e(&u.sam_account_name), dn=e(&u.dn),
@@ -501,7 +502,7 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
         pne=if u.password_never_expires {"<span class=\"badge warn\">n'expire jamais</span>"} else {"expire selon la stratégie du domaine"},
         last=e(&u.last_logon.as_deref().map(fmt_date).unwrap_or_else(|| "jamais".into())),
         grp=group_tags(&u.groups, usize::MAX),
-        actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite));
+        actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite), dnu=urlencode(&u.dn));
     layout_at("/users", "Fiche utilisateur", csrf, &body)
 }
 
@@ -764,8 +765,8 @@ pub fn computers_page(csrf:&str, computers:&[Computer], truncated:bool, can_writ
                 t=e(csrf), dn=e(&c.dn)) } else { String::new() };
             format!("<td data-label=\"Actions\"><details class=\"row-actions\"><summary>Gérer</summary><div class=\"row-panel\">{toggle}{mv}{del}</div></details></td>")
         };
-        format!(r#"<tr><td data-label="Nom"><strong>{name}</strong><div class="sub">{loc}</div></td><td data-label="Type">{kind}</td><td data-label="Système">{os}</td><td data-label="Dernière connexion">{last}</td><td data-label="État">{state}</td>{actions}</tr>"#,
-            name=e(&c.name), loc=e(&location_of(&c.dn)), kind=kind,
+        format!(r#"<tr><td data-label="Nom"><strong>{name}</strong><div class="sub">{loc} · <a href="/gpo/resultant?kind=computer&amp;dn={cdn}">GPO appliquées</a></div></td><td data-label="Type">{kind}</td><td data-label="Système">{os}</td><td data-label="Dernière connexion">{last}</td><td data-label="État">{state}</td>{actions}</tr>"#,
+            name=e(&c.name), loc=e(&location_of(&c.dn)), kind=kind, cdn=urlencode(&c.dn),
             os=if c.os.is_empty() { "<span class=\"muted\">—</span>".to_string() } else { e(&c.os) })
     }).collect();
     let empty = if !computers.is_empty() { String::new() } else if !q.trim().is_empty() {
@@ -1048,7 +1049,7 @@ pub fn ous_page(csrf:&str, ous:&[OrganizationalUnit], can_manage:bool, base_dn:&
         let manage = if can_manage || can_gpo {
             format!("<td data-label=\"Actions\"><details class=\"row-actions\"><summary>Gérer</summary><div class=\"row-panel\">{panel}<p class=\"hint\">DN : <code>{}</code></p></div></details></td>", e(&o.dn))
         } else { String::new() };
-        format!(r#"<tr><td data-label="Unité"><div class="tree d{depth}"><strong>{name}</strong><div class="sub">dans {parent}</div></div></td><td data-label="Description">{desc}</td><td data-label="Contenu"><a href="/users?ou={u}">Voir les comptes</a></td><td data-label="Stratégies (GPO)">{inherit}</td>{manage}</tr>"#,
+        format!(r#"<tr><td data-label="Unité"><div class="tree d{depth}"><strong>{name}</strong><div class="sub">dans {parent}</div></div></td><td data-label="Description">{desc}</td><td data-label="Contenu"><a href="/users?ou={u}">Voir les comptes</a></td><td data-label="Stratégies (GPO)">{inherit}<div class="sub"><a href="/gpo/resultant?kind=ou&amp;dn={u}">Stratégies appliquées</a></div></td>{manage}</tr>"#,
             name=e(&o.name), parent=e(&parent), u=urlencode(&o.dn),
             desc=if o.description.is_empty() { "<span class=\"muted\">—</span>".to_string() } else { e(&o.description) })
     }).collect();
@@ -1114,6 +1115,76 @@ pub fn gpos_page(csrf:&str, gpos:&[ad_core::models::Gpo]) -> String {
         n=gpos.len(), off=if off > 0 { format!("dont {off} désactivée(s)") } else { String::new() }, rows=rows, empty=empty))
 }
 
+/// Sauvegardes des GPO (copie SYSVOL + attributs), avec la marche à suivre pour restaurer.
+pub fn gpo_backups_page(csrf:&str, list:&[ad_core::gpo_backup::BackupInfo], sysvol_root:Option<&std::path::Path>) -> String {
+    let rows: String = list.iter().map(|b| format!(
+        r#"<tr><td data-label="Stratégie"><a href="/gpo/detail?guid={gu}">{name}</a><div class="sub">{state}</div></td><td data-label="Date">{when}<div class="sub">par {actor}</div></td><td data-label="Contenu">{files} fichier(s) · {size}</td><td data-label="Emplacement"><code>{id}</code></td>
+<td data-label="Actions"><details class="row-actions"><summary>Supprimer</summary><div class="row-panel"><form method="post" action="/gpo/backups/delete"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="id" value="{id}"><label><input type="checkbox" name="confirm" value="1" required> Je confirme</label><button class="danger">Supprimer la sauvegarde</button></form></div></details></td></tr>"#,
+        gu=urlencode(&b.detail.gpo.guid), name=e(&b.detail.gpo.name), state=gpo_state_badge(b.detail.gpo.flags), when=e(&fmt_when(Some(&b.created))),
+        actor=e(&b.actor), files=b.files, size=e(&human_size(b.bytes as usize)), id=e(&b.id), c=e(csrf))).collect();
+    let table = if list.is_empty() {
+        r#"<div class="empty-state"><p>Aucune sauvegarde pour l'instant.</p><p class="muted">Ouvrez une stratégie depuis la liste des GPO et cliquez sur « Sauvegarder ».</p></div>"#.to_string()
+    } else {
+        format!(r#"<div class="table-wrap"><table><thead><tr><th scope="col">Stratégie</th><th scope="col">Date</th><th scope="col">Contenu</th><th scope="col">Dossier</th><th scope="col">Actions</th></tr></thead><tbody>{rows}</tbody></table></div>"#)
+    };
+    let source = match sysvol_root {
+        Some(p) => format!("dossier SYSVOL local <code>{}</code>", e(&p.display().to_string())),
+        None => "chemin réseau SYSVOL de chaque stratégie (<code>\\\\domaine\\SysVol\\…</code>)".to_string(),
+    };
+    layout_at("/gpo", "Sauvegardes des GPO", csrf, &format!(r#"{intro}<div class="card"><div class="card-header"><h2 class="card-title">{n} sauvegarde(s)</h2></div>{table}</div>
+<div class="card"><h2>Restaurer une stratégie</h2><ol>
+<li>Dans le dossier de données d'AD Web, ouvrez <code>gpo-backups\&lt;dossier&gt;\sysvol</code>.</li>
+<li>Recopiez son contenu dans <code>\\&lt;domaine&gt;\SysVol\&lt;domaine&gt;\Policies\{{GUID}}</code> (le GUID est dans <code>gpo.json</code>).</li>
+<li>Dans GPMC, modifiez puis refermez la stratégie (ou augmentez <code>Version</code> dans <code>GPT.INI</code>) pour que les postes la relisent.</li>
+</ol><p class="muted">La restauration n'est pas faite depuis le navigateur : réécrire SYSVOL sans contrôle de la réplication pourrait propager une stratégie incohérente à tous les postes.</p></div>
+<p class="muted">Source : {source}. Les liens et l'état de la stratégie au moment de la sauvegarde sont conservés dans <code>gpo.json</code>.</p>
+<p><a href="/gpo">← Retour aux stratégies</a></p>"#,
+        intro=intro("Copie des paramètres d'une stratégie de groupe (dossier SYSVOL) avant une modification risquée, pour pouvoir revenir en arrière."),
+        n=list.len(), table=table, source=source))
+}
+
+/// Stratégies résultantes d'un objet (calcul à partir des liens du domaine et des OU parentes).
+pub fn gpo_resultant_page(csrf:&str, dn:&str, chain:&[ad_core::gpo_rsop::ContainerLinks],
+                          results:&[(ad_core::gpo_rsop::Side, Vec<ad_core::gpo_rsop::AppliedGpo>)], back:(&str, &str)) -> String {
+    let where_ = |d: &str| { let p = container_path(d); if p.is_empty() { "Domaine entier".to_string() } else { p } };
+    let steps: String = chain.iter().map(|c| {
+        let n = ad_core::gplink::parse(&c.gplink).len();
+        format!("<li><strong>{w}</strong> <span class=\"muted\">· {n} lien(s)</span>{b}</li>", w=e(&where_(&c.dn)),
+            b=if c.block { " <span class=\"badge warn\">bloque l'héritage</span>" } else { "" })
+    }).collect();
+    let sections: String = results.iter().map(|(side, list)| {
+        let applied: Vec<_> = list.iter().filter(|a| a.excluded.is_none()).collect();
+        let skipped: Vec<_> = list.iter().filter(|a| a.excluded.is_some()).collect();
+        let notes = |a: &ad_core::gpo_rsop::AppliedGpo| {
+            let mut v = Vec::new();
+            if a.enforced { v.push("<span class=\"badge warn\">imposée</span>"); }
+            if a.security_filtered { v.push("<span class=\"badge off\" title=\"La GPO ne cible que certains groupes : vérifiez l'appartenance avec gpresult\">filtrage de sécurité</span>"); }
+            if a.wmi_filter { v.push("<span class=\"badge off\" title=\"Condition WMI évaluée sur le poste, non vérifiée ici\">filtre WMI</span>"); }
+            v.join(" ")
+        };
+        let link = |a: &ad_core::gpo_rsop::AppliedGpo| format!("<a href=\"/gpo/detail?guid={}\">{}</a>", urlencode(&a.guid), e(&a.name));
+        let rows: String = applied.iter().map(|a| format!(
+            r#"<tr><td data-label="Priorité"><strong>{p}</strong></td><td data-label="Stratégie">{l}</td><td data-label="Liée à">{w}</td><td data-label="Remarques">{n}</td></tr>"#,
+            p=a.precedence, l=link(a), w=e(&where_(&a.via)), n=notes(a))).collect();
+        let table = if applied.is_empty() { "<div class=\"empty-state\"><p>Aucune stratégie de groupe ne s'applique à cette partie.</p></div>".to_string() } else {
+            format!(r#"<div class="table-wrap"><table><thead><tr><th scope="col">Priorité</th><th scope="col">Stratégie</th><th scope="col">Liée à</th><th scope="col">Remarques</th></tr></thead><tbody>{rows}</tbody></table></div>"#) };
+        let skipped_html = if skipped.is_empty() { String::new() } else {
+            let li: String = skipped.iter().map(|a| format!("<li>{l} <span class=\"muted\">({w}) : {r}</span></li>", l=link(a), w=e(&where_(&a.via)),
+                r=e(&a.excluded.as_ref().map(|x| { let s = x.label(); match x { ad_core::gpo_rsop::Excluded::BlockedBy(d) => format!("héritage bloqué par {}", where_(d)), _ => s } }).unwrap_or_default()))).collect();
+            format!("<details><summary>{} lien(s) écarté(s)</summary><ul>{li}</ul></details>", skipped.len())
+        };
+        format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">{t}</h2><span class="muted">{n} stratégie(s)</span></div>{table}{skipped_html}</div>"#,
+            t=e(side.label()), n=applied.len())
+    }).collect();
+    layout_at("/gpo", "Stratégies appliquées", csrf, &format!(r#"{intro}<div class="card"><div class="card-header"><h2 class="card-title">{name}</h2></div>
+<p>Emplacement : <strong>{loc}</strong></p><p class="hint">Conteneurs parcourus, du domaine vers l'objet :</p><ol>{steps}</ol>
+<details class="tech"><summary>Détails techniques</summary><p><code>{dn}</code></p></details></div>{sections}
+<p class="muted">Priorité 1 = l'emporte en cas de réglages contradictoires. Calcul fait à partir des liens de l'annuaire : les liens de <strong>site</strong>, le filtrage de sécurité par groupe, les filtres WMI et le mode « loopback » ne sont pas évalués. Pour le résultat exact sur un poste, utilisez <code>gpresult /r</code>.</p>
+<p><a href="{bu}">{bl}</a></p>"#,
+        intro=intro("Quelles stratégies de groupe (GPO) s'appliquent à cet objet, et laquelle l'emporte en cas de conflit."),
+        name=e(&rdn_value(dn)), loc=e(&location_of(dn)), steps=steps, dn=e(dn), sections=sections, bu=e(back.0), bl=e(back.1)))
+}
+
 /// `targets` : conteneurs proposés pour un nouveau lien (domaine + OU) ; `None` = lecture seule.
 pub fn gpo_detail_page(csrf:&str, d:&ad_core::models::GpoDetail, targets:Option<&[(String, String)]>) -> String {
     let guid = &d.gpo.guid;
@@ -1155,7 +1226,8 @@ pub fn gpo_detail_page(csrf:&str, d:&ad_core::models::GpoDetail, targets:Option<
             format!(r#"<div class="grid"><div class="card"><h2>Lier à un conteneur</h2>{link_form}</div>
 <div class="card"><h2>Activer ou désactiver</h2><form method="post" action="/gpo/status"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="guid" value="{g}">
 <label>État<select name="flags">{status_opts}</select><span class="hint">Désactiver une partie évite de supprimer la GPO pour un essai.</span></label><button>Appliquer</button></form></div></div>
-<p class="muted">Chaque modification est journalisée. Les paramètres de la stratégie (SYSVOL) et leur sauvegarde se gèrent dans la console GPMC.</p>"#,
+<div class="card"><h2>Sauvegarder</h2><p class="hint">Copie le dossier SYSVOL de la stratégie (ses paramètres) avant une modification dans GPMC.</p><form method="post" action="/gpo/backup"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="guid" value="{g}"><button class="btn secondary">Sauvegarder maintenant</button></form><p class="muted"><a href="/gpo/backups">Voir les sauvegardes</a></p></div>
+<p class="muted">Chaque modification est journalisée. Les paramètres de la stratégie (SYSVOL) se modifient dans la console GPMC.</p>"#,
                 link_form=link_form, c=e(csrf), g=e(guid), status_opts=status_opts)
         }
     };

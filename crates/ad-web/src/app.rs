@@ -357,6 +357,22 @@ pub struct GuidQuery {
     #[serde(default)] pub guid: String,
 }
 
+/// Sauvegarde d'une GPO (`guid`) ou suppression d'une sauvegarde (`id`, `confirm`).
+#[derive(Deserialize)]
+pub struct GpoBackupForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub guid: String,
+    #[serde(default)] pub id: String,
+    #[serde(default)] pub confirm: String,
+}
+
+/// Stratégies résultantes d'un objet : `kind` = `user`, `computer` ou `ou` (les deux parties).
+#[derive(Deserialize)]
+pub struct ResultantQuery {
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub kind: String,
+}
+
 /// Formulaire du mot de passe de l'utilisateur connecté (F16).
 #[derive(Debug, Deserialize, Default)]
 pub struct OwnPasswordForm {
@@ -621,6 +637,8 @@ fn success_message(event: &str) -> Option<&'static str> {
         "gpo_link" => "Liens de la stratégie mis à jour.",
         "gpo_status" => "État de la stratégie modifié.",
         "gpo_inheritance" => "Héritage des stratégies modifié.",
+        "gpo_backup" => "Sauvegarde de la stratégie enregistrée.",
+        "gpo_backup_delete" => "Sauvegarde supprimée.",
         "history_revert" => "Changement annulé.",
         "restore_deleted" => "Objet restauré depuis la corbeille.",
         "laps_configure" => "Configuration LAPS appliquée.",
@@ -935,6 +953,10 @@ pub fn router(state: AppState) -> Router {
         .route("/update/rollback", post(update_rollback))
         .route("/gpo", get(gpo_list))
         .route("/gpo/detail", get(gpo_detail))
+        .route("/gpo/resultant", get(gpo_resultant))
+        .route("/gpo/backups", get(gpo_backups))
+        .route("/gpo/backup", post(gpo_backup))
+        .route("/gpo/backups/delete", post(gpo_backup_delete))
         .route("/gpo/link", post(gpo_link))
         .route("/gpo/status", post(gpo_status))
         .route("/gpo/inheritance", post(gpo_inheritance))
@@ -2886,6 +2908,74 @@ async fn gpo_list(State(st): State<AppState>, headers: header::HeaderMap) -> Res
     }
 }
 
+/// Stratégies résultantes d'un compte, d'un ordinateur ou d'une OU (lecture seule, calcul à partir des liens).
+async fn gpo_resultant(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<ResultantQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
+    if !dn_within(&q.dn, &ctx.base_dn) {
+        audit_result(&st, "gpo_resultant_denied_dn", &session.username, &ctx.domain, &q.dn);
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "DN hors du domaine actif.");
+    }
+    let sides: &[ad_core::gpo_rsop::Side] = match q.kind.as_str() {
+        "user" => &[ad_core::gpo_rsop::Side::User],
+        "computer" => &[ad_core::gpo_rsop::Side::Computer],
+        _ => &[ad_core::gpo_rsop::Side::Computer, ad_core::gpo_rsop::Side::User],
+    };
+    let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), q.dn.clone());
+    let res = run_blocking(move || Ok((dir.gpo_chain(&c2, &dn)?, dir.list_gpos(&c2, 2000)?))).await;
+    let (chain, gpos) = match res { Ok(v)=>v, Err(e)=>return page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()) };
+    let results: Vec<(ad_core::gpo_rsop::Side, Vec<ad_core::gpo_rsop::AppliedGpo>)> =
+        sides.iter().map(|s| (*s, ad_core::gpo_rsop::resultant(&chain, &gpos, *s))).collect();
+    let back = match q.kind.as_str() {
+        "user" => (format!("/users/detail?dn={}", h::urlencode(&q.dn)), "← Retour à la fiche"),
+        "computer" => ("/computers".to_string(), "← Retour aux ordinateurs"),
+        _ => ("/ous".to_string(), "← Retour aux unités d'organisation"),
+    };
+    html(StatusCode::OK, h::gpo_resultant_page(&session.csrf, &q.dn, &chain, &results, (&back.0, back.1)))
+}
+
+fn gpo_backup_root(st: &AppState) -> std::path::PathBuf { st.config.data_dir.join("gpo-backups") }
+
+/// Sauvegardes des GPO du domaine actif (Admin).
+async fn gpo_backups(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match session.active_context() { Some(c)=>c.clone(), None=>return redirect("/domains") };
+    if !ctx.role.allows(Permission::ManageGpo) {
+        audit_result(&st, "gpo_backups_denied_role", &session.username, &ctx.domain, "");
+        return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "Page réservée au rôle Admin.");
+    }
+    let (root, domain) = (gpo_backup_root(&st), ctx.domain.clone());
+    let list = tokio::task::spawn_blocking(move || ad_core::gpo_backup::list(&root, &domain)).await.unwrap_or_default();
+    html(StatusCode::OK, h::gpo_backups_page(&session.csrf, &list, st.config.sysvol_root.as_deref()))
+}
+
+/// Copie le dossier SYSVOL et les attributs d'une GPO dans `data/gpo-backups` (lecture seule sur l'annuaire).
+async fn gpo_backup(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GpoBackupForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "gpo_backup") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "gpo_backup", Permission::ManageGpo) { return r; }
+    let Some(guid) = ad_core::models::normalize_guid(&f.guid) else { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "GUID de GPO invalide."); };
+    let (dir, c2, g2, root, sysvol, actor) = (st.directory.clone(), w.ctx.clone(), guid.clone(), gpo_backup_root(&st),
+        st.config.sysvol_root.clone(), w.session.username.clone());
+    match audited(&st, &w, "gpo_backup", &guid, move || {
+        let detail = dir.get_gpo(&c2, &g2)?.ok_or_else(|| AdError::NotFound(g2.clone()))?;
+        let src = ad_core::gpo_backup::source_dir(&detail, &c2.domain, sysvol.as_deref())?;
+        std::fs::create_dir_all(&root)?;
+        ad_core::gpo_backup::backup(&root, &src, &detail, &c2.domain, &actor)
+    }).await {
+        Ok(_) => redirect("/gpo/backups"), Err(r) => r,
+    }
+}
+
+async fn gpo_backup_delete(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GpoBackupForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "gpo_backup_delete") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "gpo_backup_delete", Permission::ManageGpo) { return r; }
+    if let Err(r) = require_confirm(&w, &f.confirm) { return r; }
+    let (root, domain, id) = (gpo_backup_root(&st), w.ctx.domain.clone(), f.id.clone());
+    match audited(&st, &w, "gpo_backup_delete", &f.id, move || ad_core::gpo_backup::delete(&root, &domain, &id).map(|_| ())).await {
+        Ok(()) => redirect("/gpo/backups"), Err(r) => r,
+    }
+}
+
 /// Détail d'une GPO par GUID (F8), lecture seule.
 async fn gpo_detail(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<GuidQuery>) -> Response {
     let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
@@ -4370,6 +4460,7 @@ mod tests {
             alert_interval: Duration::from_secs(3600), alert_expiry_days: 14,
             mfa_required: false, mfa_enrollment: true, mfa_recovery_codes: vec![], history_auto_daily: false,
             update_repo: "o/r".into(), update_pubkey: String::new(), update_token: String::new(), update_check_hours: 0,
+            sysvol_root: None,
         };
         let mock = Arc::new(MockDirectory::default());
         let state = AppState {
@@ -5167,6 +5258,31 @@ mod tests {
         // GUID inconnu -> 404 ; GUID malformé -> 500 (erreur de direction).
         let (nf, _) = get_body(&app, "/gpo/detail?guid=invalide", &admin).await;
         assert!(nf == StatusCode::NOT_FOUND || nf == StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn resultant_gpos_are_computed_for_users_computers_and_ous() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let srv = h::urlencode("CN=SRV-AD01,OU=Serveurs,DC=selest,DC=local");
+        let (code, body) = get_body(&app, &format!("/gpo/resultant?kind=computer&dn={srv}"), &reader).await;
+        assert_eq!(code, StatusCode::OK, "lecture ouverte à tout compte connecté");
+        assert!(body.contains("Configuration ordinateur") && !body.contains("Configuration utilisateur"), "{body}");
+        assert!(body.contains("Politique mot de passe") && body.contains("imposée") && body.contains("filtrage de sécurité"));
+        assert!(body.contains("1 lien(s) écarté(s)") && body.contains("lien désactivé"), "lien désactivé de l'OU Serveurs expliqué");
+        // OU : les deux parties ; utilisateur : partie utilisateur seule, lien depuis la fiche.
+        let (_, ou) = get_body(&app, &format!("/gpo/resultant?kind=ou&dn={}", h::urlencode("OU=Serveurs,DC=selest,DC=local")), &reader).await;
+        assert!(ou.contains("Configuration ordinateur") && ou.contains("Configuration utilisateur"));
+        let (_, ous) = get_body(&app, "/ous", &reader).await;
+        assert!(ous.contains("/gpo/resultant?kind=ou&amp;dn="));
+        let (_, computers) = get_body(&app, "/computers", &reader).await;
+        assert!(computers.contains("/gpo/resultant?kind=computer&amp;dn="), "lien visible en lecture seule");
+        // Hors du domaine actif : refusé et journalisé.
+        let (denied, _) = get_body(&app, &format!("/gpo/resultant?dn={}", h::urlencode("CN=x,DC=autre,DC=local")), &reader).await;
+        assert_eq!(denied, StatusCode::FORBIDDEN);
+        assert!(st.audit.tail(5).unwrap().iter().any(|e| e["event"] == "gpo_resultant_denied_dn"));
     }
 
     #[tokio::test]
@@ -6018,6 +6134,43 @@ mod tests {
         assert_ne!(post(&app, &st, "/update/apply", &admin, &[("confirm", "1")], None).await.status(), StatusCode::OK);
         assert_eq!(std::fs::read(&hooks.exe).unwrap(), b"binaire-actuel");
         assert_eq!(hooks.restarted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn gpo_backups_copy_sysvol_and_are_admin_only() {
+        use ad_core::mock_dir::MOCK_GPO1;
+        let dir = tempfile::tempdir().unwrap();
+        let sysvol = tempfile::tempdir().unwrap();
+        let gpo_dir = sysvol.path().join("Policies").join(MOCK_GPO1);
+        std::fs::create_dir_all(gpo_dir.join("Machine")).unwrap();
+        std::fs::write(gpo_dir.join("GPT.INI"), "[General]\r\nVersion=3\r\n").unwrap();
+        std::fs::write(gpo_dir.join("Machine").join("Registry.pol"), "PReg").unwrap();
+        let mut st = test_state(dir.path(), "");
+        let mut cfg = (*st.config).clone();
+        cfg.sysvol_root = Some(sysvol.path().into());
+        st.config = Arc::new(cfg);
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(get_body(&app, "/gpo/backups", &operator).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/gpo/backup", &operator, &[("guid", MOCK_GPO1)], None).await.status(), StatusCode::FORBIDDEN);
+        let (_, detail) = get_body(&app, &format!("/gpo/detail?guid={}", h::urlencode(MOCK_GPO1)), &admin).await;
+        assert!(detail.contains("action=\"/gpo/backup\""), "bouton Sauvegarder sur la fiche (Admin)");
+        assert_eq!(post(&app, &st, "/gpo/backup", &admin, &[("guid", MOCK_GPO1)], None).await.status(), StatusCode::SEE_OTHER);
+        let (code, body) = get_body(&app, "/gpo/backups", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Politique mot de passe") && body.contains("2 fichier(s)") && body.contains("Restaurer une stratégie"), "{body}");
+        let list = ad_core::gpo_backup::list(&dir.path().join("gpo-backups"), &ctx_of(&st, &admin).domain);
+        assert_eq!(list.len(), 1);
+        assert!(dir.path().join("gpo-backups").join(&list[0].id).join("sysvol/Machine/Registry.pol").is_file());
+        // Suppression : confirmation exigée, identifiant forgé refusé.
+        let id = list[0].id.clone();
+        assert_eq!(post(&app, &st, "/gpo/backups/delete", &admin, &[("id", &id)], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_ne!(post(&app, &st, "/gpo/backups/delete", &admin, &[("id", "../.."), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/gpo/backups/delete", &admin, &[("id", &id), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(ad_core::gpo_backup::list(&dir.path().join("gpo-backups"), "selest.local").is_empty());
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+        assert!(log.contains("gpo_backup_ok") && log.contains("gpo_backup_delete_ok") && log.contains("gpo_backup_denied_role"), "{log}");
     }
 
     #[tokio::test]

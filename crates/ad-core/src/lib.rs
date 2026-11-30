@@ -33,6 +33,8 @@ pub mod update;
 pub mod gplink;
 pub mod favorites;
 pub mod security_audit;
+pub mod gpo_rsop;
+pub mod gpo_backup;
 
 use thiserror::Error;
 
