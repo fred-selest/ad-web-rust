@@ -384,6 +384,30 @@ fn gpo_from_entry(e: &SearchEntry) -> Gpo {
     }
 }
 
+/// Attribut sans tenir compte de la casse du nom (AD renvoie la casse du schéma).
+fn attr_ci(entry: &SearchEntry, name: &str) -> String {
+    entry.attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).and_then(|(_, v)| v.first()).cloned().unwrap_or_default()
+}
+
+fn profile_from_entry(e: &SearchEntry) -> crate::models::UserProfile {
+    use crate::models::{filetime_to_iso, generalized_to_iso};
+    let a = |n: &str| attr_ci(e, n);
+    let pwd = a("pwdLastSet");
+    crate::models::UserProfile {
+        upn: a("userPrincipalName"),
+        created: generalized_to_iso(&a("whenCreated")), changed: generalized_to_iso(&a("whenChanged")),
+        must_change: pwd.trim() == "0", pwd_last_set: filetime_to_iso(&pwd),
+        pwd_expires: filetime_to_iso(&a("msDS-UserPasswordExpiryTimeComputed")),
+        account_expires: filetime_to_iso(&a("accountExpires")),
+        logon_count: a("logonCount").trim().parse().unwrap_or(0), bad_pwd_count: a("badPwdCount").trim().parse().unwrap_or(0),
+        last_bad_pwd: filetime_to_iso(&a("badPasswordTime")),
+        description: a("description"), department: a("department"), title: a("title"), company: a("company"),
+        manager: a("manager"), phone: a("telephoneNumber"), mobile: a("mobile"), office: a("physicalDeliveryOfficeName"),
+        employee_id: a("employeeID"), home_directory: a("homeDirectory"), home_drive: a("homeDrive"),
+        script_path: a("scriptPath"), profile_path: a("profilePath"),
+    }
+}
+
 fn attr(entry: &SearchEntry, name: &str) -> String {
     entry.attrs.get(name).and_then(|v| v.first()).cloned().unwrap_or_default()
 }
@@ -1103,6 +1127,16 @@ impl Directory for LdapDirectory {
 
     /// F9 : partages déclarés dans l'annuaire. `objectClass=volume` porte les attributs
     /// `cn`/`name`, `uNCName` (chemin), `description`, `hostComputer` (lecture seule).
+    fn user_profile(&self, ctx: &AuthContext, dn: &str) -> Result<Option<crate::models::UserProfile>> {
+        if !dn_within(dn, &ctx.base_dn) { return Err(AdError::Directory("compte hors du domaine actif".into())); }
+        let found = self.search_entries(ctx, dn, Scope::Base, "(objectClass=user)", &[
+            "userPrincipalName", "whenCreated", "whenChanged", "pwdLastSet", "msDS-UserPasswordExpiryTimeComputed",
+            "accountExpires", "logonCount", "badPwdCount", "badPasswordTime", "description", "department", "title",
+            "company", "manager", "telephoneNumber", "mobile", "physicalDeliveryOfficeName", "employeeID",
+            "homeDirectory", "homeDrive", "scriptPath", "profilePath"], 1)?;
+        Ok(found.first().map(profile_from_entry))
+    }
+
     fn fsmo_roles(&self, ctx: &AuthContext) -> Result<Vec<crate::models::FsmoRole>> {
         self.context(&ctx.id)?;
         Ok(crate::forest::read_fsmo(ctx, self))

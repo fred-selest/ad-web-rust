@@ -1395,7 +1395,10 @@ async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Que
     let plan: Vec<String> = offboarding::build_offboard_plan(&user, "l'emplacement choisi ci-dessous")
         .into_iter().map(|s| s.detail).collect();
     let fav = st.favorites.contains(&ctx.domain, &session.username, &user.dn);
-    html(StatusCode::OK, h::user_detail_page(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete), fav, &ous, &ctx.base_dn))
+    // Fiche détaillée : facultative, une lecture impossible n'empêche pas d'afficher le compte.
+    let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), user.dn.clone());
+    let profile = run_blocking(move || dir.user_profile(&c2, &dn)).await.ok().flatten();
+    html(StatusCode::OK, h::user_detail_full(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete), fav, &ous, &ctx.base_dn, profile.as_ref()))
 }
 
 async fn user_disable(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
@@ -6402,6 +6405,19 @@ mod tests {
         // CSRF exigé.
         let bad = post(&app, &st, "/tools/password", &reader, &[("password", "x")], Some("faux")).await;
         assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn user_detail_shows_profile_password_expiry_and_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let dn = h::urlencode("CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local");
+        let (code, body) = get_body(&app, &format!("/users/detail?dn={dn}"), &session_cookie(&st, Role::ReadOnly)).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Organisation") && body.contains("Comptabilité") && body.contains("Assistant comptable"), "{body}");
+        assert!(body.contains("Mot de passe expire") && body.contains("badge warn\">dans "), "expiration proche signalée");
+        assert!(body.contains("/users/detail?dn=CN%3DDirection") && body.contains("Profil Windows") && body.contains("srv-fichiers"));
     }
 
     #[tokio::test]

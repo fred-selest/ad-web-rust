@@ -80,6 +80,8 @@ pub trait Directory: Send + Sync {
     /// supplémentaires de la forêt (`uPNSuffixes` de `CN=Partitions`).
     fn upn_suffixes(&self, ctx: &AuthContext) -> Result<Vec<String>> { Ok(vec![ctx.domain.to_ascii_lowercase()]) }
     /// Vue forêt (domaines crossRef, niveaux fonctionnels, approbations). Lecture seule.
+    /// Fiche détaillée d'un compte (dates, mot de passe, organisation, profil).
+    fn user_profile(&self, _ctx: &AuthContext, _dn: &str) -> Result<Option<crate::models::UserProfile>> { Err(unsupported("fiche détaillée")) }
     /// Titulaires des cinq rôles FSMO.
     fn fsmo_roles(&self, _ctx: &AuthContext) -> Result<Vec<crate::models::FsmoRole>> { Err(unsupported("rôles FSMO")) }
     fn forest_snapshot(&self, _ctx: &AuthContext, _limit: usize) -> Result<crate::forest::ForestSnapshot> {

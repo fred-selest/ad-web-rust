@@ -434,6 +434,58 @@ pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_
 }
 
 pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str) -> String {
+    user_detail_full(csrf, u, plan, can_write, can_delete, favorite, ous, base_dn, None)
+}
+
+/// Jours avant une date RFC 3339 (négatif si passée).
+fn days_until(raw: Option<&str>) -> Option<i64> {
+    raw.and_then(|r| chrono::DateTime::parse_from_rfc3339(r).ok())
+        .map(|d| (d.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_days())
+}
+
+/// Cartes « Organisation », « Compte et mot de passe » et « Profil Windows » de la fiche détaillée.
+fn profile_cards(p:&ad_core::models::UserProfile, password_never_expires:bool) -> String {
+    let v = |s: &str| if s.trim().is_empty() { "<span class=\"muted\">—</span>".to_string() } else { e(s) };
+    let manager = if p.manager.is_empty() { v("") } else { format!("<a href=\"/users/detail?dn={}\">{}</a>", urlencode(&p.manager), e(&rdn_value(&p.manager))) };
+    let pwd_exp = if password_never_expires { "<span class=\"badge warn\">n'expire jamais</span>".to_string() } else {
+        match (p.pwd_expires.as_deref(), days_until(p.pwd_expires.as_deref())) {
+            (Some(d), Some(n)) if n < 0 => format!("<span class=\"badge bad\">expiré</span> le {}", e(&fmt_date(d))),
+            (Some(d), Some(n)) if n <= 14 => format!("{} <span class=\"badge warn\">dans {n} j</span>", e(&fmt_date(d))),
+            (Some(d), Some(n)) => format!("{} <span class=\"muted\">(dans {n} j)</span>", e(&fmt_date(d))),
+            _ => "<span class=\"muted\">non calculée</span>".to_string(),
+        }
+    };
+    let pwd_set = if p.must_change { "<span class=\"badge warn\">à changer à la prochaine connexion</span>".to_string() }
+        else { e(&p.pwd_last_set.as_deref().map(fmt_date).unwrap_or_else(|| "—".into())) };
+    let acc_exp = match (p.account_expires.as_deref(), days_until(p.account_expires.as_deref())) {
+        (Some(d), Some(n)) if n < 0 => format!("<span class=\"badge bad\">expiré</span> le {}", e(&fmt_date(d))),
+        (Some(d), Some(n)) if n <= 30 => format!("{} <span class=\"badge warn\">dans {n} j</span>", e(&fmt_date(d))),
+        (Some(d), _) => e(&fmt_date(d)),
+        _ => "jamais".to_string(),
+    };
+    let bad = if p.bad_pwd_count == 0 { "aucun".to_string() } else {
+        format!("<span class=\"badge warn\">{}</span>{}", p.bad_pwd_count, p.last_bad_pwd.as_deref().map(|d| format!(" dernier le {}", e(&fmt_date(d)))).unwrap_or_default()) };
+    let profile_rows: Vec<(&str, String)> = [("Dossier de base", if p.home_directory.is_empty() { String::new() } else { format!("{} {}", p.home_drive, p.home_directory).trim().to_string() }),
+        ("Script de connexion", p.script_path.clone()), ("Profil itinérant", p.profile_path.clone())]
+        .into_iter().filter(|(_, x)| !x.trim().is_empty()).collect();
+    let profile = if profile_rows.is_empty() { String::new() } else {
+        format!("<div class=\"card\"><h2>Profil Windows</h2><dl class=\"props\">{}</dl></div>",
+            profile_rows.iter().map(|(k, x)| format!("<dt>{k}</dt><dd><code>{}</code></dd>", e(x))).collect::<String>()) };
+    format!(r#"<div class="grid"><div class="card"><h2>Organisation</h2><dl class="props">
+<dt>Service</dt><dd>{dep}</dd><dt>Fonction</dt><dd>{title}</dd><dt>Société</dt><dd>{comp}</dd><dt>Responsable</dt><dd>{manager}</dd>
+<dt>Téléphone</dt><dd>{phone}</dd><dt>Mobile</dt><dd>{mobile}</dd><dt>Bureau</dt><dd>{office}</dd><dt>Matricule</dt><dd>{emp}</dd><dt>Description</dt><dd>{desc}</dd></dl></div>
+<div class="card"><h2>Compte et mot de passe</h2><dl class="props">
+<dt>Identifiant de connexion</dt><dd>{upn}</dd><dt>Créé le</dt><dd>{created}</dd><dt>Modifié le</dt><dd>{changed}</dd>
+<dt>Mot de passe changé</dt><dd>{pwd_set}</dd><dt>Mot de passe expire</dt><dd>{pwd_exp}</dd><dt>Compte expire</dt><dd>{acc_exp}</dd>
+<dt>Connexions</dt><dd>{logons}</dd><dt>Échecs de mot de passe</dt><dd>{bad}</dd></dl></div></div>{profile}"#,
+        dep=v(&p.department), title=v(&p.title), comp=v(&p.company), manager=manager, phone=v(&p.phone), mobile=v(&p.mobile),
+        office=v(&p.office), emp=v(&p.employee_id), desc=v(&p.description), upn=v(&p.upn),
+        created=e(&p.created.as_deref().map(fmt_date).unwrap_or_else(|| "—".into())), changed=e(&p.changed.as_deref().map(fmt_date).unwrap_or_else(|| "—".into())),
+        pwd_set=pwd_set, pwd_exp=pwd_exp, acc_exp=acc_exp, logons=p.logon_count, bad=bad, profile=profile)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn user_detail_full(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str, profile:Option<&ad_core::models::UserProfile>) -> String {
     let steps: String = plan.iter().map(|s| format!("<li>{}</li>", e(s))).collect();
     let toggle = if u.enabled {
         format!(r#"<div class="card"><h2>Désactiver le compte</h2><p class="hint">La personne ne peut plus se connecter ; rien n'est supprimé et le compte se réactive à tout moment.</p><form method="post" action="/users/disable">
@@ -494,7 +546,7 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
 <dt>Dernière connexion</dt><dd>{last}</dd>
 <dt>Groupes</dt><dd>{grp}</dd>
 <dt>Stratégies (GPO)</dt><dd><a href="/gpo/resultant?kind=user&amp;dn={dnu}">Voir les stratégies appliquées</a></dd>
-</dl><details class="tech"><summary>Détails techniques</summary><p><code>{dn}</code></p></details></div>{actions}
+</dl><details class="tech"><summary>Détails techniques</summary><p><code>{dn}</code></p></details></div>{prof}{actions}
 <p><a href="/users">← Retour aux utilisateurs</a></p>"#,
         name=e(if u.display_name.trim().is_empty() { &u.sam_account_name } else { &u.display_name }), sam=e(&u.sam_account_name), dn=e(&u.dn),
         mail=if u.email.is_empty() { "<span class=\"muted\">—</span>".to_string() } else { e(&u.email) },
@@ -503,7 +555,7 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
         pne=if u.password_never_expires {"<span class=\"badge warn\">n'expire jamais</span>"} else {"expire selon la stratégie du domaine"},
         last=e(&u.last_logon.as_deref().map(fmt_date).unwrap_or_else(|| "jamais".into())),
         grp=group_tags(&u.groups, usize::MAX),
-        actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite), dnu=urlencode(&u.dn));
+        actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite), dnu=urlencode(&u.dn), prof=profile.map(|p| profile_cards(p, u.password_never_expires)).unwrap_or_default());
     layout_at("/users", "Fiche utilisateur", csrf, &body)
 }
 
@@ -2242,6 +2294,16 @@ mod tests {
         let h = user_detail_page("t", &u, &[], true, false, false, &ous, "DC=x");
         let i = h.find("action=\"/users/move\"").unwrap(); let f = &h[i..i + h[i..].find("</form>").unwrap()];
         assert!(!f.contains("value=\"OU=Postes,DC=x\"") && f.contains("CN=Users,DC=x"), "{f}");
+    }
+
+    #[test]
+    fn profile_cards_flag_expired_and_must_change() {
+        let p = ad_core::models::UserProfile { must_change: true, pwd_expires: Some("2020-01-01T00:00:00Z".into()),
+            account_expires: Some("2020-02-01T00:00:00Z".into()), bad_pwd_count: 3, manager: "CN=Chef\\, Paul,OU=X,DC=x".into(), ..Default::default() };
+        let h = profile_cards(&p, false);
+        assert!(h.contains("à changer à la prochaine connexion") && h.matches("badge bad\">expiré").count() == 2, "{h}");
+        assert!(h.contains(">Chef, Paul</a>") && !h.contains("Profil Windows"));
+        assert!(profile_cards(&p, true).contains("n'expire jamais"));
     }
 
     #[test]

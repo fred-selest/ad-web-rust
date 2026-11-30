@@ -156,6 +156,15 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.23.0 — fiche utilisateur détaillée
+
+1. Fiche utilisateur (portée de `/users/<dn>/overview`) : organisation (service, fonction, société, responsable
+   cliquable, téléphones, bureau, matricule, description), compte et mot de passe (identifiant de connexion,
+   création, modification, dernier changement ou « à changer », expiration calculée par AD
+   `msDS-UserPasswordExpiryTimeComputed` avec alerte à 14 jours, expiration du compte, nombre de connexions,
+   échecs de mot de passe), profil Windows (dossier de base, script, profil itinérant). Lecture facultative :
+   une erreur n'empêche pas l'affichage du compte.
+
 ## v1.22.0 — page Domaines complète
 
 1. `/domains` (porté de la page « Domaines » Python : forêt, approbations, contrôleurs) : domaines connectés avec

@@ -718,6 +718,45 @@ pub fn filetime_to_iso(raw: &str) -> Option<String> {
     chrono::DateTime::from_timestamp(secs, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
+/// Date LDAP `GeneralizedTime` (`20240115103000.0Z`) en ISO 8601 ; `None` si illisible.
+pub fn generalized_to_iso(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let d = t.get(..14)?;
+    if !d.chars().all(|c| c.is_ascii_digit()) { return None; }
+    Some(format!("{}-{}-{}T{}:{}:{}Z", &d[..4], &d[4..6], &d[6..8], &d[8..10], &d[10..12], &d[12..14]))
+}
+
+/// Fiche détaillée d'un compte (porté de `/users/<dn>/overview`) : attributs absents = vides.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserProfile {
+    pub upn: String,
+    pub created: Option<String>,
+    pub changed: Option<String>,
+    /// Dernier changement de mot de passe ; `None` avec `must_change` = à changer à la prochaine connexion.
+    pub pwd_last_set: Option<String>,
+    pub must_change: bool,
+    /// Expiration calculée par AD (`msDS-UserPasswordExpiryTimeComputed`) ; `None` = n'expire pas ou inconnu.
+    pub pwd_expires: Option<String>,
+    /// Expiration du compte (`accountExpires`) ; `None` = jamais.
+    pub account_expires: Option<String>,
+    pub logon_count: u32,
+    pub bad_pwd_count: u32,
+    pub last_bad_pwd: Option<String>,
+    pub description: String,
+    pub department: String,
+    pub title: String,
+    pub company: String,
+    pub manager: String,
+    pub phone: String,
+    pub mobile: String,
+    pub office: String,
+    pub employee_id: String,
+    pub home_directory: String,
+    pub home_drive: String,
+    pub script_path: String,
+    pub profile_path: String,
+}
+
 /// Statistiques de comptes du tableau de bord (comptes personnes, groupes, ordinateurs, OU).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountStats {
@@ -853,6 +892,13 @@ mod tests {
         assert_eq!(parse_gplink(l, g), Some((true, true)));
         assert_eq!(parse_gplink(l, "{AAAAAAAA-016D-11D2-945F-00C04FB984F9}"), Some((false, false)));
         assert_eq!(parse_gplink(l, "{BBBBBBBB-016D-11D2-945F-00C04FB984F9}"), None);
+    }
+
+    #[test]
+    fn generalized_time_is_converted() {
+        assert_eq!(generalized_to_iso("20240115103005.0Z").as_deref(), Some("2024-01-15T10:30:05Z"));
+        assert_eq!(generalized_to_iso("2024"), None);
+        assert_eq!(generalized_to_iso("2024011510300x.0Z"), None);
     }
 
     #[test]

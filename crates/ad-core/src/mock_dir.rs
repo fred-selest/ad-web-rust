@@ -795,6 +795,22 @@ impl Directory for MockDirectory {
             functional_levels: vec!["Forêt : Windows Server 2016".into(), "Domaine : Windows Server 2016".into()], trusts: Vec::new(), truncated: false })
     }
 
+    fn user_profile(&self, ctx: &AuthContext, dn: &str) -> Result<Option<crate::models::UserProfile>> {
+        let st = self.state()?;
+        let Some(u) = st.users.get(&ctx.domain).ok_or(AdError::Session)?.iter().find(|u| u.dn.eq_ignore_ascii_case(dn)) else { return Ok(None) };
+        let expires = if u.password_never_expires { None } else { Some((chrono::Utc::now() + chrono::Duration::days(9)).format("%Y-%m-%dT%H:%M:%SZ").to_string()) };
+        Ok(Some(crate::models::UserProfile {
+            upn: format!("{}@{}", u.sam_account_name, ctx.domain), created: Some("2023-03-01T08:00:00Z".into()),
+            changed: Some("2026-11-20T09:00:00Z".into()), pwd_last_set: Some("2026-09-01T08:00:00Z".into()), must_change: false,
+            pwd_expires: expires, account_expires: None, logon_count: 412, bad_pwd_count: u32::from(u.locked) * 5,
+            last_bad_pwd: None, description: String::new(), department: "Comptabilité".into(), title: "Assistant comptable".into(),
+            company: "Selest".into(), manager: format!("CN=Direction,CN=Users,{}", ctx.base_dn), phone: "01 23 45 67 89".into(),
+            mobile: String::new(), office: "Paris".into(), employee_id: String::new(),
+            home_directory: format!("\\\\srv-fichiers\\perso$\\{}", u.sam_account_name), home_drive: "H:".into(),
+            script_path: String::new(), profile_path: String::new(),
+        }))
+    }
+
     fn fsmo_roles(&self, ctx: &AuthContext) -> Result<Vec<crate::models::FsmoRole>> {
         self.state()?.users.get(&ctx.domain).ok_or(AdError::Session)?;
         Ok(crate::forest::fsmo_objects(&ctx.base_dn).into_iter().map(|(role, _)| crate::models::FsmoRole {
