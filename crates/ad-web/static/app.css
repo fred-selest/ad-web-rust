@@ -297,3 +297,5 @@ ul{padding-left:20px}li{margin:4px 0}
   --chart-1:#5b97ff;--chart-2:#5f6b7c;--chart-3:#ffb35c;--chart-4:#ff8a7d;--chart-track:#243042;
   --focus:#5b97ff;--shadow-sm:none;--shadow-md:none;
 }
+h2.section{margin:24px 0 8px;font-size:1.1rem}
+ul.plain{list-style:none;padding:0;margin:8px 0}ul.plain li{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)}

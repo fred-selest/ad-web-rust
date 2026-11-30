@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn appcmd_and_netsh_parsing() {
-        let out = "SITE \"Default Web Site\" (id:1,bindings:http/*:80:,net.tcp/808:*,net.pipe/*,https/*:443:,https/192.168.10.252:8443:os.selest.local,state:Started)\r\n\
+        let out = "SITE \"Default Web Site\" (id:1,bindings:http/*:80:,net.tcp/808:*,net.pipe/*,https/*:443:,https/192.0.2.252:8443:os.selest.local,state:Started)\r\n\
                    SITE \"WSUS Administration\" (id:2,bindings:http/*:8530:,https/*:8531:,state:Started)\r\n";
         let b = parse_appcmd_sites(out);
         assert_eq!(b.len(), 5);

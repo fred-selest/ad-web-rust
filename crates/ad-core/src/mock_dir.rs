@@ -46,7 +46,7 @@ impl Default for MockDirectory {
     fn default() -> Self {
         Self {
             disconnected: Mutex::new(Vec::new()),
-            dns: Mutex::new(HashMap::from([("intranet.selest.local".to_string(), vec![std::net::Ipv4Addr::new(192, 168, 10, 20)])])),
+            dns: Mutex::new(HashMap::from([("intranet.selest.local".to_string(), vec![std::net::Ipv4Addr::new(192, 0, 2, 20)])])),
             enroll_grants: Mutex::new(Vec::new()),
             state: Mutex::new(State {
                 contexts: HashMap::new(),
@@ -86,21 +86,21 @@ impl MockDirectory {
             User {
                 dn: format!("CN=Jean Dupont,OU=Utilisateurs,{suffix}"),
                 sam_account_name: "jdupont".into(), display_name: "Jean Dupont".into(),
-                email: "jean.dupont@selest.info".into(), enabled: true, locked: false,
+                email: "jean.dupont@exemple.fr".into(), enabled: true, locked: false,
                 password_never_expires: false, last_logon: Some("2026-11-25T09:12:00Z".into()),
                 groups: vec!["Domain Admins".into(), "Direction".into()],
             },
             User {
                 dn: format!("CN=Marie Martin,OU=Utilisateurs,{suffix}"),
                 sam_account_name: "mmartin".into(), display_name: "Marie Martin".into(),
-                email: "marie.martin@selest.info".into(), enabled: false, locked: true,
+                email: "marie.martin@exemple.fr".into(), enabled: false, locked: true,
                 password_never_expires: false, last_logon: Some("2026-10-02T14:30:00Z".into()),
                 groups: vec!["Utilisateurs du Domaine".into()],
             },
             User {
                 dn: format!("CN=Service Sauvegarde,OU=Comptes de service,{suffix}"),
                 sam_account_name: "svc_backup".into(), display_name: "Service Sauvegarde".into(),
-                email: "backup@selest.info".into(), enabled: true, locked: false,
+                email: "backup@exemple.fr".into(), enabled: true, locked: false,
                 password_never_expires: true, last_logon: None,
                 groups: vec!["Backup Operators".into()],
             },
@@ -787,6 +787,55 @@ impl Directory for MockDirectory {
         let mut st = self.state()?;
         st.gp_links.entry(dn.to_ascii_lowercase()).or_default().0 = value.to_string();
         Ok(())
+    }
+
+    fn forest_snapshot(&self, ctx: &AuthContext, _limit: usize) -> Result<crate::forest::ForestSnapshot> {
+        self.state()?.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        Ok(crate::forest::ForestSnapshot { root_dn: format!("CN=Configuration,{}", ctx.base_dn), domains: vec![ctx.domain.clone()],
+            functional_levels: vec!["Forêt : Windows Server 2016".into(), "Domaine : Windows Server 2016".into()], trusts: Vec::new(), truncated: false })
+    }
+
+    fn rename_user(&self, ctx: &AuthContext, dn: &str, r: &crate::models::UserRename) -> Result<String> {
+        let mut st = self.state()?;
+        let users = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        if !r.sam.is_empty() && users.iter().any(|u| !u.dn.eq_ignore_ascii_case(dn) && u.sam_account_name.eq_ignore_ascii_case(&r.sam)) {
+            return Err(AdError::Directory(format!("l'identifiant {} est déjà utilisé", r.sam)));
+        }
+        let parent = crate::offboarding::parent_dn(dn).ok_or_else(|| AdError::Directory("DN invalide".into()))?.to_string();
+        let new_dn = format!("CN={},{parent}", crate::security::escape_dn_value(&r.display_name));
+        if users.iter().any(|u| !u.dn.eq_ignore_ascii_case(dn) && u.dn.eq_ignore_ascii_case(&new_dn)) {
+            return Err(AdError::Directory(format!("un objet « {} » existe déjà dans cette OU", r.display_name)));
+        }
+        let u = users.iter_mut().find(|u| u.dn.eq_ignore_ascii_case(dn)).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        u.display_name = r.display_name.clone();
+        if !r.sam.is_empty() { u.sam_account_name = r.sam.clone(); }
+        if !r.email.is_empty() { u.email = r.email.clone(); }
+        u.dn = new_dn.clone();
+        Ok(new_dn)
+    }
+
+    fn user_profile(&self, ctx: &AuthContext, dn: &str) -> Result<Option<crate::models::UserProfile>> {
+        let st = self.state()?;
+        let Some(u) = st.users.get(&ctx.domain).ok_or(AdError::Session)?.iter().find(|u| u.dn.eq_ignore_ascii_case(dn)) else { return Ok(None) };
+        let expires = if u.password_never_expires { None } else { Some((chrono::Utc::now() + chrono::Duration::days(9)).format("%Y-%m-%dT%H:%M:%SZ").to_string()) };
+        Ok(Some(crate::models::UserProfile {
+            upn: format!("{}@{}", u.sam_account_name, ctx.domain),
+            given_name: u.display_name.split_whitespace().next().unwrap_or("").into(),
+            surname: u.display_name.split_whitespace().skip(1).collect::<Vec<_>>().join(" "), created: Some("2023-03-01T08:00:00Z".into()),
+            changed: Some("2026-11-20T09:00:00Z".into()), pwd_last_set: Some("2026-09-01T08:00:00Z".into()), must_change: false,
+            pwd_expires: expires, account_expires: None, logon_count: 412, bad_pwd_count: u32::from(u.locked) * 5,
+            last_bad_pwd: None, description: String::new(), department: "Comptabilité".into(), title: "Assistant comptable".into(),
+            company: "Selest".into(), manager: format!("CN=Direction,CN=Users,{}", ctx.base_dn), phone: "01 23 45 67 89".into(),
+            mobile: String::new(), office: "Paris".into(), employee_id: String::new(),
+            home_directory: format!("\\\\srv-fichiers\\perso$\\{}", u.sam_account_name), home_drive: "H:".into(),
+            script_path: String::new(), profile_path: String::new(),
+        }))
+    }
+
+    fn fsmo_roles(&self, ctx: &AuthContext) -> Result<Vec<crate::models::FsmoRole>> {
+        self.state()?.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        Ok(crate::forest::fsmo_objects(&ctx.base_dn).into_iter().map(|(role, _)| crate::models::FsmoRole {
+            role: role.into(), server: "SRV-AD01".into(), site: "Default-First-Site-Name".into(), error: None }).collect())
     }
 
     fn gp_container(&self, ctx: &AuthContext, dn: &str) -> Result<(String, bool)> {

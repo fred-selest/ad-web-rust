@@ -290,7 +290,7 @@ Restreindre la route au rôle `Admin`, ou la retirer si elle ne reflète pas l'a
 ### M12 — Répertoire de données par défaut codé en dur (Linux) : fragile sous Windows/LocalSystem
 `config.rs:66`, `audit.rs:13-15`
 
-Le défaut `/home/admin/workspace/ad-web-rust/data` sous Windows devient `C:\home\admin\…`, créé par `LocalSystem` à la racine du disque : ACL héritées de `C:\` (éventuellement lisibles ou modifiables par des utilisateurs authentifiés). Le journal d'audit peut alors être altéré par un utilisateur local. Le répertoire de travail d'un service est `System32`.
+Le défaut `<dépôt>/data` sous Windows devient `C:\home\admin\…`, créé par `LocalSystem` à la racine du disque : ACL héritées de `C:\` (éventuellement lisibles ou modifiables par des utilisateurs authentifiés). Le journal d'audit peut alors être altéré par un utilisateur local. Le répertoire de travail d'un service est `System32`.
 ```rust
 data_dir: env::var_os("AD_DATA_DIR").map(PathBuf::from)
     .ok_or_else(|| AdError::Config("AD_DATA_DIR requis".into()))?, // ex. C:\ProgramData\ad-web

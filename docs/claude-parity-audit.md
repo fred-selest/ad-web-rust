@@ -1,6 +1,6 @@
 # Audit de parité Python (v1.62.2) → Rust (v0.2.0)
 
-- Référence : `/home/admin/workspace/ad-web-rust-src` (Flask). Portage : `/home/admin/workspace/ad-web-rust` (`crates/ad-web/src/app.rs`, `crates/ad-core/src/*`).
+- Référence : `<sources Python>` (Flask). Portage : `<dépôt>` (`crates/ad-web/src/app.rs`, `crates/ad-core/src/*`).
 - Méthode : lecture statique uniquement (aucun build, test, service ni accès réseau). Aucun secret lu.
 - Chemins Python relatifs à `ad-web-rust-src/`, chemins Rust relatifs à `ad-web-rust/crates/`.
 - Limites : je n'ai pas lu le détail de `core/watchdog.py`, `core/auto_alerts.py`, `core/backup.py`, `password_audit/*` ni des templates. Les lignes qui en dépendent sont marquées « non vérifié ». Le décompte « 57 permissions » est un comptage manuel de `core/granular_permissions.py:16-93`.

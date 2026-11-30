@@ -281,7 +281,7 @@ mod tests {
         User {
             dn: "CN=Jean,OU=Users,DC=selest,DC=local".into(),
             sam_account_name: "jdupont".into(), display_name: "Jean Dupont".into(),
-            email: "jean@selest.info".into(), enabled: true, locked: false,
+            email: "jean@exemple.fr".into(), enabled: true, locked: false,
             password_never_expires: false, last_logon: None,
             groups: vec!["Domain Admins".into(), "Direction".into()],
         }

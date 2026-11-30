@@ -434,6 +434,112 @@ pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_
 }
 
 pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str) -> String {
+    user_detail_full(csrf, u, plan, can_write, can_delete, favorite, ous, base_dn, None, None)
+}
+
+/// Carte « Renommer » : prénom, nom, nom affiché ; identifiant et e-mail en option.
+fn rename_card(csrf:&str, u:&User, p:Option<&ad_core::models::UserProfile>) -> String {
+    let (given, surname, upn) = p.map(|p| (p.given_name.as_str(), p.surname.as_str(), p.upn.as_str())).unwrap_or(("", "", ""));
+    format!(r#"<details class="card" id="renommer"><summary>Renommer (mariage, erreur de saisie…)</summary><form method="post" action="/users/rename">
+<input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
+<div class="form-grid"><fieldset><legend>Nom</legend>
+<label>Prénom<input name="given_name" value="{g}" maxlength="64"></label>
+<label>Nom<input name="surname" value="{s}" maxlength="64" required></label>
+<label>Nom affiché<input name="display_name" value="" maxlength="64" placeholder="{dn_now}"><span class="hint">Vide : construit selon la règle de nommage du domaine. Le nom de l'objet dans l'annuaire suit le nom affiché.</span></label></fieldset>
+<fieldset><legend>Connexion et messagerie (facultatif)</legend>
+<label><input type="checkbox" name="change_login" value="1"> Changer aussi l'identifiant de connexion</label>
+<label>Nouvel identifiant<input name="sam" maxlength="20" placeholder="{sam}"><span class="hint">Vide : proposé par la règle de nommage à partir du nouveau nom. Actuel : <code>{sam}</code> / <code>{upn}</code>.</span></label>
+<label>Nouvelle adresse e-mail<input name="email" type="email" maxlength="254" placeholder="{mail}"><span class="hint">Vide : inchangée.</span></label></fieldset></div>
+<p class="hint">Si l'identifiant change, la personne se connecte avec le nouveau dès maintenant ; son compte Microsoft 365 suit à la prochaine synchronisation. Son dossier de base et son profil Windows ne sont pas renommés.</p>
+<button>Renommer</button></form></details>"#,
+        c=e(csrf), dn=e(&u.dn), g=e(given), s=e(surname), dn_now=e(&u.display_name), sam=e(&u.sam_account_name),
+        upn=e(if upn.is_empty() { "—" } else { upn }), mail=e(if u.email.is_empty() { "—" } else { &u.email }))
+}
+
+/// Licences Microsoft 365 d'un compte, pour la fiche utilisateur.
+pub enum LicenseView {
+    Error(String),
+    NotFound(String),
+    Found { user: ad_core::m365::CloudUser, skus: Vec<ad_core::m365::Sku> },
+}
+
+/// Carte « Licences Microsoft 365 » : licences du compte (retrait avec confirmation) et ajout d'une licence disponible.
+fn license_card(csrf:&str, dn:&str, view:&LicenseView) -> String {
+    let body = match view {
+        LicenseView::Error(m) => format!("<p class=\"muted\">Lecture impossible : {}</p>", e(m)),
+        LicenseView::NotFound(upn) => format!("<p>Aucun compte Microsoft 365 pour <strong>{}</strong>.</p><p class=\"hint\">Le compte n'est peut-être pas encore synchronisé (Entra Connect, jusqu'à 30 min), ou son identifiant diffère dans Microsoft 365.</p>", e(upn)),
+        LicenseView::Found { user, skus } => {
+            let form = |action: &str, sku: &str, label: &str, danger: bool| format!(
+                r#"<form method="post" action="/users/license" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}"><input type="hidden" name="action" value="{a}"><input type="hidden" name="sku" value="{s}">{cf}<button class="{cls}">{l}</button></form>"#,
+                c=e(csrf), dn=e(dn), a=action, s=e(sku), l=e(label), cls=if danger { "danger" } else { "btn" },
+                cf=if danger { "<label><input type=\"checkbox\" name=\"confirm\" value=\"1\" required> confirmer</label>" } else { "" });
+            let name_of = |id: &str| skus.iter().find(|s| s.id.eq_ignore_ascii_case(id)).map(|s| s.label()).unwrap_or_else(|| id.to_string());
+            let current: String = if user.licenses.is_empty() { "<p class=\"muted\">Aucune licence attribuée.</p>".to_string() } else {
+                format!("<ul class=\"plain\">{}</ul>", user.licenses.iter().map(|id| format!("<li><strong>{}</strong> {}</li>", e(&name_of(id)), form("remove", id, "Retirer", true))).collect::<String>()) };
+            let options: String = skus.iter().filter(|s| !user.licenses.iter().any(|l| l.eq_ignore_ascii_case(&s.id))).map(|s| {
+                let avail = s.available();
+                format!("<option value=\"{}\"{}>{} — {}</option>", e(&s.id), if avail <= 0 { " disabled" } else { "" }, e(&s.label()),
+                    if avail <= 0 { "aucune disponible".to_string() } else { format!("{avail} disponible(s) sur {}", s.purchased) })
+            }).collect();
+            let add = if options.is_empty() { String::new() } else {
+                format!(r#"<form method="post" action="/users/license"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}"><input type="hidden" name="action" value="add"><label>Ajouter une licence<select name="sku" required><option value="">— Choisir —</option>{options}</select></label><button>Attribuer</button></form>"#, c=e(csrf), dn=e(dn)) };
+            let warn = if user.usage_location.is_empty() { "<p class=\"hint\"><span class=\"badge warn\">pays d'utilisation absent</span> Microsoft refusera l'attribution tant que le pays n'est pas défini (attribut « c » dans l'AD, ex. FR).</p>" } else { "" };
+            let state = if user.account_enabled { "" } else { " <span class=\"badge off\">connexion bloquée</span>" };
+            format!("<p>Compte <strong>{}</strong>{state}</p>{current}{add}{warn}", e(&user.upn))
+        }
+    };
+    format!(r#"<div class="card" id="licences"><h2>Licences Microsoft 365</h2>{body}<p class="muted">Chaque modification est journalisée. L'effet dans Microsoft 365 (boîte mail, applications) peut prendre quelques minutes.</p></div>"#)
+}
+
+/// Jours avant une date RFC 3339 (négatif si passée).
+fn days_until(raw: Option<&str>) -> Option<i64> {
+    raw.and_then(|r| chrono::DateTime::parse_from_rfc3339(r).ok())
+        .map(|d| (d.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_days())
+}
+
+/// Cartes « Organisation », « Compte et mot de passe » et « Profil Windows » de la fiche détaillée.
+fn profile_cards(p:&ad_core::models::UserProfile, password_never_expires:bool) -> String {
+    let v = |s: &str| if s.trim().is_empty() { "<span class=\"muted\">—</span>".to_string() } else { e(s) };
+    let manager = if p.manager.is_empty() { v("") } else { format!("<a href=\"/users/detail?dn={}\">{}</a>", urlencode(&p.manager), e(&rdn_value(&p.manager))) };
+    let pwd_exp = if password_never_expires { "<span class=\"badge warn\">n'expire jamais</span>".to_string() } else {
+        match (p.pwd_expires.as_deref(), days_until(p.pwd_expires.as_deref())) {
+            (Some(d), Some(n)) if n < 0 => format!("<span class=\"badge bad\">expiré</span> le {}", e(&fmt_date(d))),
+            (Some(d), Some(n)) if n <= 14 => format!("{} <span class=\"badge warn\">dans {n} j</span>", e(&fmt_date(d))),
+            (Some(d), Some(n)) => format!("{} <span class=\"muted\">(dans {n} j)</span>", e(&fmt_date(d))),
+            _ => "<span class=\"muted\">non calculée</span>".to_string(),
+        }
+    };
+    let pwd_set = if p.must_change { "<span class=\"badge warn\">à changer à la prochaine connexion</span>".to_string() }
+        else { e(&p.pwd_last_set.as_deref().map(fmt_date).unwrap_or_else(|| "—".into())) };
+    let acc_exp = match (p.account_expires.as_deref(), days_until(p.account_expires.as_deref())) {
+        (Some(d), Some(n)) if n < 0 => format!("<span class=\"badge bad\">expiré</span> le {}", e(&fmt_date(d))),
+        (Some(d), Some(n)) if n <= 30 => format!("{} <span class=\"badge warn\">dans {n} j</span>", e(&fmt_date(d))),
+        (Some(d), _) => e(&fmt_date(d)),
+        _ => "jamais".to_string(),
+    };
+    let bad = if p.bad_pwd_count == 0 { "aucun".to_string() } else {
+        format!("<span class=\"badge warn\">{}</span>{}", p.bad_pwd_count, p.last_bad_pwd.as_deref().map(|d| format!(" dernier le {}", e(&fmt_date(d)))).unwrap_or_default()) };
+    let profile_rows: Vec<(&str, String)> = [("Dossier de base", if p.home_directory.is_empty() { String::new() } else { format!("{} {}", p.home_drive, p.home_directory).trim().to_string() }),
+        ("Script de connexion", p.script_path.clone()), ("Profil itinérant", p.profile_path.clone())]
+        .into_iter().filter(|(_, x)| !x.trim().is_empty()).collect();
+    let profile = if profile_rows.is_empty() { String::new() } else {
+        format!("<div class=\"card\"><h2>Profil Windows</h2><dl class=\"props\">{}</dl></div>",
+            profile_rows.iter().map(|(k, x)| format!("<dt>{k}</dt><dd><code>{}</code></dd>", e(x))).collect::<String>()) };
+    format!(r#"<div class="grid"><div class="card"><h2>Organisation</h2><dl class="props">
+<dt>Service</dt><dd>{dep}</dd><dt>Fonction</dt><dd>{title}</dd><dt>Société</dt><dd>{comp}</dd><dt>Responsable</dt><dd>{manager}</dd>
+<dt>Téléphone</dt><dd>{phone}</dd><dt>Mobile</dt><dd>{mobile}</dd><dt>Bureau</dt><dd>{office}</dd><dt>Matricule</dt><dd>{emp}</dd><dt>Description</dt><dd>{desc}</dd></dl></div>
+<div class="card"><h2>Compte et mot de passe</h2><dl class="props">
+<dt>Identifiant de connexion</dt><dd>{upn}</dd><dt>Créé le</dt><dd>{created}</dd><dt>Modifié le</dt><dd>{changed}</dd>
+<dt>Mot de passe changé</dt><dd>{pwd_set}</dd><dt>Mot de passe expire</dt><dd>{pwd_exp}</dd><dt>Compte expire</dt><dd>{acc_exp}</dd>
+<dt>Connexions</dt><dd>{logons}</dd><dt>Échecs de mot de passe</dt><dd>{bad}</dd></dl></div></div>{profile}"#,
+        dep=v(&p.department), title=v(&p.title), comp=v(&p.company), manager=manager, phone=v(&p.phone), mobile=v(&p.mobile),
+        office=v(&p.office), emp=v(&p.employee_id), desc=v(&p.description), upn=v(&p.upn),
+        created=e(&p.created.as_deref().map(fmt_date).unwrap_or_else(|| "—".into())), changed=e(&p.changed.as_deref().map(fmt_date).unwrap_or_else(|| "—".into())),
+        pwd_set=pwd_set, pwd_exp=pwd_exp, acc_exp=acc_exp, logons=p.logon_count, bad=bad, profile=profile)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn user_detail_full(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str, profile:Option<&ad_core::models::UserProfile>, licenses:Option<&LicenseView>) -> String {
     let steps: String = plan.iter().map(|s| format!("<li>{}</li>", e(s))).collect();
     let toggle = if u.enabled {
         format!(r#"<div class="card"><h2>Désactiver le compte</h2><p class="hint">La personne ne peut plus se connecter ; rien n'est supprimé et le compte se réactive à tout moment.</p><form method="post" action="/users/disable">
@@ -494,7 +600,7 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
 <dt>Dernière connexion</dt><dd>{last}</dd>
 <dt>Groupes</dt><dd>{grp}</dd>
 <dt>Stratégies (GPO)</dt><dd><a href="/gpo/resultant?kind=user&amp;dn={dnu}">Voir les stratégies appliquées</a></dd>
-</dl><details class="tech"><summary>Détails techniques</summary><p><code>{dn}</code></p></details></div>{actions}
+</dl><details class="tech"><summary>Détails techniques</summary><p><code>{dn}</code></p></details></div>{prof}{actions}
 <p><a href="/users">← Retour aux utilisateurs</a></p>"#,
         name=e(if u.display_name.trim().is_empty() { &u.sam_account_name } else { &u.display_name }), sam=e(&u.sam_account_name), dn=e(&u.dn),
         mail=if u.email.is_empty() { "<span class=\"muted\">—</span>".to_string() } else { e(&u.email) },
@@ -503,7 +609,8 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
         pne=if u.password_never_expires {"<span class=\"badge warn\">n'expire jamais</span>"} else {"expire selon la stratégie du domaine"},
         last=e(&u.last_logon.as_deref().map(fmt_date).unwrap_or_else(|| "jamais".into())),
         grp=group_tags(&u.groups, usize::MAX),
-        actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite), dnu=urlencode(&u.dn));
+        actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite), dnu=urlencode(&u.dn), prof=format!("{}{}{}", profile.map(|p| profile_cards(p, u.password_never_expires)).unwrap_or_default(),
+            if can_write { rename_card(csrf, u, profile) } else { String::new() }, licenses.map(|l| license_card(csrf, &u.dn, l)).unwrap_or_default()));
     layout_at("/users", "Fiche utilisateur", csrf, &body)
 }
 
@@ -866,20 +973,72 @@ pub fn search_page(csrf:&str, query:&str, hits:&[SearchHit]) -> String {
         q=e(query), rows=rows, empty=empty))
 }
 
-pub fn domains_page(csrf:&str, domains:&[String], active:&str) -> String {
-    let items: String = domains.iter().map(|d| {
-        let sel = if d == active { " (actif)" } else { "" };
-        format!("<li>{name}<form method=\"post\" action=\"/domains/switch\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"{c}\"><input type=\"hidden\" name=\"domain\" value=\"{d}\"><button>Utiliser</button></form> \
-<form method=\"post\" action=\"/domains/disconnect\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"{c}\"><input type=\"hidden\" name=\"domain\" value=\"{d}\"><button class=\"danger\">Déconnecter</button></form></li>",
-            name=e(&format!("{d}{sel}")), c=e(csrf), d=e(d))
+/// Lectures du domaine actif pour la page Domaines (chacune peut échouer seule).
+pub type DomainDetails = (
+    std::result::Result<ad_core::forest::ForestSnapshot, String>,
+    std::result::Result<Vec<ad_core::models::FsmoRole>, String>,
+    std::result::Result<Vec<Computer>, String>,
+);
+
+pub fn domains_page(csrf:&str, connected:&[ad_core::models::AuthContext], active:&str, details:Option<&DomainDetails>) -> String {
+    let role = |r: ad_core::models::Role| match r { ad_core::models::Role::Admin => "Admin", ad_core::models::Role::Operator => "Opérateur", ad_core::models::Role::ReadOnly => "Lecture seule" };
+    let rows: String = connected.iter().map(|c| {
+        let is_active = c.domain == active;
+        let tls = if c.ssl { "LDAPS" } else if c.start_tls { "StartTLS" } else { "non chiffrée" };
+        let actions = format!(r#"{use_}<form method="post" action="/domains/disconnect" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="domain" value="{d}"><button class="btn secondary">Déconnecter</button></form>"#,
+            use_=if is_active { String::new() } else { format!(r#"<form method="post" action="/domains/switch" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="domain" value="{d}"><button>Utiliser</button></form> "#, c=e(csrf), d=e(&c.domain)) },
+            c=e(csrf), d=e(&c.domain));
+        format!(r#"<tr><td data-label="Domaine"><strong>{d}</strong>{act}</td><td data-label="Compte">{u}<div class="sub">{r}</div></td><td data-label="Connexion">{srv}:{port}<div class="sub"><span class="badge {tc}">{tls}</span></div></td><td data-label="Actions">{actions}</td></tr>"#,
+            d=e(&c.domain), act=if is_active { " <span class=\"badge ok\">actif</span>" } else { "" }, u=e(&c.username), r=role(c.role),
+            srv=e(&c.server), port=c.port, tc=if c.ssl || c.start_tls { "ok" } else { "warn" }, tls=tls, actions=actions)
     }).collect();
-    let body=format!(r#"<div class="card"><h2>Domaines connectés</h2><ul>{items}</ul></div>
-<div class="card"><h2>Connecter un domaine</h2><form method="post" action="/domains/connect">
+    let err_card = |title: &str, msg: &str| format!("<div class=\"card\"><h2>{}</h2><p class=\"muted\">Lecture impossible : {}</p></div>", e(title), e(msg));
+    let detail_cards = match details {
+        None => String::new(),
+        Some((forest, fsmo, dcs)) => {
+            let forest_card = match forest {
+                Ok(f) => {
+                    let li = |v: &[String], empty: &str| if v.is_empty() { format!("<span class=\"muted\">{empty}</span>") } else { format!("<ul>{}</ul>", v.iter().map(|x| format!("<li>{}</li>", e(x))).collect::<String>()) };
+                    format!(r#"<div class="card"><h2>Forêt</h2><dl class="props"><dt>Domaines de la forêt</dt><dd>{d}{t}</dd><dt>Niveaux fonctionnels</dt><dd>{l}</dd><dt>Approbations</dt><dd>{tr}</dd></dl></div>"#,
+                        d=li(&f.domains, "aucun"), t=if f.truncated { "<p class=\"hint\">Liste tronquée.</p>" } else { "" },
+                        l=li(&f.functional_levels, "non lus"), tr=li(&f.trusts, "aucune approbation"))
+                }
+                Err(m) => err_card("Forêt", m),
+            };
+            let fsmo_card = match fsmo {
+                Ok(roles) => {
+                    let servers: Vec<&str> = roles.iter().filter(|r| r.error.is_none()).map(|r| r.server.as_str()).collect();
+                    let single = !servers.is_empty() && servers.iter().all(|s| s.eq_ignore_ascii_case(servers[0]));
+                    let rows: String = roles.iter().map(|r| format!("<tr><td data-label=\"Rôle\">{}</td><td data-label=\"Titulaire\">{}</td></tr>", e(&r.role),
+                        match &r.error { None => format!("<strong>{}</strong><div class=\"sub\">{}</div>", e(&r.server), e(&r.site)), Some(m) => format!("<span class=\"badge warn\">non lu</span> <span class=\"muted\">{}</span>", e(m)) })).collect();
+                    format!(r#"<div class="card"><h2>Maîtres d'opérations (FSMO)</h2><div class="table-wrap"><table><thead><tr><th scope="col">Rôle</th><th scope="col">Titulaire</th></tr></thead><tbody>{rows}</tbody></table></div><p class="hint">{note}</p></div>"#,
+                        note=if single { "Tous les rôles sont sur le même contrôleur : avant de le retirer ou de le réinstaller, transférez-les (ntdsutil ou Move-ADDirectoryServerOperationMasterRole)." } else { "Rôles répartis sur plusieurs contrôleurs." })
+                }
+                Err(m) => err_card("Maîtres d'opérations (FSMO)", m),
+            };
+            let dc_card = match dcs {
+                Ok(list) if list.is_empty() => "<div class=\"card\"><h2>Contrôleurs de domaine</h2><p class=\"muted\">Aucun contrôleur trouvé dans la liste des ordinateurs.</p></div>".to_string(),
+                Ok(list) => {
+                    let rows: String = list.iter().map(|c| format!("<tr><td data-label=\"Nom\"><strong>{}</strong><div class=\"sub\">{}</div></td><td data-label=\"Système\">{}</td><td data-label=\"Dernière connexion\">{}</td></tr>",
+                        e(&c.name), e(&location_of(&c.dn)), e(&c.os), e(&fmt_day(c.last_logon.as_deref())))).collect();
+                    format!(r#"<div class="card"><h2>Contrôleurs de domaine ({n})</h2><div class="table-wrap"><table><thead><tr><th scope="col">Nom</th><th scope="col">Système</th><th scope="col">Dernière connexion</th></tr></thead><tbody>{rows}</tbody></table></div>{warn}</div>"#,
+                        n=list.len(), warn=if list.len() == 1 { "<p class=\"hint\">Un seul contrôleur : s'il tombe, plus personne ne peut ouvrir de session. Un second contrôleur est recommandé.</p>" } else { "" })
+                }
+                Err(m) => err_card("Contrôleurs de domaine", m),
+            };
+            format!("<h2 class=\"section\">Domaine actif : {}</h2><div class=\"grid\">{forest_card}{fsmo_card}</div>{dc_card}", e(active))
+        }
+    };
+    let body=format!(r#"{intro}<div class="card"><div class="card-header"><h2 class="card-title">Domaines connectés</h2></div><div class="table-wrap"><table><thead><tr><th scope="col">Domaine</th><th scope="col">Compte</th><th scope="col">Connexion</th><th scope="col">Actions</th></tr></thead><tbody>{rows}</tbody></table></div></div>
+{detail_cards}
+<details class="card"><summary>Connecter un autre compte</summary><form method="post" action="/domains/connect">
 <input type="hidden" name="csrf_token" value="{c}">
 <p class="hint">Contrôleur et chiffrement fixés par la configuration du service : seul le compte change.</p>
 <label>Utilisateur<input name="username" required autocomplete="username"></label>
 <label>Mot de passe<input name="password" type="password" required autocomplete="current-password"></label>
-<button>Connecter</button></form></div>"#, items=items, c=e(csrf));
+<button>Connecter</button></form></details>"#,
+        intro=intro("Les domaines ouverts dans cette session, la structure de la forêt et les contrôleurs qui la font tourner."),
+        rows=rows, detail_cards=detail_cards, c=e(csrf));
     layout_at("/domains", "Domaines", csrf, &body)
 }
 
@@ -965,7 +1124,7 @@ pub fn m365_connection_card(csrf: &str, v: &M365View) -> String {
             return format!(r#"{outcome}<div class="card"><h2>Microsoft 365 non connecté</h2><p>Un administrateur d'AD Web (rôle Admin) peut connecter le tenant Microsoft 365 depuis cette page.</p></div>"#);
         }
         return format!(r#"{outcome}<div class="card"><h2>Connecter Microsoft 365</h2>
-<p>AD Web affiche alors les licences, les boîtes partagées, l'état de la synchronisation et les écarts de comptes entre l'annuaire et Microsoft 365. Accès en <strong>lecture seule</strong>.</p>
+<p>AD Web affiche alors les licences, les boîtes partagées, l'état de la synchronisation et les écarts de comptes entre l'annuaire et Microsoft 365, et permet d'<strong>attribuer ou retirer les licences</strong> depuis la fiche de chaque utilisateur. Aucun autre droit d'écriture sur Microsoft 365.</p>
 <p>{start}</p>
 <p class="hint">Un code s'affiche : le saisir sur la page Microsoft avec un compte <strong>Administrateur général</strong> du tenant (une seule fois). AD Web crée ensuite l'application « {app} » limitée aux permissions <code>Organization.Read.All</code> et <code>User.Read.All</code>, et génère son secret. Le mot de passe Microsoft n'est jamais saisi ni conservé ici.</p>
 {manual}</div>"#, app = e(&v.app_name), manual = m365_manual_form(csrf));
@@ -991,7 +1150,9 @@ pub fn m365_connection_card(csrf: &str, v: &M365View) -> String {
 <p class="hint">AD Web oublie les identifiants. L'application reste dans Entra ID : la supprimer là-bas pour révoquer l'accès.</p>
 <label><input type="checkbox" name="confirm" value="1" required> confirmer</label> <button type="submit" class="danger">Déconnecter Microsoft 365</button></form></details>"#, c = e(csrf)) };
         let replace = if c.source == "environnement" { format!("<p>{start}</p>{}", m365_manual_form(csrf)) } else { String::new() };
-        format!("<p>{} {}</p>{}{}", m365_action(csrf, "test", "Tester la connexion", ""), renew, replace, disconnect)
+        let lic = if c.source == "environnement" { "<p class=\"hint\">Attribution des licences depuis les fiches : ajoutez la permission d'application <code>LicenseAssignment.ReadWrite.All</code> (consentement administrateur) à l'application déclarée dans M365_CLIENT_ID.</p>" }
+            else { "<p class=\"hint\">Attribution des licences depuis les fiches utilisateur : si la connexion date d'avant la v1.24.0, cliquez « Renouveler le secret » pour ajouter la permission <code>LicenseAssignment.ReadWrite.All</code> (compte Administrateur général).</p>" };
+        format!("<p>{} {}</p>{lic}{}{}", m365_action(csrf, "test", "Tester la connexion", ""), renew, replace, disconnect)
     };
     format!(r#"{outcome}<div class="card"><div class="card-header"><h2 class="card-title">Connexion</h2><span class="badge ok">Connecté</span></div>
 <dl class="props"><dt>Tenant</dt><dd><code>{tenant}</code></dd><dt>Application</dt><dd>{app}</dd><dt>Configurée par</dt><dd>{source}</dd>{when}<dt>Secret</dt><dd>{expiry}</dd></dl>{actions}</div>"#,
@@ -1020,7 +1181,7 @@ pub fn m365_flow_page(csrf: &str, stage: &crate::m365_setup::Stage, can_manage: 
 <li>Ouvrir <a href="{u}" target="_blank" rel="noopener noreferrer"><strong>{u}</strong></a></li>
 <li>Saisir le code <strong class="code" style="font-size:1.6em;letter-spacing:.12em;font-family:monospace">{code}</strong></li>
 <li>Se connecter avec un compte <strong>Administrateur général</strong> du tenant et accepter les autorisations demandées.</li></ol>
-<p class="hint">Les droits demandés servent uniquement à créer l'application AD Web en lecture seule ; ils ne sont pas conservés. Le code expire au bout de 15 minutes.</p></div>"#,
+<p class="hint">Les droits demandés servent uniquement à créer l'application AD Web (lecture, et attribution des licences) ; ils ne sont pas conservés. Le code expire au bout de 15 minutes.</p></div>"#,
             u = e(uri), code = e(user_code)),
         Stage::Working(step) => format!("<div class=\"card\"><p>{} en cours…</p></div>", e(step)),
         _ => String::new(),
@@ -1375,7 +1536,7 @@ fn naming_card(csrf: &str, n: &NamingView, can_edit: bool) -> String {
         format!("<p>{summary}</p><p class=\"hint\">Modifiable par un administrateur.</p>")
     } else {
         let lo: String = LoginPattern::ALL.iter().map(|p| format!("<option value=\"{}\"{}>{}</option>", p.code(),
-            if *p == r.login { " selected" } else { "" }, e(&format!("{} (Fred Dupont → {})", login_label(*p), p.example())))).collect();
+            if *p == r.login { " selected" } else { "" }, e(&format!("{} (Marc Dupont → {})", login_label(*p), p.example())))).collect();
         let dop: String = DisplayPattern::ALL.iter().map(|p| format!("<option value=\"{}\"{}>{}</option>", p.code(),
             if *p == r.display { " selected" } else { "" }, e(p.example()))).collect();
         format!(r#"<p>{summary}</p><form method="post" action="/naming/save"><input type="hidden" name="csrf_token" value="{c}">
@@ -1974,9 +2135,9 @@ pub fn sites_page(csrf: &str, v: &SitesView, can_edit: bool) -> String {
     let add = if can_edit { format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Publier un service</h2></div>
 <form method="post" action="/sites/add"><input type="hidden" name="csrf_token" value="{c}">
 <label>Nom du site<input name="name" required placeholder="os.{d}" autocomplete="off"></label>
-<label>Adresse interne<input name="upstream" required placeholder="http://192.168.10.7:8770/" autocomplete="off"></label>
+<label>Adresse interne<input name="upstream" required placeholder="http://192.0.2.7:8770/" autocomplete="off"></label>
 <label class="check"><input type="checkbox" name="dns" value="1" checked> Créer l'enregistrement DNS (zone de l'annuaire) vers ce serveur :</label>
-<label>Adresse IPv4 de ce serveur<input name="ip" value="{ip}" placeholder="192.168.10.252" autocomplete="off"></label>
+<label>Adresse IPv4 de ce serveur<input name="ip" value="{ip}" placeholder="192.0.2.252" autocomplete="off"></label>
 <button type="submit">Publier</button></form>
 <p class="hint">AD Web demande un certificat à l'autorité du domaine (modèle WebServer) : il est approuvé par les postes du domaine et renouvelé automatiquement 30 jours avant l'expiration. Le compte de ce serveur{acct} doit avoir le droit « Inscrire » sur ce modèle (bouton « Accorder le droit et réessayer » si besoin). Les requêtes reçues sur le port {p} pour ce nom sont relayées vers l'adresse interne (WebSocket compris) ; un service interne en HTTPS est contacté sans vérifier son certificat.</p></div>"#,
         d = e(&v.domain), ip = e(&v.default_ip), p = v.port,
@@ -2193,10 +2354,27 @@ mod tests {
     }
 
     #[test]
+    fn profile_cards_flag_expired_and_must_change() {
+        let p = ad_core::models::UserProfile { must_change: true, pwd_expires: Some("2020-01-01T00:00:00Z".into()),
+            account_expires: Some("2020-02-01T00:00:00Z".into()), bad_pwd_count: 3, manager: "CN=Chef\\, Paul,OU=X,DC=x".into(), ..Default::default() };
+        let h = profile_cards(&p, false);
+        assert!(h.contains("à changer à la prochaine connexion") && h.matches("badge bad\">expiré").count() == 2, "{h}");
+        assert!(h.contains(">Chef, Paul</a>") && !h.contains("Profil Windows"));
+        assert!(profile_cards(&p, true).contains("n'expire jamais"));
+    }
+
+    #[test]
     fn domains_page_offers_disconnect_per_domain() {
-        let html = domains_page("tok", &["a.local".into(), "b<x>.local".into()], "a.local");
+        let ctx = |d: &str| ad_core::models::AuthContext { id: d.into(), server: "srv".into(), port: 636, ssl: true, start_tls: false,
+            base_dn: "DC=x".into(), bind_dn: "u".into(), domain: d.into(), username: "u".into(), role: ad_core::models::Role::Operator, groups: vec![] };
+        let html = domains_page("tok", &[ctx("a.local"), ctx("b<x>.local")], "a.local", None);
         assert_eq!(html.matches("action=\"/domains/disconnect\"").count(), 2);
-        assert!(!html.contains("b<x>") && html.contains("b&lt;x&gt;.local"));
+        assert_eq!(html.matches("action=\"/domains/switch\"").count(), 1, "pas de bouton Utiliser sur le domaine actif");
+        assert!(!html.contains("b<x>") && html.contains("b&lt;x&gt;.local") && html.contains("LDAPS"));
+        // Une lecture en échec n'empêche pas les autres cartes.
+        let details: DomainDetails = (Err("refus <x>".into()), Ok(vec![ad_core::models::FsmoRole { role: "Émulateur PDC".into(), server: "SRVDC2022".into(), site: "Site".into(), error: None }]), Ok(vec![]));
+        let full = domains_page("tok", &[ctx("a.local")], "a.local", Some(&details));
+        assert!(full.contains("Lecture impossible : refus &lt;x&gt;") && full.contains("SRVDC2022") && full.contains("Aucun contrôleur"));
     }
 
     #[test]

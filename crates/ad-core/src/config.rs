@@ -186,7 +186,7 @@ impl Config {
             bind_addr: var("AD_BIND_ADDR", "127.0.0.1:8080"),
             data_dir: PathBuf::from(var("AD_DATA_DIR",
                 if cfg!(windows) { r"C:\AD-WebInterface\ad-web-rust\data" }
-                else { "/home/admin/workspace/ad-web-rust/data" })),
+                else { "data" })),
             secret_key,
             mock,
             ldap_host: match env::var("AD_LDAP_HOST") {
@@ -250,7 +250,7 @@ mod tests {
         Config {
             bind_addr: String::new(), tls_bind_addr: None, tls_cert_file: None, tls_key_file: None,
             redirect_http: false, data_dir: PathBuf::new(), secret_key: "k".repeat(32), mock: false,
-            ldap_host: "192.168.10.252".into(), ldap_port: 389, ldap_ssl: ssl, ldap_starttls: starttls,
+            ldap_host: "192.0.2.252".into(), ldap_port: 389, ldap_ssl: ssl, ldap_starttls: starttls,
             require_tls, ldap_ca_file: None, ldap_base_dn: "DC=selest,DC=local".into(), ldap_bind_dn: String::new(),
             ldap_timeout: Duration::from_secs(5), session_ttl: Duration::from_secs(60),
             session_max_age: Duration::from_secs(28800), trusted_proxies: TrustedProxies::default(), secure_cookie: true,
@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn plain_ldap_allowed_only_when_tls_not_required() {
         let t = cfg(false, false, false).ldap_target().unwrap();
-        assert_eq!((t.server.as_str(), t.port, t.base_dn.as_str()), ("192.168.10.252", 389, "DC=selest,DC=local"));
+        assert_eq!((t.server.as_str(), t.port, t.base_dn.as_str()), ("192.0.2.252", 389, "DC=selest,DC=local"));
     }
 
     #[test]

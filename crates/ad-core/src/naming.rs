@@ -1,4 +1,4 @@
-//! Règle de nommage des nouveaux comptes : forme de l'identifiant (`fdupont`, `fred.dupont`…), forme du nom
+//! Règle de nommage des nouveaux comptes : forme de l'identifiant (`mdupont`, `marc.dupont`…), forme du nom
 //! affiché et domaine (suffixe UPN) proposé par défaut. Une règle par domaine, dans `nommage.json`.
 //! Le formulaire de création applique la même règle côté navigateur (`static/app.js`) ; le serveur
 //! la réapplique quand un champ arrive vide.
@@ -11,18 +11,18 @@ use std::{collections::BTreeMap, path::{Path, PathBuf}};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginPattern {
-    /// fdupont
+    /// mdupont
     #[default]
     InitialSurname,
-    /// f.dupont
+    /// m.dupont
     InitialDotSurname,
-    /// fred.dupont
+    /// marc.dupont
     FirstDotSurname,
-    /// freddupont
+    /// marcdupont
     FirstSurname,
-    /// dupontf
+    /// dupontm
     SurnameInitial,
-    /// dupont.fred
+    /// dupont.marc
     SurnameDotFirst,
 }
 
@@ -40,8 +40,8 @@ impl LoginPattern {
     pub fn parse(s: &str) -> Option<Self> { Self::ALL.into_iter().find(|p| p.code() == s.trim()) }
     pub fn example(self) -> &'static str {
         match self {
-            Self::InitialSurname => "fdupont", Self::InitialDotSurname => "f.dupont", Self::FirstDotSurname => "fred.dupont",
-            Self::FirstSurname => "freddupont", Self::SurnameInitial => "dupontf", Self::SurnameDotFirst => "dupont.fred",
+            Self::InitialSurname => "mdupont", Self::InitialDotSurname => "m.dupont", Self::FirstDotSurname => "marc.dupont",
+            Self::FirstSurname => "marcdupont", Self::SurnameInitial => "dupontm", Self::SurnameDotFirst => "dupont.marc",
         }
     }
 }
@@ -50,14 +50,14 @@ impl LoginPattern {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayPattern {
-    /// Fred Dupont (tel que saisi)
+    /// Marc Dupont (tel que saisi)
     #[default]
     FirstSurname,
-    /// Fred DUPONT
+    /// Marc DUPONT
     FirstUpperSurname,
-    /// DUPONT Fred
+    /// DUPONT Marc
     UpperSurnameFirst,
-    /// Dupont Fred
+    /// Dupont Marc
     SurnameFirst,
 }
 
@@ -72,8 +72,8 @@ impl DisplayPattern {
     pub fn parse(s: &str) -> Option<Self> { Self::ALL.into_iter().find(|p| p.code() == s.trim()) }
     pub fn example(self) -> &'static str {
         match self {
-            Self::FirstSurname => "Fred Dupont", Self::FirstUpperSurname => "Fred DUPONT",
-            Self::UpperSurnameFirst => "DUPONT Fred", Self::SurnameFirst => "Dupont Fred",
+            Self::FirstSurname => "Marc Dupont", Self::FirstUpperSurname => "Marc DUPONT",
+            Self::UpperSurnameFirst => "DUPONT Marc", Self::SurnameFirst => "Dupont Marc",
         }
     }
 }
@@ -165,11 +165,11 @@ mod tests {
 
     #[test]
     fn login_patterns_strip_accents_and_respect_the_20_char_limit() {
-        let cases = [(LoginPattern::InitialSurname, "fdupont"), (LoginPattern::InitialDotSurname, "f.dupont"),
-            (LoginPattern::FirstDotSurname, "fred.dupont"), (LoginPattern::FirstSurname, "freddupont"),
-            (LoginPattern::SurnameInitial, "dupontf"), (LoginPattern::SurnameDotFirst, "dupont.fred")];
+        let cases = [(LoginPattern::InitialSurname, "mdupont"), (LoginPattern::InitialDotSurname, "m.dupont"),
+            (LoginPattern::FirstDotSurname, "marc.dupont"), (LoginPattern::FirstSurname, "marcdupont"),
+            (LoginPattern::SurnameInitial, "dupontm"), (LoginPattern::SurnameDotFirst, "dupont.marc")];
         for (p, want) in cases {
-            assert_eq!(login(p, "Fred", "DUPONT"), want);
+            assert_eq!(login(p, "Marc", "DUPONT"), want);
             assert_eq!(p.example(), want);
             assert_eq!(LoginPattern::parse(p.code()), Some(p));
         }
@@ -183,22 +183,22 @@ mod tests {
 
     #[test]
     fn display_patterns() {
-        assert_eq!(display(DisplayPattern::FirstSurname, " Fred ", "Dupont"), "Fred Dupont");
-        assert_eq!(display(DisplayPattern::FirstUpperSurname, "Fred", "Le Gall"), "Fred LE GALL");
-        assert_eq!(display(DisplayPattern::UpperSurnameFirst, "Fred", "Dupont"), "DUPONT Fred");
+        assert_eq!(display(DisplayPattern::FirstSurname, " Marc ", "Dupont"), "Marc Dupont");
+        assert_eq!(display(DisplayPattern::FirstUpperSurname, "Marc", "Le Gall"), "Marc LE GALL");
+        assert_eq!(display(DisplayPattern::UpperSurnameFirst, "Marc", "Dupont"), "DUPONT Marc");
         assert_eq!(display(DisplayPattern::SurnameFirst, "", "Dupont"), "Dupont");
-        for p in DisplayPattern::ALL { assert_eq!(DisplayPattern::parse(p.code()), Some(p)); assert_eq!(display(p, "Fred", "Dupont"), p.example()); }
+        for p in DisplayPattern::ALL { assert_eq!(DisplayPattern::parse(p.code()), Some(p)); assert_eq!(display(p, "Marc", "Dupont"), p.example()); }
     }
 
     #[test]
     fn rules_are_stored_per_domain() {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(load(d.path(), "selest.local"), NamingRule::default());
-        let r = NamingRule { login: LoginPattern::FirstDotSurname, display: DisplayPattern::FirstUpperSurname, upn_suffix: "selest.info".into() };
+        let r = NamingRule { login: LoginPattern::FirstDotSurname, display: DisplayPattern::FirstUpperSurname, upn_suffix: "exemple.fr".into() };
         save(d.path(), "SELEST.local", &r).unwrap();
         assert_eq!(load(d.path(), "selest.local"), r);
         assert_eq!(load(d.path(), "autre.local"), NamingRule::default());
-        assert!(valid_suffix("selest.info") && !valid_suffix("a..b") && !valid_suffix("x y") && !valid_suffix(""));
+        assert!(valid_suffix("exemple.fr") && !valid_suffix("a..b") && !valid_suffix("x y") && !valid_suffix(""));
     }
 
     /// Sorties de `ad-web/static/naming.js` (générées avec node) : le navigateur et le serveur

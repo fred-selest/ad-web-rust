@@ -312,7 +312,7 @@ mod tests {
     fn targets_parse_urls_ports_labels_and_reject_garbage() {
         assert_eq!(parse_target("truenas.selest.local:444 Interface TrueNAS").unwrap(),
             Target { host: "truenas.selest.local".into(), port: 444, label: "Interface TrueNAS".into(), auto: false });
-        assert_eq!(parse_target("https://N8N.selest.info/home").unwrap().addr(), "n8n.selest.info:443");
+        assert_eq!(parse_target("https://N8N.exemple.fr/home").unwrap().addr(), "n8n.exemple.fr:443");
         for bad in ["", "a:99999", "host:0", "-x.local", "evil.local;rm", "a..b", "x:abc"] {
             assert!(parse_target(bad).is_err(), "{bad}");
         }
@@ -323,8 +323,8 @@ mod tests {
 
     #[test]
     fn wildcard_covers_one_level_only() {
-        assert!(name_matches("*.selest.info", "n8n.selest.info"));
-        assert!(!name_matches("*.selest.info", "selest.info") && !name_matches("*.selest.info", "a.b.selest.info"));
+        assert!(name_matches("*.exemple.fr", "n8n.exemple.fr"));
+        assert!(!name_matches("*.exemple.fr", "exemple.fr") && !name_matches("*.exemple.fr", "a.b.exemple.fr"));
         assert!(name_matches("TrueNAS.selest.local", "truenas.selest.local"));
     }
 

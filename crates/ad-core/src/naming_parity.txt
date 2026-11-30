@@ -1,13 +1,13 @@
-L|initial_surname|Fred|DUPONT|fdupont
-L|initial_dot_surname|Fred|DUPONT|f.dupont
-L|first_dot_surname|Fred|DUPONT|fred.dupont
-L|first_surname|Fred|DUPONT|freddupont
-L|surname_initial|Fred|DUPONT|dupontf
-L|surname_dot_first|Fred|DUPONT|dupont.fred
-D|first_surname|Fred|DUPONT|Fred DUPONT
-D|first_upper_surname|Fred|DUPONT|Fred DUPONT
-D|upper_surname_first|Fred|DUPONT|DUPONT Fred
-D|surname_first|Fred|DUPONT|DUPONT Fred
+L|initial_surname|Marc|DUPONT|mdupont
+L|initial_dot_surname|Marc|DUPONT|m.dupont
+L|first_dot_surname|Marc|DUPONT|marc.dupont
+L|first_surname|Marc|DUPONT|marcdupont
+L|surname_initial|Marc|DUPONT|dupontm
+L|surname_dot_first|Marc|DUPONT|dupont.marc
+D|first_surname|Marc|DUPONT|Marc DUPONT
+D|first_upper_surname|Marc|DUPONT|Marc DUPONT
+D|upper_surname_first|Marc|DUPONT|DUPONT Marc
+D|surname_first|Marc|DUPONT|DUPONT Marc
 L|initial_surname|Élodie|Le Gall-Kervéan|elegall-kervean
 L|initial_dot_surname|Élodie|Le Gall-Kervéan|e.legall-kervean
 L|first_dot_surname|Élodie|Le Gall-Kervéan|elodie.legall-kervea

@@ -24,7 +24,7 @@ impl Record {
     pub fn soa_serial(&self) -> Option<u32> {
         (self.rtype == TYPE_SOA && self.data.len() >= 4).then(|| u32::from_be_bytes([self.data[0], self.data[1], self.data[2], self.data[3]]))
     }
-    /// Description courte pour les messages (« A 192.168.10.7 », « CNAME », …).
+    /// Description courte pour les messages (« A 192.0.2.7 », « CNAME », …).
     pub fn describe(&self) -> String {
         match (self.rtype, self.ipv4()) {
             (_, Some(ip)) => format!("A {ip}"),
@@ -83,20 +83,20 @@ mod tests {
 
     #[test]
     fn a_record_roundtrip_and_zone_split() {
-        let raw = encode_a(Ipv4Addr::new(192, 168, 10, 252), 3600, 42);
+        let raw = encode_a(Ipv4Addr::new(192, 0, 2, 252), 3600, 42);
         assert_eq!(raw.len(), 28);
         // TTL gros-boutiste à l'offset 12, série petit-boutiste à l'offset 8.
         assert_eq!(&raw[12..16], &3600u32.to_be_bytes());
         assert_eq!(&raw[8..12], &42u32.to_le_bytes());
         let r = decode(&raw).unwrap();
-        assert_eq!(r.ipv4(), Some(Ipv4Addr::new(192, 168, 10, 252)));
-        assert_eq!(r.describe(), "A 192.168.10.252");
+        assert_eq!(r.ipv4(), Some(Ipv4Addr::new(192, 0, 2, 252)));
+        assert_eq!(r.describe(), "A 192.0.2.252");
         assert!(decode(&raw[..10]).is_none());
         let zones = vec!["selest.local".to_string(), "lab.selest.local".to_string()];
         assert_eq!(split_zone("os.selest.local", &zones), Some(("selest.local", "os".into())));
         assert_eq!(split_zone("a.b.lab.selest.local", &zones), Some(("lab.selest.local", "a.b".into())));
         assert_eq!(split_zone("selest.local", &zones), Some(("selest.local", "@".into())));
-        assert_eq!(split_zone("os.selest.info", &zones), None);
+        assert_eq!(split_zone("os.exemple.fr", &zones), None);
         assert_eq!(split_zone("xselest.local", &zones), None);
     }
 }

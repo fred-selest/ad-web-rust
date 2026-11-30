@@ -64,46 +64,50 @@ jobs:
           echo "publish=true" >> "$GITHUB_OUTPUT"
           echo "::notice::publication de $tag depuis $GITHUB_SHA"
 
-  # Tests sous Linux, en parallèle du build Windows (ils tournent aussi sous Windows dans la CI de chaque PR).
-  test:
+  # Tests et compilation de l'exécutable Windows depuis Linux (MinGW) : minutes Linux, comptées 1×.
+  build:
     needs: prepare
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: MinGW (éditeur de liens Windows)
+        run: sudo apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64 > /dev/null
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-and-windows-gnu
       - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p ad-web --target x86_64-pc-windows-gnu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ad-web-windows
+          path: target/x86_64-pc-windows-gnu/release/ad-web.exe
+          if-no-files-found: error
 
-  # Une seule compilation release, avec le cache partagé avec la CI (clé windows-release).
-  build:
-    needs: prepare
+  # Auto-test du binaire publié sur une vraie machine Windows : ni checkout ni compilation, environ 1 minute.
+  selftest:
+    needs: [prepare, build]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: windows-latest
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
         with:
-          shared-key: windows-release
-      - run: cargo build --release --locked -p ad-web
-      - name: Auto-test du binaire publié
+          name: ad-web-windows
+      - name: Auto-test
         shell: bash
         env: { AD_MOCK: '1', AD_DATA_DIR: '${{ runner.temp }}/selftest' }
         run: |
-          out=$(./target/release/ad-web.exe self-test)
+          out=$(./ad-web.exe self-test)
           echo "$out"
           [ "$out" = "ad-web ${TAG#v} OK" ]
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ad-web-windows
-          path: target/release/ad-web.exe
-          if-no-files-found: error
 
   publish:
-    needs: [prepare, test, build]
+    needs: [prepare, build, selftest]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:

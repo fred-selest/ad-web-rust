@@ -9,7 +9,7 @@ pub struct TrustedProxies {
 }
 
 impl TrustedProxies {
-    /// Liste séparée par des virgules d'IP ou de CIDR (`10.0.0.1, 192.168.10.0/24, ::1`).
+    /// Liste séparée par des virgules d'IP ou de CIDR (`10.0.0.1, 192.0.2.0/24, ::1`).
     pub fn parse(list: &str) -> Result<Self> {
         let mut nets = Vec::new();
         for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {

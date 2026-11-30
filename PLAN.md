@@ -156,6 +156,49 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## CI gratuite (v1.25.0)
+
+- CI des PR et publication compilées sous Linux, l'exécutable Windows par MinGW (`x86_64-pc-windows-gnu`) :
+  plus de compilation sur machine Windows, comptée double dans le quota GitHub. Seul l'auto-test du binaire
+  publié tourne sous Windows (environ 1 minute). CI annulée à chaque nouvelle poussée ; plus de CI sur `main`
+  (la publication refait les tests). Binaire sans symboles (`strip`), environ 19 Mo.
+
+## v1.25.0 — renommer un utilisateur
+
+1. Carte « Renommer » sur la fiche (Operator) : prénom, nom, nom affiché (règle de nommage si vide) ; le nom de
+   l'objet (CN) suit le nom affiché, dans la même OU. En option : nouvel identifiant de connexion
+   (sAMAccountName + UPN, proposé par la règle de nommage) et nouvelle adresse e-mail. Unicité de l'identifiant
+   et de l'UPN vérifiée avant toute écriture ; comptes privilégiés réservés à l'Admin ; journalisé avec l'ancien
+   et le nouveau nom ; retour sur la fiche au nouveau DN.
+
+## v1.24.0 — licences Microsoft 365 depuis la fiche utilisateur
+
+1. Carte « Licences Microsoft 365 » sur la fiche utilisateur (Operator, nouveau droit `ManageLicenses`) : compte
+   Microsoft 365 retrouvé par l'UPN lu dans l'AD (jamais transmis par le navigateur), licences attribuées avec
+   bouton « Retirer » (confirmation), ajout d'une licence avec le nombre disponible (licences épuisées
+   désactivées), alerte si le pays d'utilisation manque. Chaque modification relue côté serveur (licence du
+   tenant, déjà attribuée ou non, stock) puis journalisée (`license_add` / `license_remove`).
+2. Application Entra : permission `LicenseAssignment.ReadWrite.All` ajoutée (licences seulement, pas les comptes).
+   Installations existantes : « Renouveler le secret » sur la page Microsoft 365 ajoute la permission.
+   Erreurs Microsoft expliquées (permission manquante, pays d'utilisation, stock épuisé).
+
+## v1.23.0 — fiche utilisateur détaillée
+
+1. Fiche utilisateur (portée de `/users/<dn>/overview`) : organisation (service, fonction, société, responsable
+   cliquable, téléphones, bureau, matricule, description), compte et mot de passe (identifiant de connexion,
+   création, modification, dernier changement ou « à changer », expiration calculée par AD
+   `msDS-UserPasswordExpiryTimeComputed` avec alerte à 14 jours, expiration du compte, nombre de connexions,
+   échecs de mot de passe), profil Windows (dossier de base, script, profil itinérant). Lecture facultative :
+   une erreur n'empêche pas l'affichage du compte.
+
+## v1.22.0 — page Domaines complète
+
+1. `/domains` (porté de la page « Domaines » Python : forêt, approbations, contrôleurs) : domaines connectés avec
+   compte, rôle, serveur et chiffrement ; pour le domaine actif, forêt (domaines, niveaux fonctionnels,
+   approbations), titulaires des 5 rôles FSMO (avec conseil de transfert s'ils sont tous sur un seul contrôleur)
+   et contrôleurs de domaine (alerte s'il n'y en a qu'un). Chaque lecture échoue seule, sans masquer les autres.
+   Non repris : domaines mémorisés (le portage n'autorise que le contrôleur configuré).
+
 ## v1.21.0 — rôles configurables
 
 1. `/settings/roles` (Admin, porté du mappage groupe → droits de `core/granular_permissions.py`) : groupes AD
@@ -234,7 +277,7 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 
 ## v1.14.0 — sites locaux (relais HTTPS)
 
-1. Page **Sites locaux** (Administration, administrateurs) : publier `os.selest.local` → `http://192.168.10.7:8770/`.
+1. Page **Sites locaux** (Administration, administrateurs) : publier `os.selest.local` → `http://192.0.2.7:8770/`.
    AD Web crée l'enregistrement A dans la zone DNS intégrée à l'AD (vers l'IPv4 du serveur, jamais d'écrasement :
    un nom déjà occupé par d'autres enregistrements est signalé et laissé intact), demande un certificat à l'AC du
    domaine (modèle WebServer, `certreq`) et relaie les requêtes reçues sur 443 vers l'adresse interne.
@@ -267,8 +310,8 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 3. Vérification automatique toutes les 6 h ; alerte à 30 jours dans « Actions requises » du tableau de bord et
    sur la page Alertes ; une ligne d'audit `alert_certificates` seulement quand la situation change.
 4. **Règle de nommage** des comptes, par domaine (page Modèles, modifiable par un administrateur) : identifiant
-   (`fdupont`, `f.dupont`, `fred.dupont`, `freddupont`, `dupontf`, `dupont.fred` ; accents et apostrophes retirés,
-   20 caractères), nom affiché (`Fred Dupont`, `Fred DUPONT`, `DUPONT Fred`, `Dupont Fred`) et domaine UPN par défaut.
+   (`mdupont`, `m.dupont`, `marc.dupont`, `marcdupont`, `dupontm`, `dupont.marc` ; accents et apostrophes retirés,
+   20 caractères), nom affiché (`Marc Dupont`, `Marc DUPONT`, `DUPONT Marc`, `Dupont Marc`) et domaine UPN par défaut.
 5. Création d'un compte : nom affiché et identifiant remplis en direct depuis le prénom et le nom (script
    `static/naming.js`, compatible CSP), modifiables ; choix du domaine (domaine de l'annuaire + suffixes UPN de la
    forêt), domaine non déclaré refusé. Sans script, le serveur applique la règle aux champs vides. Le script et le

@@ -641,6 +641,9 @@ fn success_message(event: &str) -> Option<&'static str> {
         "gpo_backup_delete" => "Sauvegarde supprimée.",
         "gpo_backup_all" => "Toutes les stratégies ont été sauvegardées.",
         "roles_save" => "Groupes des rôles enregistrés : ils s'appliquent aux prochaines connexions.",
+        "license_add" => "Licence Microsoft 365 attribuée.",
+        "user_rename" => "Compte renommé.",
+        "license_remove" => "Licence Microsoft 365 retirée.",
         "history_revert" => "Changement annulé.",
         "restore_deleted" => "Objet restauré depuis la corbeille.",
         "laps_configure" => "Configuration LAPS appliquée.",
@@ -949,6 +952,8 @@ pub fn router(state: AppState) -> Router {
         .route("/logs", get(logs_page))
         .route("/settings/roles", get(roles_page).post(roles_save))
         .route("/tools/password", get(password_tools).post(password_check))
+        .route("/users/license", post(user_license))
+        .route("/users/rename", post(user_rename))
         .route("/security/fix", post(security_fix))
         .route("/theme", post(theme_set))
         .route("/reports/accounts", get(account_reports))
@@ -1395,7 +1400,125 @@ async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Que
     let plan: Vec<String> = offboarding::build_offboard_plan(&user, "l'emplacement choisi ci-dessous")
         .into_iter().map(|s| s.detail).collect();
     let fav = st.favorites.contains(&ctx.domain, &session.username, &user.dn);
-    html(StatusCode::OK, h::user_detail_page(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete), fav, &ous, &ctx.base_dn))
+    // Fiche détaillée : facultative, une lecture impossible n'empêche pas d'afficher le compte.
+    let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), user.dn.clone());
+    let profile = run_blocking(move || dir.user_profile(&c2, &dn)).await.ok().flatten();
+    let licenses = if ctx.role.allows(Permission::ManageLicenses) && st.m365.configured() {
+        Some(license_view(&st, profile.as_ref().map(|p| p.upn.as_str()).unwrap_or("")).await)
+    } else { None };
+    html(StatusCode::OK, h::user_detail_full(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete), fav, &ous, &ctx.base_dn,
+        profile.as_ref(), licenses.as_ref()))
+}
+
+#[derive(Deserialize)]
+pub struct RenameForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub given_name: String,
+    #[serde(default)] pub surname: String,
+    #[serde(default)] pub display_name: String,
+    #[serde(default)] pub change_login: String,
+    #[serde(default)] pub sam: String,
+    #[serde(default)] pub email: String,
+}
+
+/// Renomme un compte (Operator) : noms, nom de l'objet, et en option identifiant/UPN (règle de nommage du
+/// domaine si le champ est vide) et e-mail. Journalisé avec l'ancien et le nouveau nom.
+async fn user_rename(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<RenameForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "user_rename") { Ok(w) => w, Err(r) => return r };
+    if !dn_within(&f.dn, &w.ctx.base_dn) { return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", "DN hors du domaine actif."); }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    let current = match run_blocking(move || Ok((dir.get_user(&c2, &dn)?, dir.user_profile(&c2, &dn).ok().flatten()))).await {
+        Ok((Some(u), p)) => (u, p.unwrap_or_default()),
+        Ok((None, _)) => return page(StatusCode::NOT_FOUND, &w.session.csrf, "Introuvable", "Compte introuvable."),
+        Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e.to_string()),
+    };
+    let rule = ad_core::naming::load(&st.config.data_dir, &w.ctx.domain);
+    let display = if f.display_name.trim().is_empty() { ad_core::naming::display(rule.display, &f.given_name, &f.surname) } else { f.display_name.clone() };
+    let (sam, upn) = if f.change_login == "1" {
+        let sam = if f.sam.trim().is_empty() { ad_core::naming::login(rule.login, &f.given_name, &f.surname) } else { f.sam.trim().to_string() };
+        let suffix = if !rule.upn_suffix.is_empty() { rule.upn_suffix.clone() }
+            else { current.1.upn.split_once('@').map(|(_, d)| d.to_string()).unwrap_or_else(|| w.ctx.domain.clone()) };
+        let upn = if sam.is_empty() { String::new() } else { format!("{sam}@{suffix}") };
+        (sam, upn)
+    } else { (String::new(), String::new()) };
+    let r = match ad_core::models::validate_user_rename(ad_core::models::UserRename {
+        given_name: f.given_name.clone(), surname: f.surname.clone(), display_name: display, sam, upn, email: f.email.clone() }) {
+        Ok(r) => r,
+        Err(m) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &m),
+    };
+    let (old_name, old_sam) = (current.0.display_name.clone(), current.0.sam_account_name.clone());
+    let detail = format!("{old_name} ({old_sam}) -> {} ({}){}", r.display_name, if r.sam.is_empty() { old_sam.as_str() } else { r.sam.as_str() },
+        if r.email.is_empty() { String::new() } else { format!(", e-mail {}", r.email) });
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "user_rename", &detail, move || dir.rename_user(&c2, &dn, &r)).await {
+        Ok(new_dn) => redirect(&format!("/users/detail?dn={}", h::urlencode(&new_dn))),
+        Err(resp) => resp,
+    }
+}
+
+/// Licences Microsoft 365 du compte AD d'UPN `upn` (rapprochement par l'identifiant de connexion).
+async fn license_view(st: &AppState, upn: &str) -> h::LicenseView {
+    if upn.trim().is_empty() { return h::LicenseView::Error("identifiant de connexion (UPN) absent dans l'AD : impossible de retrouver le compte Microsoft 365".into()); }
+    let (skus, user) = tokio::join!(st.m365.skus(), st.m365.cloud_user(upn));
+    match (skus, user) {
+        (Err(e), _) | (_, Err(e)) => h::LicenseView::Error(e.to_string()),
+        (Ok(_), Ok(None)) => h::LicenseView::NotFound(upn.to_string()),
+        (Ok(skus), Ok(Some(user))) => h::LicenseView::Found { user, skus },
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LicenseForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub sku: String,
+    #[serde(default)] pub action: String,
+    #[serde(default)] pub confirm: String,
+}
+
+/// Ajoute ou retire une licence Microsoft 365 (Operator). Compte Microsoft 365 et licence sont relus côté
+/// serveur : seul le DN AD vient du formulaire, l'UPN est lu dans l'annuaire.
+async fn user_license(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<LicenseForm>) -> Response {
+    let event = match f.action.as_str() { "add" => "license_add", "remove" => "license_remove", _ => "license_invalid" };
+    let w = match write_prelude(&st, &headers, &f.csrf_token, event) { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, event, Permission::ManageLicenses) { return r; }
+    let refuse = |code: StatusCode, msg: &str| page(code, &w.session.csrf, "Refusé", msg);
+    if event == "license_invalid" { return refuse(StatusCode::BAD_REQUEST, "Action inconnue."); }
+    if !dn_within(&f.dn, &w.ctx.base_dn) { return refuse(StatusCode::FORBIDDEN, "DN hors du domaine actif."); }
+    if event == "license_remove" && f.confirm != "1" { return refuse(StatusCode::BAD_REQUEST, "Cochez la case de confirmation pour retirer la licence."); }
+    if !st.m365.configured() { return refuse(StatusCode::BAD_REQUEST, "Microsoft 365 n'est pas connecté (page Microsoft 365)."); }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    let upn = match run_blocking(move || dir.user_profile(&c2, &dn)).await {
+        Ok(Some(p)) if !p.upn.trim().is_empty() => p.upn,
+        Ok(_) => return refuse(StatusCode::BAD_REQUEST, "Compte sans identifiant de connexion (UPN) dans l'AD."),
+        Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e.to_string()),
+    };
+    let (skus, user) = tokio::join!(st.m365.skus(), st.m365.cloud_user(&upn));
+    let (skus, user) = match (skus, user) {
+        (Ok(s), Ok(Some(u))) => (s, u),
+        (Ok(_), Ok(None)) => return refuse(StatusCode::NOT_FOUND, &format!("Aucun compte Microsoft 365 pour {upn}.")),
+        (Err(e), _) | (_, Err(e)) => return page(StatusCode::BAD_GATEWAY, &w.session.csrf, "Erreur", &e.to_string()),
+    };
+    let Some(sku) = skus.iter().find(|s| s.id.eq_ignore_ascii_case(f.sku.trim())) else { return refuse(StatusCode::BAD_REQUEST, "Licence inconnue pour ce tenant."); };
+    let has = user.licenses.iter().any(|l| l.eq_ignore_ascii_case(&sku.id));
+    let (add, remove) = match event {
+        "license_add" if has => return refuse(StatusCode::BAD_REQUEST, "Ce compte a déjà cette licence."),
+        "license_add" if sku.available() <= 0 => return refuse(StatusCode::BAD_REQUEST, "Plus aucune licence disponible de ce type : achetez-en ou libérez-en une."),
+        "license_add" => (Some(sku.id.as_str()), None),
+        _ if !has => return refuse(StatusCode::BAD_REQUEST, "Ce compte n'a pas cette licence."),
+        _ => (None, Some(sku.id.as_str())),
+    };
+    let detail = format!("{upn} {} {} ({})", if add.is_some() { "+" } else { "-" }, sku.label(), sku.part_number);
+    let (actor, domain) = (w.session.username.clone(), w.ctx.domain.clone());
+    if let Err(r) = audit_required(&st, &w.session.csrf, &format!("{event}_attempt"), &actor, &domain, &detail) { return r; }
+    match st.m365.assign_license(&user.id, add, remove).await {
+        Ok(()) => { audit_result(&st, &format!("{event}_ok"), &actor, &domain, &detail); redirect(&format!("/users/detail?dn={}#licences", h::urlencode(&f.dn))) }
+        Err(e) => {
+            audit_result(&st, &format!("{event}_fail"), &actor, &domain, &format!("{detail} : {e}"));
+            page(StatusCode::BAD_GATEWAY, &w.session.csrf, "Licence non modifiée", &e.to_string())
+        }
+    }
 }
 
 async fn user_disable(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<ActionForm>) -> Response {
@@ -1716,11 +1839,26 @@ async fn search(State(st): State<AppState>, headers: header::HeaderMap, Query(q)
     html(StatusCode::OK,h::search_page(&session.csrf,&query,&hits))
 }
 
+/// Domaines : connexions de la session, puis forêt, approbations, rôles FSMO et contrôleurs du domaine actif.
+/// Chaque lecture est indépendante : une erreur s'affiche dans sa carte sans masquer le reste.
 async fn domains(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
     let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
-    let mut names: Vec<String> = session.domains.keys().cloned().collect();
-    names.sort();
-    html(StatusCode::OK,h::domains_page(&session.csrf,&names,session.active.as_deref().unwrap_or("")))
+    let mut connected: Vec<ad_core::models::AuthContext> = session.domains.values().cloned().collect();
+    connected.sort_by(|a, b| a.domain.cmp(&b.domain));
+    let active = session.active.clone().unwrap_or_default();
+    let details = match session.active_context() {
+        None => None,
+        Some(ctx) => {
+            let (dir, c2) = (st.directory.clone(), ctx.clone());
+            let res = run_blocking(move || Ok((
+                dir.forest_snapshot(&c2, 100).map_err(|e| e.to_string()),
+                dir.fsmo_roles(&c2).map_err(|e| e.to_string()),
+                dir.list_computers(&c2, LIST_LIMIT).map(|v| v.into_iter().filter(|c| c.is_dc || c.dn.to_ascii_uppercase().contains("OU=DOMAIN CONTROLLERS,")).collect::<Vec<_>>()).map_err(|e| e.to_string()),
+            ))).await;
+            res.ok()
+        }
+    };
+    html(StatusCode::OK, h::domains_page(&session.csrf, &connected, &active, details.as_ref()))
 }
 
 async fn domain_switch(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -5562,7 +5700,7 @@ mod tests {
         for c in [&reader, &operator] { assert_ne!(get_body(&app, "/sites", c).await.0, StatusCode::OK); }
         let (code, body) = get_body(&app, "/sites", &admin).await;
         assert!(code == StatusCode::OK && body.contains("Publier un service") && body.contains("Aucun site publié"));
-        let form = [("name", "OS.selest.local"), ("upstream", "http://192.168.10.7:8770/"), ("dns", "1"), ("ip", "192.168.10.252")];
+        let form = [("name", "OS.selest.local"), ("upstream", "http://192.0.2.7:8770/"), ("dns", "1"), ("ip", "192.0.2.252")];
         let r = post(&app, &st, "/sites/add", &operator, &form, None).await;
         assert_ne!(r.status(), StatusCode::SEE_OTHER);
         assert!(crate::sites::load(&st.config.data_dir).is_empty());
@@ -5576,18 +5714,18 @@ mod tests {
         let saved = crate::sites::load(&st.config.data_dir);
         assert_eq!(saved.len(), 1);
         assert_eq!((saved[0].name.as_str(), saved[0].upstream.as_str(), saved[0].dns_ip.as_str(), saved[0].ca.as_str()),
-            ("os.selest.local", "http://192.168.10.7:8770/", "192.168.10.252", "dc-demo.selest.local\\SELEST-DEMO-CA"));
+            ("os.selest.local", "http://192.0.2.7:8770/", "192.0.2.252", "dc-demo.selest.local\\SELEST-DEMO-CA"));
         assert!(!saved[0].error.is_empty());
-        assert_eq!(mock.dns_a("os.selest.local"), vec![std::net::Ipv4Addr::new(192, 168, 10, 252)]);
+        assert_eq!(mock.dns_a("os.selest.local"), vec![std::net::Ipv4Addr::new(192, 0, 2, 252)]);
         assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_add")));
         let (_, body) = get_body(&app, "/sites", &admin).await;
         assert!(body.contains("os.selest.local") && body.contains("non obtenu") && body.contains("Obtenir le certificat") && body.contains("créé par AD Web"));
         // Doublon refusé ; nom déjà utilisé dans le DNS : rien n'est écrasé.
         assert_eq!(post(&app, &st, "/sites/add", &admin, &form, None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(crate::sites::load(&st.config.data_dir).len(), 1);
-        let clash = [("name", "intranet.selest.local"), ("upstream", "http://10.0.0.5/"), ("dns", "1"), ("ip", "192.168.10.252")];
+        let clash = [("name", "intranet.selest.local"), ("upstream", "http://10.0.0.5/"), ("dns", "1"), ("ip", "192.0.2.252")];
         assert_eq!(post(&app, &st, "/sites/add", &admin, &clash, None).await.status(), StatusCode::SEE_OTHER);
-        assert_eq!(mock.dns_a("intranet.selest.local"), vec![std::net::Ipv4Addr::new(192, 168, 10, 20)]);
+        assert_eq!(mock.dns_a("intranet.selest.local"), vec![std::net::Ipv4Addr::new(192, 0, 2, 20)]);
         assert!(crate::sites::load(&st.config.data_dir).iter().any(|s| s.name == "intranet.selest.local" && s.dns_ip.is_empty()));
         assert_eq!(post(&app, &st, "/sites/renew", &admin, &[("name", "os.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
         // Retrait : site, fichiers et enregistrement DNS créé par AD Web.
@@ -5595,7 +5733,7 @@ mod tests {
         assert!(mock.dns_a("os.selest.local").is_empty());
         assert_eq!(crate::sites::load(&st.config.data_dir).len(), 1);
         assert_eq!(post(&app, &st, "/sites/remove", &admin, &[("name", "intranet.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
-        assert_eq!(mock.dns_a("intranet.selest.local"), vec![std::net::Ipv4Addr::new(192, 168, 10, 20)]);
+        assert_eq!(mock.dns_a("intranet.selest.local"), vec![std::net::Ipv4Addr::new(192, 0, 2, 20)]);
     }
 
     #[tokio::test]
@@ -5604,7 +5742,7 @@ mod tests {
         let (st, mock) = build_state(dir.path(), "", 1000, 1000);
         let app = router(st.clone());
         let (operator, admin) = (session_cookie(&st, Role::Operator), session_cookie(&st, Role::Admin));
-        let site = crate::sites::Site { name: "os.selest.local".into(), upstream: "http://192.168.10.7:8770/".into(),
+        let site = crate::sites::Site { name: "os.selest.local".into(), upstream: "http://192.0.2.7:8770/".into(),
             ca: "dc-demo.selest.local\\SELEST-DEMO-CA".into(),
             error: "le compte du service n'a pas le droit « Inscrire » sur ce modèle de certificat (code 0x80094012)".into(), ..Default::default() };
         crate::sites::save(&st.config.data_dir, &[site]).unwrap();
@@ -5637,7 +5775,7 @@ mod tests {
         assert!(body.contains("/sites/edit") && body.contains("aucune requête depuis le démarrage") && body.contains("joignable"), "{body}");
         assert_ne!(post(&app, &st, "/sites/edit", &operator, &[("name", "os.selest.local"), ("upstream", "http://10.0.0.9:81/")], None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(post(&app, &st, "/sites/edit", &admin, &[("name", "os.selest.local"), ("upstream", "ftp://x/")], None).await.status(), StatusCode::SEE_OTHER);
-        assert_eq!(crate::sites::load(&st.config.data_dir)[0].upstream, "http://192.168.10.7:8770/");
+        assert_eq!(crate::sites::load(&st.config.data_dir)[0].upstream, "http://192.0.2.7:8770/");
         assert_eq!(post(&app, &st, "/sites/edit", &admin, &[("name", "os.selest.local"), ("upstream", "127.0.0.1:9/app")], None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(crate::sites::load(&st.config.data_dir)[0].upstream, "http://127.0.0.1:9/app/");
         assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_edit")));
@@ -5658,7 +5796,7 @@ mod tests {
         let (operator, admin) = (session_cookie(&st, Role::Operator), session_cookie(&st, Role::Admin));
         let (code, js) = get_body(&app, "/static/naming.js", "").await;
         assert!(code == StatusCode::OK && js.contains("data-naming"));
-        // Règle par défaut : fdupont, « Prénom Nom », domaine de l'annuaire.
+        // Règle par défaut : mdupont, « Prénom Nom », domaine de l'annuaire.
         let (_, users) = get_body(&app, "/users", &operator).await;
         assert!(users.contains(r#"data-login="initial_surname""#) && users.contains("/static/naming.js") && users.contains("@selest-demo.fr"));
         // Un opérateur voit la règle sans pouvoir la changer.
@@ -5679,9 +5817,9 @@ mod tests {
         assert_eq!((u.sam_account_name.as_str(), u.display_name.as_str()), ("elodie.legall", "Élodie LE GALL"));
         assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("elodie.legall@selest-demo.fr")));
         // Valeurs saisies à la main conservées ; domaine inventé refusé.
-        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Fred"), ("surname", "Dupont"), ("sam", "fd"), ("display_name", "Fred D."), ("upn_suffix", "selest.local"), ("password", "Initial-Secret-123")], None).await;
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Marc"), ("surname", "Dupont"), ("sam", "fd"), ("display_name", "Marc D."), ("upn_suffix", "selest.local"), ("password", "Initial-Secret-123")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
-        assert_eq!(user_of(&st, &operator, "CN=Fred D.,OU=Utilisateurs,DC=selest,DC=local").sam_account_name, "fd");
+        assert_eq!(user_of(&st, &operator, "CN=Marc D.,OU=Utilisateurs,DC=selest,DC=local").sam_account_name, "fd");
         let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Eve"), ("surname", "Pirate"), ("upn_suffix", "pirate.com"), ("password", "Initial-Secret-123")], None).await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
@@ -6390,6 +6528,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rename_changes_names_object_and_optionally_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local";
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let operator = session_cookie(&st, Role::Operator);
+        assert!(!get_body(&app, &format!("/users/detail?dn={}", h::urlencode(dn)), &reader).await.1.contains("action=\"/users/rename\""));
+        let (_, body) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode(dn)), &operator).await;
+        assert!(body.contains("action=\"/users/rename\"") && body.contains("value=\"Jean\"") && body.contains("value=\"Dupont\""), "pré-rempli");
+        assert_ne!(post(&app, &st, "/users/rename", &reader, &[("dn", dn), ("surname", "Durand")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/users/rename", &operator, &[("dn", dn), ("surname", "Durand"), ("email", "pas-un-mail")], None).await.status(), StatusCode::BAD_REQUEST);
+        // Nom seul : identifiant inchangé, objet renommé, retour sur la nouvelle fiche.
+        let r = post(&app, &st, "/users/rename", &operator, &[("dn", dn), ("given_name", "Jeanne"), ("surname", "Durand")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let new_dn = "CN=Jeanne Durand,OU=Utilisateurs,DC=selest,DC=local";
+        assert_eq!(r.headers()[header::LOCATION], format!("/users/detail?dn={}", h::urlencode(new_dn)));
+        let ctx = ctx_of(&st, &operator);
+        let u = st.directory.get_user(&ctx, new_dn).unwrap().unwrap();
+        assert_eq!((u.display_name.as_str(), u.sam_account_name.as_str()), ("Jeanne Durand", "jdupont"));
+        // Identifiant selon la règle de nommage (défaut : initiale + nom).
+        let r = post(&app, &st, "/users/rename", &operator, &[("dn", new_dn), ("given_name", "Jeanne"), ("surname", "Durand"), ("change_login", "1")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(st.directory.get_user(&ctx, new_dn).unwrap().unwrap().sam_account_name, "jdurand");
+        // Identifiant déjà pris : refusé.
+        let taken = post(&app, &st, "/users/rename", &operator, &[("dn", new_dn), ("surname", "Durand"), ("change_login", "1"), ("sam", "svc_backup")], None).await;
+        assert_ne!(taken.status(), StatusCode::SEE_OTHER);
+        let log = std::fs::read_to_string(st.audit.path()).unwrap();
+        assert!(log.contains("user_rename_ok") && log.contains("Jean Dupont (jdupont) -> Jeanne Durand (jdupont)") && log.contains("-> Jeanne Durand (jdurand)"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn user_detail_shows_profile_password_expiry_and_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let dn = h::urlencode("CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local");
+        let (code, body) = get_body(&app, &format!("/users/detail?dn={dn}"), &session_cookie(&st, Role::ReadOnly)).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Organisation") && body.contains("Comptabilité") && body.contains("Assistant comptable"), "{body}");
+        assert!(body.contains("Mot de passe expire") && body.contains("badge warn\">dans "), "expiration proche signalée");
+        assert!(body.contains("/users/detail?dn=CN%3DDirection") && body.contains("Profil Windows") && body.contains("srv-fichiers"));
+    }
+
+    #[tokio::test]
+    async fn domains_page_shows_forest_fsmo_and_controllers() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let (code, body) = get_body(&app, "/domains", &session_cookie(&st, Role::ReadOnly)).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Domaine actif : selest.local") && body.contains("Windows Server 2016") && body.contains("aucune approbation"), "{body}");
+        assert_eq!(body.matches("SRV-AD01").count(), 5, "les 5 rôles FSMO");
+        assert!(body.contains("Tous les rôles sont sur le même contrôleur") && body.contains("Contrôleurs de domaine"));
+    }
+
+    #[tokio::test]
     async fn service_log_page_is_admin_only_and_filters_levels() {
         let dir = tempfile::tempdir().unwrap();
         let st = test_state(dir.path(), "");
@@ -6764,6 +6959,7 @@ mod tests {
                     ("GET", x) if x.starts_with("/graph/servicePrincipals(appId=") => json!({"id":"GSP","appRoles":[
                         {"value":"Organization.Read.All","id":"498476ce-e0fe-48b0-b801-37ba7e2685c6"},
                         {"value":"User.Read.All","id":"df021288-bdef-4463-88db-98f22de89214"},
+                        {"value":"LicenseAssignment.ReadWrite.All","id":"5facf0c1-8979-4e95-abcf-ff3d079771c0"},
                         {"value":"Directory.ReadWrite.All","id":"19dbc75e-c2e2-444c-a770-ec69d8559fc7"}]}),
                     ("GET", "/graph/applications") | ("GET", "/graph/servicePrincipals") | ("GET", "/graph/servicePrincipals/SP/appRoleAssignments")
                         | ("GET", "/graph/subscribedSkus") | ("GET", "/graph/users") => json!({"value":[]}),
@@ -6784,6 +6980,71 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
         (format!("http://{addr}/login"), format!("http://{addr}/graph"), granted)
+    }
+
+    /// Faux Graph pour les licences : 2 licences, un compte `jdupont@selest.local` avec Business Basic.
+    async fn fake_graph_licenses() -> (String, String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::http::{Method, Uri};
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let c = calls.clone();
+        let app = Router::new().fallback(move |method: Method, uri: Uri, body: String| {
+            let c = c.clone();
+            async move {
+                let p = uri.path().to_string();
+                let r = match (method.as_str(), p.as_str()) {
+                    ("POST", x) if x.ends_with("/oauth2/v2.0/token") => json!({"access_token":"APP"}),
+                    ("GET", "/graph/subscribedSkus") => json!({"value":[
+                        {"skuId":"sku-basic","skuPartNumber":"O365_BUSINESS_ESSENTIALS","capabilityStatus":"Enabled","consumedUnits":3,"prepaidUnits":{"enabled":5}},
+                        {"skuId":"sku-prem","skuPartNumber":"SPB","capabilityStatus":"Enabled","consumedUnits":2,"prepaidUnits":{"enabled":2}}]}),
+                    ("GET", "/graph/users/jdupont@selest.local") => json!({"id":"11111111-2222-3333-4444-555555555555","userPrincipalName":"jdupont@selest.local",
+                        "displayName":"Jean Dupont","accountEnabled":true,"usageLocation":"FR","assignedLicenses":[{"skuId":"sku-basic"}]}),
+                    ("GET", x) if x.starts_with("/graph/users/") => return (StatusCode::NOT_FOUND, axum::Json(json!({"error":{"code":"Request_ResourceNotFound"}}))).into_response(),
+                    ("POST", "/graph/users/11111111-2222-3333-4444-555555555555/assignLicense") => { c.lock().unwrap().push(body); json!({}) }
+                    _ => return (StatusCode::NOT_FOUND, axum::Json(json!({"error":{"message":format!("inattendu {method} {p}")}}))).into_response(),
+                };
+                axum::Json(r).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        (format!("http://{addr}/login"), format!("http://{addr}/graph"), calls)
+    }
+
+    #[tokio::test]
+    async fn licenses_are_shown_on_user_detail_and_changed_by_operators_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path(), "");
+        let (login, graph, calls) = fake_graph_licenses().await;
+        let creds = ad_core::m365::M365Credentials { tenant_id: "11111111-2222-3333-4444-555555555555".into(),
+            client_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(), client_secret: "s".into(), ..Default::default() };
+        st.m365 = Arc::new(M365Client::with_endpoints(&login, &graph, creds));
+        let app = router(st.clone());
+        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local";
+        let url = format!("/users/detail?dn={}", h::urlencode(dn));
+        let reader = session_cookie(&st, Role::ReadOnly);
+        assert!(!get_body(&app, &url, &reader).await.1.contains("Licences Microsoft 365"), "masqué en lecture seule");
+        let operator = session_cookie(&st, Role::Operator);
+        let (_, body) = get_body(&app, &url, &operator).await;
+        assert!(body.contains("Licences Microsoft 365") && body.contains("Microsoft 365 Business Basic"), "{body}");
+        assert!(body.contains("2 disponible(s) sur 5") || body.contains("aucune disponible"), "{body}");
+        assert!(body.contains("Microsoft 365 Business Premium — aucune disponible"), "licence épuisée désactivée");
+        // Lecture seule : refus journalisé, aucun appel Graph.
+        assert_eq!(post(&app, &st, "/users/license", &reader, &[("dn", dn), ("action", "add"), ("sku", "sku-prem")], None).await.status(), StatusCode::FORBIDDEN);
+        // Épuisée, déjà attribuée, inconnue, retrait sans confirmation : refusés sans appel.
+        for f in [vec![("action","add"),("sku","sku-prem")], vec![("action","add"),("sku","sku-basic")], vec![("action","add"),("sku","autre")], vec![("action","remove"),("sku","sku-basic")]] {
+            let mut fields = vec![("dn", dn)]; fields.extend(f);
+            assert_eq!(post(&app, &st, "/users/license", &operator, &fields, None).await.status(), StatusCode::BAD_REQUEST, "{fields:?}");
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        // Retrait confirmé : appel assignLicense, journalisé, retour sur la fiche.
+        let r = post(&app, &st, "/users/license", &operator, &[("dn", dn), ("action", "remove"), ("sku", "sku-basic"), ("confirm", "1")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(calls.lock().unwrap().as_slice(), [r#"{"addLicenses":[],"removeLicenses":["sku-basic"]}"#]);
+        assert!(has_event(&st, "license_remove_ok") && has_event(&st, "license_add_denied_role"));
+        // Compte absent de Microsoft 365 : message clair.
+        let (_, other) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode("CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local")), &operator).await;
+        if other.contains("Licences Microsoft 365") { assert!(other.contains("Aucun compte Microsoft 365 pour"), "{other}"); }
     }
 
     #[tokio::test]
@@ -6819,7 +7080,8 @@ mod tests {
         }
         assert!(st.m365.configured());
         let mut roles = granted.lock().unwrap().clone(); roles.sort();
-        assert_eq!(roles, vec!["498476ce-e0fe-48b0-b801-37ba7e2685c6", "df021288-bdef-4463-88db-98f22de89214"], "lecture seule uniquement");
+        assert_eq!(roles, vec!["498476ce-e0fe-48b0-b801-37ba7e2685c6", "5facf0c1-8979-4e95-abcf-ff3d079771c0", "df021288-bdef-4463-88db-98f22de89214"],
+            "lecture et licences uniquement (jamais Directory.ReadWrite.All)");
         let stored = std::fs::read_to_string(crate::m365_setup::store_path(dir.path())).unwrap();
         assert!(stored.contains("N3W-S3CRET") && stored.contains("aaaaaaaa-bbbb"));
         assert!(has_event(&st, "m365_connect_ok"));

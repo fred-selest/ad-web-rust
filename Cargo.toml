@@ -3,7 +3,7 @@ members = ["crates/ad-core", "crates/ad-web"]
 resolver = "2"
 
 [workspace.package]
-version = "1.21.0"
+version = "1.25.0"
 edition = "2024"
 license = "MIT"
 
@@ -35,3 +35,7 @@ rustls-pemfile = "2"
 axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
 ldap3 = { version = "0.12", default-features = false, features = ["sync", "tls-rustls-ring"] }
 x509-parser = "0.18"
+
+# Exécutable publié sans symboles de débogage (compilation MinGW : sinon ~30 Mo au lieu de ~18).
+[profile.release]
+strip = true

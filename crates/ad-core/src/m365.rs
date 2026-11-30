@@ -161,6 +161,156 @@ impl M365Client {
     }
 }
 
+/// Licence souscrite par le tenant (`subscribedSkus`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sku {
+    pub id: String,
+    pub part_number: String,
+    pub purchased: usize,
+    pub consumed: usize,
+}
+
+impl Sku {
+    pub fn available(&self) -> isize { self.purchased as isize - self.consumed as isize }
+    pub fn label(&self) -> String { sku_label(&self.part_number) }
+}
+
+/// Nom commercial des licences les plus courantes ; à défaut, la référence technique.
+pub fn sku_label(part: &str) -> String {
+    let name = match part {
+        "O365_BUSINESS_ESSENTIALS" => "Microsoft 365 Business Basic",
+        "O365_BUSINESS_PREMIUM" => "Microsoft 365 Business Standard",
+        "SPB" => "Microsoft 365 Business Premium",
+        "O365_BUSINESS" => "Microsoft 365 Apps for Business",
+        "OFFICESUBSCRIPTION" => "Microsoft 365 Apps for Enterprise",
+        "STANDARDPACK" => "Office 365 E1",
+        "ENTERPRISEPACK" => "Office 365 E3",
+        "ENTERPRISEPREMIUM" => "Office 365 E5",
+        "SPE_E3" => "Microsoft 365 E3",
+        "SPE_E5" => "Microsoft 365 E5",
+        "SPE_F1" | "M365_F1" => "Microsoft 365 F1",
+        "SPE_F3" => "Microsoft 365 F3",
+        "DESKLESSPACK" => "Office 365 F3",
+        "EXCHANGESTANDARD" => "Exchange Online (Plan 1)",
+        "EXCHANGEENTERPRISE" => "Exchange Online (Plan 2)",
+        "EXCHANGEDESKLESS" => "Exchange Online Kiosk",
+        "POWER_BI_STANDARD" => "Power BI (gratuit)",
+        "POWER_BI_PRO" => "Power BI Pro",
+        "FLOW_FREE" => "Power Automate (gratuit)",
+        "TEAMS_EXPLORATORY" => "Microsoft Teams Exploratory",
+        "Microsoft_Teams_Essentials" | "TEAMS_ESSENTIALS_AAD" => "Microsoft Teams Essentials",
+        "VISIOCLIENT" => "Visio Plan 2",
+        "PROJECTPROFESSIONAL" => "Project Plan 3",
+        "EMS" | "EMSPREMIUM" => "Enterprise Mobility + Security",
+        "AAD_PREMIUM" => "Microsoft Entra ID P1",
+        "AAD_PREMIUM_P2" => "Microsoft Entra ID P2",
+        "INTUNE_A" => "Microsoft Intune",
+        _ => return part.to_string(),
+    };
+    name.to_string()
+}
+
+/// `subscribedSkus` -> catalogue (licences actives seulement : `capabilityStatus` = `Enabled`).
+pub fn parse_skus(body: &Value) -> Vec<Sku> {
+    let mut v: Vec<Sku> = body.get("value").and_then(Value::as_array).map(|items| items.iter()
+        .filter(|i| i.get("capabilityStatus").and_then(Value::as_str).is_none_or(|c| c == "Enabled"))
+        .filter_map(|i| Some(Sku {
+            id: i.get("skuId").and_then(Value::as_str)?.to_string(),
+            part_number: i.get("skuPartNumber").and_then(Value::as_str).unwrap_or("inconnu").to_string(),
+            purchased: i.pointer("/prepaidUnits/enabled").and_then(Value::as_u64).unwrap_or(0) as usize,
+            consumed: i.get("consumedUnits").and_then(Value::as_u64).unwrap_or(0) as usize,
+        })).collect()).unwrap_or_default();
+    v.sort_by_key(|s| s.label().to_lowercase());
+    v
+}
+
+/// Compte Microsoft 365 rapproché d'un compte AD, avec ses licences.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudUser {
+    pub id: String,
+    pub upn: String,
+    pub display_name: String,
+    pub account_enabled: bool,
+    pub usage_location: String,
+    /// `skuId` des licences attribuées.
+    pub licenses: Vec<String>,
+}
+
+pub fn parse_cloud_user(v: &Value) -> Option<CloudUser> {
+    Some(CloudUser {
+        id: v.get("id").and_then(Value::as_str)?.to_string(),
+        upn: v.get("userPrincipalName").and_then(Value::as_str).unwrap_or_default().to_string(),
+        display_name: v.get("displayName").and_then(Value::as_str).unwrap_or_default().to_string(),
+        account_enabled: v.get("accountEnabled").and_then(Value::as_bool).unwrap_or(false),
+        usage_location: v.get("usageLocation").and_then(Value::as_str).unwrap_or_default().to_string(),
+        licenses: v.get("assignedLicenses").and_then(Value::as_array).map(|a| a.iter()
+            .filter_map(|l| l.get("skuId").and_then(Value::as_str).map(str::to_string)).collect()).unwrap_or_default(),
+    })
+}
+
+/// UPN utilisable dans un chemin Graph (`/users/{upn}`) : refuse tout ce qui changerait l'URL.
+pub fn valid_upn(upn: &str) -> bool {
+    let u = upn.trim();
+    !u.is_empty() && u.len() <= 256 && u.contains('@')
+        && u.chars().all(|c| c.is_alphanumeric() || "@.-_'+".contains(c))
+}
+
+/// Corps de `assignLicense` : une licence ajoutée ou retirée.
+pub fn assign_body(add: Option<&str>, remove: Option<&str>) -> Value {
+    serde_json::json!({
+        "addLicenses": add.map(|id| vec![serde_json::json!({"skuId": id, "disabledPlans": []})]).unwrap_or_default(),
+        "removeLicenses": remove.map(|id| vec![id]).unwrap_or_default(),
+    })
+}
+
+/// Échec d'une modification de licence, expliqué en français.
+pub fn explain_license_error(status: u16, body: &Value) -> String {
+    let detail = graph_error_message(body);
+    let low = detail.to_lowercase();
+    if status == 403 {
+        "Microsoft Graph refuse la modification : l'application AD Web n'a pas la permission LicenseAssignment.ReadWrite.All. Sur la page Microsoft 365, cliquez « Se connecter à Microsoft 365 » pour l'ajouter (compte Administrateur général).".into()
+    } else if low.contains("usage location") {
+        "Pays d'utilisation non défini pour ce compte : renseignez le pays (attribut « c », ex. FR) dans l'AD et attendez la synchronisation, ou définissez « Emplacement d'utilisation » dans le centre d'administration Microsoft 365.".into()
+    } else if low.contains("does not have any available licenses") || low.contains("not enough") {
+        "Plus aucune licence disponible de ce type : achetez-en ou libérez-en une.".into()
+    } else if detail.is_empty() { format!("Microsoft Graph : HTTP {status}") } else { format!("Microsoft Graph : HTTP {status} : {detail}") }
+}
+
+impl M365Client {
+    /// Catalogue des licences du tenant.
+    pub async fn skus(&self) -> Result<Vec<Sku>> {
+        if !self.configured() { return Ok(Vec::new()); }
+        Ok(parse_skus(&self.graph("/subscribedSkus").await?))
+    }
+
+    /// Compte Microsoft 365 par UPN ; `None` s'il n'existe pas (pas encore synchronisé, autre UPN…).
+    pub async fn cloud_user(&self, upn: &str) -> Result<Option<CloudUser>> {
+        if !self.configured() { return Ok(None); }
+        if !valid_upn(upn) { return Err(AdError::M365(format!("identifiant de connexion inutilisable : {upn}"))); }
+        let token = self.access_token().await?;
+        let resp = self.http.get(format!("{}/users/{}", self.graph_base, upn.trim()))
+            .query(&[("$select", "id,userPrincipalName,displayName,accountEnabled,usageLocation,assignedLicenses")])
+            .bearer_auth(token).send().await.map_err(|e| AdError::M365(network_error(e)))?;
+        let status = resp.status().as_u16();
+        if status == 404 { return Ok(None); }
+        let body: Value = resp.json().await.unwrap_or_default();
+        if !(200..300).contains(&status) { return Err(AdError::M365(explain_graph_error(status, &body))); }
+        Ok(parse_cloud_user(&body))
+    }
+
+    /// Ajoute ou retire une licence (`assignLicense`) sur le compte d'identifiant Graph `user_id`.
+    pub async fn assign_license(&self, user_id: &str, add: Option<&str>, remove: Option<&str>) -> Result<()> {
+        if !crate::m365_connect::valid_guid(user_id) { return Err(AdError::M365("identifiant de compte Microsoft 365 invalide".into())); }
+        let token = self.access_token().await?;
+        let resp = self.http.post(format!("{}/users/{user_id}/assignLicense", self.graph_base))
+            .json(&assign_body(add, remove)).bearer_auth(token).send().await.map_err(|e| AdError::M365(network_error(e)))?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) { return Ok(()); }
+        let body: Value = resp.json().await.unwrap_or_default();
+        Err(AdError::M365(explain_license_error(status, &body)))
+    }
+}
+
 /// Message d'erreur Graph/Entra lisible (`error.message` ou `error_description`), sans corps brut.
 pub fn graph_error_message(body: &Value) -> String {
     let msg = body.pointer("/error/message").and_then(Value::as_str)
@@ -316,16 +466,16 @@ mod tests {
     #[test]
     fn graph_users_overview_and_upn_comparison() {
         let body = json!({"value": [
-            {"userPrincipalName":"Jean@selest.info","accountEnabled":false,"assignedLicenses":[{"skuId":"a"},{"skuId":"b"}]},
-            {"userPrincipalName":"marie@selest.info","accountEnabled":true,"assignedLicenses":[{"skuId":"a"}]},
+            {"userPrincipalName":"Jean@exemple.fr","accountEnabled":false,"assignedLicenses":[{"skuId":"a"},{"skuId":"b"}]},
+            {"userPrincipalName":"marie@exemple.fr","accountEnabled":true,"assignedLicenses":[{"skuId":"a"}]},
             {"userPrincipalName":"ext_x#EXT#@selest.onmicrosoft.com","accountEnabled":true,"assignedLicenses":[]}
         ]});
         let o = parse_graph_users(&body);
         assert_eq!((o.wasted, o.upns.len(), o.truncated), (2, 2, false));
         assert!(parse_graph_users(&json!({"value": [], "@odata.nextLink": "x"})).truncated);
-        let d = compare_upns(&["jean@selest.info".into(), "bob@selest.info".into()], &o.upns);
+        let d = compare_upns(&["jean@exemple.fr".into(), "bob@exemple.fr".into()], &o.upns);
         assert_eq!((d.common, d.only_ad.clone(), d.only_graph.clone()),
-            (1, vec!["bob@selest.info".to_string()], vec!["marie@selest.info".to_string()]));
+            (1, vec!["bob@exemple.fr".to_string()], vec!["marie@exemple.fr".to_string()]));
     }
 
     #[test]
@@ -352,12 +502,12 @@ mod tests {
     #[test]
     fn filters_licensed_users_out_of_shared_mailboxes() {
         let body = json!({"value": [
-            {"mail":"contact@selest.info","displayName":"Contact","assignedLicenses":[]},
-            {"mail":"jean@selest.info","displayName":"Jean","assignedLicenses":[{"skuId":"x"}]}
+            {"mail":"contact@exemple.fr","displayName":"Contact","assignedLicenses":[]},
+            {"mail":"jean@exemple.fr","displayName":"Jean","assignedLicenses":[{"skuId":"x"}]}
         ]});
         let boxes = parse_shared_mailboxes(&body);
         assert_eq!(boxes.len(), 1);
-        assert_eq!(boxes[0].address, "contact@selest.info");
+        assert_eq!(boxes[0].address, "contact@exemple.fr");
     }
 
     #[test]
@@ -382,5 +532,25 @@ mod tests {
         let m = explain_token_error(400, &b);
         assert!(m.contains("AADSTS700016") && !m.contains("Trace ID"));
         assert!(explain_graph_error(403, &json!({})).contains("consentement"));
+    }
+
+    #[test]
+    fn skus_users_and_license_bodies() {
+        let skus = parse_skus(&serde_json::json!({"value":[
+            {"skuId":"a-1","skuPartNumber":"SPB","capabilityStatus":"Enabled","consumedUnits":9,"prepaidUnits":{"enabled":10}},
+            {"skuId":"b-2","skuPartNumber":"O365_BUSINESS_ESSENTIALS","capabilityStatus":"Enabled","consumedUnits":3,"prepaidUnits":{"enabled":3}},
+            {"skuId":"c-3","skuPartNumber":"OLD","capabilityStatus":"Suspended","consumedUnits":0,"prepaidUnits":{"enabled":5}}]}));
+        assert_eq!(skus.iter().map(|s| (s.label(), s.available())).collect::<Vec<_>>(),
+                   [("Microsoft 365 Business Basic".to_string(), 0), ("Microsoft 365 Business Premium".to_string(), 1)], "licences suspendues exclues");
+        assert_eq!(sku_label("XYZ"), "XYZ");
+        let u = parse_cloud_user(&serde_json::json!({"id":"11111111-2222-3333-4444-555555555555","userPrincipalName":"j@x.fr",
+            "accountEnabled":true,"usageLocation":"FR","assignedLicenses":[{"skuId":"a-1","disabledPlans":[]}]})).unwrap();
+        assert_eq!((u.licenses.as_slice(), u.usage_location.as_str()), (["a-1".to_string()].as_slice(), "FR"));
+        assert!(valid_upn("jean.dupont@selest.fr") && valid_upn("o'neil@x.fr"));
+        for bad in ["", "sans-arobase", "a@b/../me", "a@b?x=1", "a@b#x", "a b@c"] { assert!(!valid_upn(bad), "{bad}"); }
+        assert_eq!(assign_body(Some("a-1"), None).to_string(), r#"{"addLicenses":[{"disabledPlans":[],"skuId":"a-1"}],"removeLicenses":[]}"#);
+        assert_eq!(assign_body(None, Some("a-1")).to_string(), r#"{"addLicenses":[],"removeLicenses":["a-1"]}"#);
+        assert!(explain_license_error(403, &serde_json::json!({})).contains("LicenseAssignment.ReadWrite.All"));
+        assert!(explain_license_error(400, &serde_json::json!({"error":{"message":"License assignment failed because service plans require usage location."}})).contains("Pays d'utilisation"));
     }
 }

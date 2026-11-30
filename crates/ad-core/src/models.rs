@@ -272,6 +272,16 @@ impl Role {
     }
 }
 
+/// Titulaire d'un rôle FSMO (maître d'opérations).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FsmoRole {
+    pub role: String,
+    pub server: String,
+    pub site: String,
+    /// Rôle non lu (droits, attribut absent) : jamais présenté comme connu.
+    pub error: Option<String>,
+}
+
 /// Permissions applicatives, chacune rattachée à un rôle minimal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Permission {
@@ -309,15 +319,17 @@ pub enum Permission {
     ManageGpo,
     /// Corrections proposées par l'audit de sécurité : Admin.
     FixSecurity,
+    /// Ajout et retrait de licences Microsoft 365 depuis la fiche d'un compte : Operator.
+    ManageLicenses,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 19] = [
+    pub const ALL: [Permission; 20] = [
         Permission::DirectoryRead, Permission::DirectoryWrite, Permission::ApiRead, Permission::DomainShares,
         Permission::ViewAudit, Permission::ViewSecurity, Permission::ViewM365, Permission::ViewReports,
         Permission::ApiDeleted, Permission::ApiShares, Permission::ViewLaps, Permission::ViewBitlocker,
         Permission::DirectoryDelete, Permission::ManageOu, Permission::ViewHistory, Permission::RevertChanges,
-        Permission::ManageUpdates, Permission::ManageGpo, Permission::FixSecurity,
+        Permission::ManageUpdates, Permission::ManageGpo, Permission::FixSecurity, Permission::ManageLicenses,
     ];
 
     /// Libellé affiché dans la matrice des droits.
@@ -342,13 +354,14 @@ impl Permission {
             Permission::ManageUpdates => "Mettre à jour AD Web, régler les rôles",
             Permission::ManageGpo => "Gérer et sauvegarder les GPO",
             Permission::FixSecurity => "Corrections de l'audit de sécurité",
+            Permission::ManageLicenses => "Attribuer et retirer les licences Microsoft 365",
         }
     }
 
     pub fn min_role(self) -> Role {
         match self {
             Permission::DirectoryRead => Role::ReadOnly,
-            Permission::DirectoryWrite | Permission::ApiRead | Permission::DomainShares => Role::Operator,
+            Permission::DirectoryWrite | Permission::ApiRead | Permission::DomainShares | Permission::ManageLicenses => Role::Operator,
             Permission::ViewAudit | Permission::ViewSecurity | Permission::ViewM365
             | Permission::ViewReports | Permission::ApiDeleted | Permission::ApiShares
             | Permission::ViewLaps | Permission::ViewBitlocker | Permission::DirectoryDelete | Permission::ManageOu
@@ -484,6 +497,37 @@ pub fn validate_sam(sam: &str) -> Result<String, String> {
         return Err("identifiant : lettres, chiffres, point, tiret et souligné uniquement".into());
     }
     Ok(s.to_string())
+}
+
+/// Renommage d'un compte : noms, nom de l'objet (CN) et, en option, identifiant de connexion et e-mail.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserRename {
+    pub given_name: String,
+    pub surname: String,
+    pub display_name: String,
+    /// Nouveau sAMAccountName ; vide = inchangé.
+    pub sam: String,
+    /// Nouvel UPN complet (`login@domaine`) ; vide = inchangé.
+    pub upn: String,
+    /// Nouvelle adresse e-mail ; vide = inchangée.
+    pub email: String,
+}
+
+/// Contrôle d'un renommage : noms nettoyés, nom affiché déduit si vide, identifiant, UPN et e-mail validés.
+pub fn validate_user_rename(mut r: UserRename) -> Result<UserRename, String> {
+    r.given_name = clean_text("prénom", &r.given_name, 64)?;
+    r.surname = clean_text("nom", &r.surname, 64)?;
+    r.display_name = clean_text("nom affiché", &r.display_name, 64)?;
+    if r.display_name.is_empty() { r.display_name = format!("{} {}", r.given_name, r.surname).trim().to_string(); }
+    if r.display_name.is_empty() { return Err("nom affiché, prénom ou nom requis".into()); }
+    if !r.sam.trim().is_empty() { r.sam = validate_sam(&r.sam)?; } else { r.sam.clear(); }
+    r.upn = r.upn.trim().to_string();
+    if !r.upn.is_empty() {
+        let ok = r.upn.split_once('@').is_some_and(|(l, d)| validate_sam(l).is_ok() && crate::naming::valid_suffix(d));
+        if !ok { return Err("identifiant de connexion (UPN) invalide : forme identifiant@domaine".into()); }
+    }
+    r.email = clean_email(&r.email)?;
+    Ok(r)
 }
 
 pub fn validate_new_user(mut u: NewUser) -> Result<NewUser, String> {
@@ -708,6 +752,47 @@ pub fn filetime_to_iso(raw: &str) -> Option<String> {
     chrono::DateTime::from_timestamp(secs, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
+/// Date LDAP `GeneralizedTime` (`20240115103000.0Z`) en ISO 8601 ; `None` si illisible.
+pub fn generalized_to_iso(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let d = t.get(..14)?;
+    if !d.chars().all(|c| c.is_ascii_digit()) { return None; }
+    Some(format!("{}-{}-{}T{}:{}:{}Z", &d[..4], &d[4..6], &d[6..8], &d[8..10], &d[10..12], &d[12..14]))
+}
+
+/// Fiche détaillée d'un compte (porté de `/users/<dn>/overview`) : attributs absents = vides.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserProfile {
+    pub upn: String,
+    pub given_name: String,
+    pub surname: String,
+    pub created: Option<String>,
+    pub changed: Option<String>,
+    /// Dernier changement de mot de passe ; `None` avec `must_change` = à changer à la prochaine connexion.
+    pub pwd_last_set: Option<String>,
+    pub must_change: bool,
+    /// Expiration calculée par AD (`msDS-UserPasswordExpiryTimeComputed`) ; `None` = n'expire pas ou inconnu.
+    pub pwd_expires: Option<String>,
+    /// Expiration du compte (`accountExpires`) ; `None` = jamais.
+    pub account_expires: Option<String>,
+    pub logon_count: u32,
+    pub bad_pwd_count: u32,
+    pub last_bad_pwd: Option<String>,
+    pub description: String,
+    pub department: String,
+    pub title: String,
+    pub company: String,
+    pub manager: String,
+    pub phone: String,
+    pub mobile: String,
+    pub office: String,
+    pub employee_id: String,
+    pub home_directory: String,
+    pub home_drive: String,
+    pub script_path: String,
+    pub profile_path: String,
+}
+
 /// Statistiques de comptes du tableau de bord (comptes personnes, groupes, ordinateurs, OU).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountStats {
@@ -843,6 +928,29 @@ mod tests {
         assert_eq!(parse_gplink(l, g), Some((true, true)));
         assert_eq!(parse_gplink(l, "{AAAAAAAA-016D-11D2-945F-00C04FB984F9}"), Some((false, false)));
         assert_eq!(parse_gplink(l, "{BBBBBBBB-016D-11D2-945F-00C04FB984F9}"), None);
+    }
+
+    #[test]
+    fn rename_is_validated_and_display_name_deduced() {
+        let r = validate_user_rename(UserRename { given_name: " Jeanne ".into(), surname: "Durand".into(), ..Default::default() }).unwrap();
+        assert_eq!((r.display_name.as_str(), r.sam.as_str(), r.upn.as_str()), ("Jeanne Durand", "", ""));
+        let ok = validate_user_rename(UserRename { given_name: "Jeanne".into(), surname: "Durand".into(), sam: "jdurand".into(),
+            upn: "jdurand@selest.fr".into(), email: "jeanne.durand@selest.fr".into(), ..Default::default() }).unwrap();
+        assert_eq!(ok.upn, "jdurand@selest.fr");
+        for bad in [UserRename { display_name: "x".into(), sam: "j durand".into(), ..Default::default() },
+                    UserRename { display_name: "x".into(), upn: "jdurand".into(), ..Default::default() },
+                    UserRename { display_name: "x".into(), upn: "j*@selest.fr".into(), ..Default::default() },
+                    UserRename { display_name: "x".into(), email: "pas-un-mail".into(), ..Default::default() },
+                    UserRename::default()] {
+            assert!(validate_user_rename(bad.clone()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn generalized_time_is_converted() {
+        assert_eq!(generalized_to_iso("20240115103005.0Z").as_deref(), Some("2024-01-15T10:30:05Z"));
+        assert_eq!(generalized_to_iso("2024"), None);
+        assert_eq!(generalized_to_iso("2024011510300x.0Z"), None);
     }
 
     #[test]
