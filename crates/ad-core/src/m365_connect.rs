@@ -215,7 +215,7 @@ mod tests {
     fn guid_validation() {
         assert!(valid_guid("14d82eec-204b-4c2f-b7e8-296a70dab67e"));
         assert!(!valid_guid("14d82eec-204b-4c2f-b7e8-296a70dab67"));
-        assert!(!valid_guid("selest.onmicrosoft.com"));
+        assert!(!valid_guid("example.onmicrosoft.com"));
         assert!(!valid_guid("14d82eec-204b-4c2f-b7e8-296a70dab67g"));
     }
 

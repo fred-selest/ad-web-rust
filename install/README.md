@@ -38,7 +38,7 @@ Paramètres utiles : `-UpdatePublicKey` (active la mise à jour signée, voir `d
 
 ## Après installation
 
-- URL : `https://<fqdn>:<HttpsPort>` — ex. `https://srvdc2022.selest.local:5443`.
+- URL : `https://<fqdn>:<HttpsPort>` — ex. `https://dc01.example.local:5443`.
 - Le port HTTP ne sert plus que `/api/health` ; tout le reste redirige en 308 vers HTTPS.
 - **Enregistrer le secret `AD_SECRET_KEY` dans Vaultwarden** (le technicien le lit dans le XML, il n'est jamais affiché par le script).
 - Stocker également `tls/key.pem` et `tls/cert.pem` dans Vaultwarden pour le renouvellement.

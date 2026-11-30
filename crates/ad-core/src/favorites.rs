@@ -93,13 +93,13 @@ mod tests {
     fn toggle_is_per_user_and_domain_and_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let s = FavoriteStore::new(dir.path()).unwrap();
-        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local";
-        assert!(s.toggle("selest.local", "Admin", fav(dn)).unwrap());
-        assert!(s.contains("SELEST.local", "admin", dn), "insensible à la casse");
-        assert!(s.list("selest.local", "autre").unwrap().is_empty(), "propre à chaque utilisateur");
-        assert_eq!(s.list("selest.local", "admin").unwrap()[0].label, "JeanDupont");
-        assert!(s.list("selest.local", "admin").unwrap()[0].href().starts_with("/users/detail?dn=CN%3DJean%20Dupont"));
-        assert!(!s.toggle("selest.local", "admin", fav(dn)).unwrap(), "second clic = retrait");
+        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local";
+        assert!(s.toggle("example.local", "Admin", fav(dn)).unwrap());
+        assert!(s.contains("EXAMPLE.local", "admin", dn), "insensible à la casse");
+        assert!(s.list("example.local", "autre").unwrap().is_empty(), "propre à chaque utilisateur");
+        assert_eq!(s.list("example.local", "admin").unwrap()[0].label, "JeanDupont");
+        assert!(s.list("example.local", "admin").unwrap()[0].href().starts_with("/users/detail?dn=CN%3DJean%20Dupont"));
+        assert!(!s.toggle("example.local", "admin", fav(dn)).unwrap(), "second clic = retrait");
         for i in 0..MAX_FAVORITES { s.toggle("d", "u", fav(&format!("CN=U{i},DC=d"))).unwrap(); }
         assert!(s.toggle("d", "u", fav("CN=trop,DC=d")).is_err());
         let bad = Favorite { kind: "script".into(), ..fav(dn) };

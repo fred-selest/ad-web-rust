@@ -244,8 +244,8 @@ mod tests {
 
     #[test]
     fn comparison_lists_new_and_fixed_accounts() {
-        let a = AuditReport::new("selest.local", "admin", 90, vec![f("never", Severity::Medium, &["svc1", "svc2"])]);
-        let b = AuditReport::new("selest.local", "admin", 90, vec![f("never", Severity::Medium, &["SVC2", "svc3"]), f("rev", Severity::Critical, &[])]);
+        let a = AuditReport::new("example.local", "admin", 90, vec![f("never", Severity::Medium, &["svc1", "svc2"])]);
+        let b = AuditReport::new("example.local", "admin", 90, vec![f("never", Severity::Medium, &["SVC2", "svc3"]), f("rev", Severity::Critical, &[])]);
         let d = compare(&a, &b);
         assert_eq!(d.len(), 1);
         assert_eq!((d[0].new_accounts.clone(), d[0].fixed_accounts.clone()), (vec!["svc3".to_string()], vec!["svc1".to_string()]));
@@ -255,17 +255,17 @@ mod tests {
     fn store_history_previous_and_delete() {
         let dir = tempfile::tempdir().unwrap();
         let s = AuditStore::new(dir.path()).unwrap();
-        let mut a = AuditReport::new("selest.local", "admin", 90, vec![]);
+        let mut a = AuditReport::new("example.local", "admin", 90, vec![]);
         a.created = "2026-01-01T00:00:00Z".into();
-        let b = AuditReport::new("selest.local", "admin", 90, vec![f("x", Severity::Low, &["u"])]);
+        let b = AuditReport::new("example.local", "admin", 90, vec![f("x", Severity::Low, &["u"])]);
         s.save(&a).unwrap();
         s.save(&b).unwrap();
-        assert_eq!(s.list("selest.local", 10).unwrap()[0].id, b.id);
-        assert_eq!(s.previous("selest.local", &b.id).unwrap().unwrap().id, a.id);
+        assert_eq!(s.list("example.local", 10).unwrap()[0].id, b.id);
+        assert_eq!(s.previous("example.local", &b.id).unwrap().unwrap().id, a.id);
         assert!(s.load("autre.local", &b.id).is_err(), "cloisonné par domaine");
-        assert!(s.load("selest.local", "../x").is_err());
-        s.delete("selest.local", &a.id).unwrap();
-        assert_eq!(s.list("selest.local", 10).unwrap().len(), 1);
+        assert!(s.load("example.local", "../x").is_err());
+        s.delete("example.local", &a.id).unwrap();
+        assert_eq!(s.list("example.local", 10).unwrap().len(), 1);
         assert!(report_csv(&b).contains("controle,gravite"));
     }
 }

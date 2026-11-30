@@ -67,8 +67,8 @@ mod tests {
     fn mapped_groups_raise_but_never_lower_the_role() {
         let m = RoleMap { operator: vec!["Support informatique".into()], admin: vec!["Admins AD Web".into()] };
         let g = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(m.effective(Role::ReadOnly, &g(&["CN=Support Informatique,OU=Groupes,DC=selest,DC=local"])), Role::Operator);
-        assert_eq!(m.effective(Role::Operator, &g(&["CN=Admins AD Web,OU=Groupes,DC=selest,DC=local"])), Role::Admin);
+        assert_eq!(m.effective(Role::ReadOnly, &g(&["CN=Support Informatique,OU=Groupes,DC=example,DC=local"])), Role::Operator);
+        assert_eq!(m.effective(Role::Operator, &g(&["CN=Admins AD Web,OU=Groupes,DC=example,DC=local"])), Role::Admin);
         assert_eq!(m.effective(Role::Admin, &g(&["CN=Support informatique,DC=x"])), Role::Admin, "jamais abaissé");
         assert_eq!(m.effective(Role::ReadOnly, &g(&["CN=Support informatique 2,DC=x"])), Role::ReadOnly, "CN exact, pas de sous-chaîne");
         assert_eq!(RoleMap::default().effective(Role::ReadOnly, &g(&["CN=Support informatique,DC=x"])), Role::ReadOnly);

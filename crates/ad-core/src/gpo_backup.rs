@@ -173,13 +173,13 @@ mod tests {
 
     #[test]
     fn source_path_must_be_the_gpo_folder_of_this_domain() {
-        let ok = format!("\\\\selest.local\\SysVol\\selest.local\\Policies\\{GUID}");
-        assert_eq!(source_dir(&detail(&ok), "selest.local", None).unwrap(), PathBuf::from(&ok));
+        let ok = format!("\\\\example.local\\SysVol\\example.local\\Policies\\{GUID}");
+        assert_eq!(source_dir(&detail(&ok), "example.local", None).unwrap(), PathBuf::from(&ok));
         for bad in ["C:\\Windows\\System32", "\\\\evil\\share\\x", &format!("\\\\autre.local\\SysVol\\autre.local\\Policies\\{GUID}"),
-                    "\\\\selest.local\\SysVol\\selest.local\\Policies\\{31B2F340-016D-11D2-945F-00C04FB984F9}\\..\\..\\scripts"] {
-            assert!(source_dir(&detail(bad), "selest.local", None).is_err(), "{bad}");
+                    "\\\\example.local\\SysVol\\example.local\\Policies\\{31B2F340-016D-11D2-945F-00C04FB984F9}\\..\\..\\scripts"] {
+            assert!(source_dir(&detail(bad), "example.local", None).is_err(), "{bad}");
         }
-        assert_eq!(source_dir(&detail("ignoré"), "selest.local", Some(Path::new("/sysvol"))).unwrap(),
+        assert_eq!(source_dir(&detail("ignoré"), "example.local", Some(Path::new("/sysvol"))).unwrap(),
                    Path::new("/sysvol").join("Policies").join(GUID));
     }
 
@@ -190,19 +190,19 @@ mod tests {
         fs::create_dir_all(src.path().join("Machine/Microsoft/Windows NT/SecEdit")).unwrap();
         fs::write(src.path().join("Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf"), "x").unwrap();
         let root = tempfile::tempdir().unwrap();
-        let b = backup(root.path(), src.path(), &detail(""), "selest.local", "admin").unwrap();
+        let b = backup(root.path(), src.path(), &detail(""), "example.local", "admin").unwrap();
         assert!(valid_id(&b.id) && b.files == 2, "{b:?}");
         assert!(root.path().join(&b.id).join("sysvol/Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf").is_file());
-        let second = backup(root.path(), src.path(), &detail(""), "selest.local", "admin").unwrap();
+        let second = backup(root.path(), src.path(), &detail(""), "example.local", "admin").unwrap();
         assert_ne!(second.id, b.id, "deux sauvegardes dans la même seconde ne s'écrasent pas");
-        assert_eq!(list(root.path(), "selest.local").len(), 2);
+        assert_eq!(list(root.path(), "example.local").len(), 2);
         assert!(list(root.path(), "autre.local").is_empty(), "cloisonnement par domaine");
         assert!(delete(root.path(), "autre.local", &b.id).is_err());
-        assert!(delete(root.path(), "selest.local", "../etc").is_err());
-        delete(root.path(), "selest.local", &b.id).unwrap();
-        assert_eq!(list(root.path(), "selest.local").len(), 1);
+        assert!(delete(root.path(), "example.local", "../etc").is_err());
+        delete(root.path(), "example.local", &b.id).unwrap();
+        assert_eq!(list(root.path(), "example.local").len(), 1);
         // Source absente : erreur, aucun reste sur le disque.
-        assert!(backup(root.path(), &src.path().join("absent"), &detail(""), "selest.local", "admin").is_err());
+        assert!(backup(root.path(), &src.path().join("absent"), &detail(""), "example.local", "admin").is_err());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 

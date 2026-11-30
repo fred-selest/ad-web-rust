@@ -79,8 +79,8 @@ mod tests {
     fn queue_dedups_and_expires() {
         let d = tempfile::tempdir().unwrap();
         let s = PendingStore::new(d.path());
-        s.add("selest.local", "CN=A,DC=x", "a@x.fr", "a", "sku", "Basic", "admin").unwrap();
-        s.add("selest.local", "CN=A,DC=x", "A@x.fr", "a", "sku", "Basic", "admin").unwrap();
+        s.add("example.local", "CN=A,DC=x", "a@x.fr", "a", "sku", "Basic", "admin").unwrap();
+        s.add("example.local", "CN=A,DC=x", "A@x.fr", "a", "sku", "Basic", "admin").unwrap();
         assert_eq!(s.list().len(), 1, "une seule demande par compte et licence");
         assert_eq!(s.for_dn("cn=a,dc=x").len(), 1);
         let p = &s.list()[0];

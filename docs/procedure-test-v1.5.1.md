@@ -1,6 +1,6 @@
 # Procédure — première mise à jour signée (v1.5.1 de test)
 
-Objectif : valider de bout en bout la mise à jour intégrée (`/update`) sur **srvdc2022**, qui tourne en
+Objectif : valider de bout en bout la mise à jour intégrée (`/update`) sur **dc01**, qui tourne en
 **1.5.0** (déployée à la main depuis `93bd615`). La v1.5.1 ne contient qu'un changement de version : on teste
 le circuit, pas une fonctionnalité.
 
@@ -17,10 +17,10 @@ dont le manifeste est signé par la clé de release, dont le SHA-256 correspond,
 
 | Point | À décider / vérifier |
 |---|---|
-| Détenteur de la clé privée | Générée sur le poste du technicien, rangée dans Vaultwarden, collée dans le secret GitHub. **Jamais sur srvdc2022.** |
+| Détenteur de la clé privée | Générée sur le poste du technicien, rangée dans Vaultwarden, collée dans le secret GitHub. **Jamais sur dc01.** |
 | Visibilité du dépôt `fred-selest/ad-web-rust` | Public : rien à faire. Privé : jeton GitHub en lecture seule (étape 2b). |
 | Compte du service `ADWebInterface` | Doit pouvoir renommer `ad-web.exe` dans son dossier (LocalSystem : oui). Sinon l'installation échoue proprement, sans rien casser. |
-| Accès sortant de srvdc2022 | HTTPS vers `api.github.com` et l'hôte de téléchargement des releases (`objects.githubusercontent.com` / `release-assets.githubusercontent.com`). |
+| Accès sortant de dc01 | HTTPS vers `api.github.com` et l'hôte de téléchargement des releases (`objects.githubusercontent.com` / `release-assets.githubusercontent.com`). |
 
 Chemins utilisés ci-dessous (à adapter si l'installation diffère) :
 
@@ -114,9 +114,9 @@ Contrôles :
   **identique** à la clé publique de Vaultwarden. Si elle diffère, le secret ne correspond pas à la clé
   rangée : arrêter et corriger avant d'aller plus loin.
 
-## Étape 4 — Configurer srvdc2022
+## Étape 4 — Configurer dc01
 
-PowerShell **administrateur** sur srvdc2022. Le XML contient `AD_SECRET_KEY` : ne pas l'afficher, ne pas le copier ailleurs.
+PowerShell **administrateur** sur dc01. Le XML contient `AD_SECRET_KEY` : ne pas l'afficher, ne pas le copier ailleurs.
 
 ### 4a. Sauvegarde et modification du XML WinSW
 
@@ -181,7 +181,7 @@ Attendu : `200`.
 
 ### 4c. Contrôle dans l'interface
 
-`https://srvdc2022.selest.local:5443/update` (compte Admin) :
+`https://dc01.example.local:5443/update` (compte Admin) :
 - Clé de signature : **configurée ✓** ;
 - Dernière release : **v1.5.0 — à jour ✓** (pas de bouton de téléchargement : version égale, c'est voulu).
 
@@ -292,7 +292,7 @@ du XML de l'étape 4a.
 ## Compte rendu attendu
 
 - [ ] Release v1.5.0 publiée, clé publique du log = clé de Vaultwarden
-- [ ] srvdc2022 : `/update` « configurée ✓ » et « à jour ✓ » en 1.5.0
+- [ ] dc01 : `/update` « configurée ✓ » et « à jour ✓ » en 1.5.0
 - [ ] v1.5.1 publiée, signature vérifiée hors serveur (5b)
 - [ ] Installation 1.5.1 par l'interface, `/api/health` = 1.5.1, audit complet
 - [ ] Retour arrière vers 1.5.0, puis réinstallation 1.5.1

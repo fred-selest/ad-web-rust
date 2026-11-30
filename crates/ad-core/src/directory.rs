@@ -72,7 +72,7 @@ pub trait Directory: Send + Sync {
     /// Retire l'enregistrement A `fqdn` → `ip` s'il est le seul du nom ; `false` si rien n'a été retiré.
     fn dns_remove_a(&self, _ctx: &AuthContext, _fqdn: &str, _ip: std::net::Ipv4Addr) -> Result<bool> { Ok(false) }
     /// Accorde « Lire » + « Inscrire » sur le modèle de certificat `template` au compte d'ordinateur `computer`
-    /// (sAMAccountName, ex. `SRVDC2022$`) ; `Ok(false)` si le droit existait déjà. Écrit la DACL du modèle.
+    /// (sAMAccountName, ex. `DC01$`) ; `Ok(false)` si le droit existait déjà. Écrit la DACL du modèle.
     fn grant_template_enroll(&self, _ctx: &AuthContext, _template: &str, _computer: &str) -> Result<bool> {
         Err(crate::AdError::Directory("modification des modèles de certificats non disponible".into()))
     }

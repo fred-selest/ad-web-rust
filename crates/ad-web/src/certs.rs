@@ -124,7 +124,7 @@ fn valid_host(h: &str) -> bool {
 }
 
 /// Une ligne saisie : `hôte`, `hôte:port`, `https://hôte[:port]/…`, suivie d'un libellé facultatif
-/// après une espace (« truenas.selest.local:444 Interface TrueNAS »).
+/// après une espace (« truenas.example.local:444 Interface TrueNAS »).
 pub fn parse_target(line: &str) -> Result<Target, String> {
     let line = line.trim();
     let (addr, label) = match line.split_once(char::is_whitespace) { Some((a, l)) => (a, l.trim()), None => (line, "") };
@@ -310,8 +310,8 @@ mod tests {
 
     #[test]
     fn targets_parse_urls_ports_labels_and_reject_garbage() {
-        assert_eq!(parse_target("truenas.selest.local:444 Interface TrueNAS").unwrap(),
-            Target { host: "truenas.selest.local".into(), port: 444, label: "Interface TrueNAS".into(), auto: false });
+        assert_eq!(parse_target("truenas.example.local:444 Interface TrueNAS").unwrap(),
+            Target { host: "truenas.example.local".into(), port: 444, label: "Interface TrueNAS".into(), auto: false });
         assert_eq!(parse_target("https://N8N.exemple.fr/home").unwrap().addr(), "n8n.exemple.fr:443");
         for bad in ["", "a:99999", "host:0", "-x.local", "evil.local;rm", "a..b", "x:abc"] {
             assert!(parse_target(bad).is_err(), "{bad}");
@@ -325,7 +325,7 @@ mod tests {
     fn wildcard_covers_one_level_only() {
         assert!(name_matches("*.exemple.fr", "n8n.exemple.fr"));
         assert!(!name_matches("*.exemple.fr", "exemple.fr") && !name_matches("*.exemple.fr", "a.b.exemple.fr"));
-        assert!(name_matches("TrueNAS.selest.local", "truenas.selest.local"));
+        assert!(name_matches("TrueNAS.example.local", "truenas.example.local"));
     }
 
     fn self_signed_der(names: &[&str], days: i64) -> Vec<u8> {
@@ -340,14 +340,14 @@ mod tests {
 
     #[test]
     fn analysis_grades_expiry_name_and_self_signature() {
-        let s = analyse_der(&self_signed_der(&["web.selest.local"], 10), "web.selest.local").unwrap();
+        let s = analyse_der(&self_signed_der(&["web.example.local"], 10), "web.example.local").unwrap();
         assert!(s.self_signed && s.name_ok && (9..=10).contains(&s.days));
         assert_eq!(s.level(), Level::Warn);
-        let wrong = analyse_der(&self_signed_der(&["autre.local"], 400), "web.selest.local").unwrap();
+        let wrong = analyse_der(&self_signed_der(&["autre.local"], 400), "web.example.local").unwrap();
         assert!(!wrong.name_ok && wrong.level() == Level::Warn);
-        let old = analyse_der(&self_signed_der(&["web.selest.local"], -3), "web.selest.local").unwrap();
+        let old = analyse_der(&self_signed_der(&["web.example.local"], -3), "web.example.local").unwrap();
         assert_eq!(old.level(), Level::Bad);
-        let ok = analyse_der(&self_signed_der(&["web.selest.local"], 400), "web.selest.local").unwrap();
+        let ok = analyse_der(&self_signed_der(&["web.example.local"], 400), "web.example.local").unwrap();
         let down = CertStatus { error: Some("x".into()), addr: "x.local:443".into(), ..Default::default() };
         let sum = Summary::of(&[s, wrong, old, ok, down]);
         assert_eq!(sum, Summary { expired: 1, expiring: 1, unreachable: 1, name_mismatch: 1 });

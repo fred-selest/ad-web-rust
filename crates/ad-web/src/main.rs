@@ -41,8 +41,8 @@ async fn redirect_to_https(req: Request, next: Next, port: u16) -> axum::respons
 fn cert_request(args: &[String]) -> anyhow::Result<()> {
     let mut fqdn = String::new();
     let mut outdir = String::new();
-    let mut org = String::from("Selest Informatique");
-    let mut locality = String::from("Selestat");
+    let mut org = String::from("Organisation");
+    let mut locality = String::from("Ville");
     let mut country = String::from("FR");
     let mut i = 0;
     while i < args.len() {

@@ -193,10 +193,10 @@ mod tests {
     #[test]
     fn rules_are_stored_per_domain() {
         let d = tempfile::tempdir().unwrap();
-        assert_eq!(load(d.path(), "selest.local"), NamingRule::default());
+        assert_eq!(load(d.path(), "example.local"), NamingRule::default());
         let r = NamingRule { login: LoginPattern::FirstDotSurname, display: DisplayPattern::FirstUpperSurname, upn_suffix: "exemple.fr".into() };
-        save(d.path(), "SELEST.local", &r).unwrap();
-        assert_eq!(load(d.path(), "selest.local"), r);
+        save(d.path(), "EXAMPLE.local", &r).unwrap();
+        assert_eq!(load(d.path(), "example.local"), r);
         assert_eq!(load(d.path(), "autre.local"), NamingRule::default());
         assert!(valid_suffix("exemple.fr") && !valid_suffix("a..b") && !valid_suffix("x y") && !valid_suffix(""));
     }

@@ -166,7 +166,7 @@ pub fn ancestors(dn: &str, base_dn: &str) -> Option<Vec<String>> {
 mod tests {
     use super::*;
 
-    const BASE: &str = "DC=selest,DC=local";
+    const BASE: &str = "DC=example,DC=local";
     const A: &str = "{AAAAAAAA-0000-0000-0000-000000000001}";
     const B: &str = "{BBBBBBBB-0000-0000-0000-000000000002}";
     const C: &str = "{CCCCCCCC-0000-0000-0000-000000000003}";
@@ -184,14 +184,14 @@ mod tests {
     fn closest_ou_wins_and_last_link_in_container_has_priority() {
         let gpos = [gpo(A, "Domaine", 0), gpo(B, "OU-bas", 0), gpo(C, "OU-haut", 0)];
         // Dans un gPLink, la dernière entrée est la plus prioritaire.
-        let chain = [c(BASE, link(A, 0), false), c("OU=Compta,DC=selest,DC=local", format!("{}{}", link(C, 0), link(B, 0)), false)];
+        let chain = [c(BASE, link(A, 0), false), c("OU=Compta,DC=example,DC=local", format!("{}{}", link(C, 0), link(B, 0)), false)];
         assert_eq!(names(&resultant(&chain, &gpos, Side::User)), [("OU-bas", 1), ("OU-haut", 2), ("Domaine", 3)]);
     }
 
     #[test]
     fn block_inheritance_drops_parent_links_but_not_enforced_ones() {
         let gpos = [gpo(A, "Domaine imposée", 0), gpo(B, "Domaine", 0), gpo(C, "OU", 0)];
-        let ou = "OU=Paris,DC=selest,DC=local";
+        let ou = "OU=Paris,DC=example,DC=local";
         let chain = [c(BASE, format!("{}{}", link(A, gplink::LINK_ENFORCED), link(B, 0)), false), c(ou, link(C, 0), true)];
         let r = resultant(&chain, &gpos, Side::Computer);
         // L'imposée passe le blocage et l'emporte sur tout.
@@ -203,14 +203,14 @@ mod tests {
     #[test]
     fn enforced_higher_up_beats_enforced_lower_down() {
         let gpos = [gpo(A, "Domaine", 0), gpo(B, "OU", 0)];
-        let chain = [c(BASE, link(A, gplink::LINK_ENFORCED), false), c("OU=X,DC=selest,DC=local", link(B, gplink::LINK_ENFORCED), false)];
+        let chain = [c(BASE, link(A, gplink::LINK_ENFORCED), false), c("OU=X,DC=example,DC=local", link(B, gplink::LINK_ENFORCED), false)];
         assert_eq!(names(&resultant(&chain, &gpos, Side::User)), [("Domaine", 1), ("OU", 2)]);
     }
 
     #[test]
     fn disabled_links_parts_orphans_and_duplicates_are_explained() {
         let gpos = [gpo(A, "Lien off", 0), gpo(B, "Partie user off", 1), gpo(C, "Tout off", 3)];
-        let ou = "OU=X,DC=selest,DC=local";
+        let ou = "OU=X,DC=example,DC=local";
         let chain = [c(BASE, format!("{}{}{}", link(A, gplink::LINK_DISABLED), link(B, 0), link(C, 0)), false),
                      c(ou, format!("{}{}", link(D, 0), link(B, 0)), false)];
         let user = resultant(&chain, &gpos, Side::User);
@@ -231,7 +231,7 @@ mod tests {
     fn filters_are_flagged_not_evaluated() {
         let mut g = gpo(A, "Filtrée", 0);
         g.allow_sids = vec!["S-1-5-21-1-2-3-1105".into()];
-        g.wmi_filter = "[selest.local;{X};0]".into();
+        g.wmi_filter = "[example.local;{X};0]".into();
         let mut open = gpo(B, "Ouverte", 0);
         open.allow_sids = vec![AUTHENTICATED_USERS.into()];
         let r = resultant(&[c(BASE, format!("{}{}", link(A, 0), link(B, 0)), false)], &[g, open], Side::User);
@@ -241,11 +241,11 @@ mod tests {
 
     #[test]
     fn ancestors_keep_domain_and_ous_only() {
-        assert_eq!(ancestors("CN=Dupont\\, Jean,OU=Paris,OU=Compta,DC=selest,DC=local", BASE).unwrap(),
-                   [BASE, "OU=Compta,DC=selest,DC=local", "OU=Paris,OU=Compta,DC=selest,DC=local"]);
-        assert_eq!(ancestors("CN=Jean,CN=Users,DC=selest,DC=local", BASE).unwrap(), [BASE]);
+        assert_eq!(ancestors("CN=Dupont\\, Jean,OU=Paris,OU=Compta,DC=example,DC=local", BASE).unwrap(),
+                   [BASE, "OU=Compta,DC=example,DC=local", "OU=Paris,OU=Compta,DC=example,DC=local"]);
+        assert_eq!(ancestors("CN=Jean,CN=Users,DC=example,DC=local", BASE).unwrap(), [BASE]);
         // Une OU compte ses propres liens.
-        assert_eq!(ancestors("OU=Compta,DC=selest,DC=local", BASE).unwrap(), [BASE, "OU=Compta,DC=selest,DC=local"]);
+        assert_eq!(ancestors("OU=Compta,DC=example,DC=local", BASE).unwrap(), [BASE, "OU=Compta,DC=example,DC=local"]);
         assert_eq!(ancestors(BASE, BASE).unwrap(), [BASE]);
         assert!(ancestors("CN=x,DC=autre,DC=local", BASE).is_none());
     }

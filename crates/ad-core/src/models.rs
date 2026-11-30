@@ -935,11 +935,11 @@ mod tests {
         let r = validate_user_rename(UserRename { given_name: " Jeanne ".into(), surname: "Durand".into(), ..Default::default() }).unwrap();
         assert_eq!((r.display_name.as_str(), r.sam.as_str(), r.upn.as_str()), ("Jeanne Durand", "", ""));
         let ok = validate_user_rename(UserRename { given_name: "Jeanne".into(), surname: "Durand".into(), sam: "jdurand".into(),
-            upn: "jdurand@selest.fr".into(), email: "jeanne.durand@selest.fr".into(), ..Default::default() }).unwrap();
-        assert_eq!(ok.upn, "jdurand@selest.fr");
+            upn: "jdurand@example.fr".into(), email: "jeanne.durand@example.fr".into(), ..Default::default() }).unwrap();
+        assert_eq!(ok.upn, "jdurand@example.fr");
         for bad in [UserRename { display_name: "x".into(), sam: "j durand".into(), ..Default::default() },
                     UserRename { display_name: "x".into(), upn: "jdurand".into(), ..Default::default() },
-                    UserRename { display_name: "x".into(), upn: "j*@selest.fr".into(), ..Default::default() },
+                    UserRename { display_name: "x".into(), upn: "j*@example.fr".into(), ..Default::default() },
                     UserRename { display_name: "x".into(), email: "pas-un-mail".into(), ..Default::default() },
                     UserRename::default()] {
             assert!(validate_user_rename(bad.clone()).is_err(), "{bad:?}");
@@ -1027,32 +1027,32 @@ mod tests {
 
     #[test]
     fn real_admin_groups_still_allow_everything() {
-        let role = Role::from_groups(&["CN=Administrateurs de l'entreprise,CN=Users,DC=selest,DC=local".into()]);
+        let role = Role::from_groups(&["CN=Administrateurs de l'entreprise,CN=Users,DC=example,DC=local".into()]);
         assert!(role.allows(Permission::ViewAudit) && role.allows(Permission::ViewLaps) && role.can_write());
     }
 
     #[test]
     fn role_uses_exact_cn_of_full_dn() {
         let dn = |s: &str| vec![s.to_string()];
-        assert_eq!(Role::from_groups(&dn("CN=Domain Admins,CN=Users,DC=selest,DC=local")), Role::Admin);
-        assert_eq!(Role::from_groups(&dn("CN=Helpdesk,OU=Groupes,DC=selest,DC=local")), Role::Operator);
-        assert_eq!(Role::from_groups(&dn("CN=Administrateurs du Schéma,CN=Users,DC=selest,DC=local")), Role::Admin);
+        assert_eq!(Role::from_groups(&dn("CN=Domain Admins,CN=Users,DC=example,DC=local")), Role::Admin);
+        assert_eq!(Role::from_groups(&dn("CN=Helpdesk,OU=Groupes,DC=example,DC=local")), Role::Operator);
+        assert_eq!(Role::from_groups(&dn("CN=Administrateurs du Schéma,CN=Users,DC=example,DC=local")), Role::Admin);
     }
 
     #[test]
     fn role_rejects_substring_and_ou_matches() {
         let dn = |s: &str| vec![s.to_string()];
-        assert_eq!(Role::from_groups(&dn("CN=Helpdesk-Lecture,OU=Groupes,DC=selest,DC=local")), Role::ReadOnly);
-        assert_eq!(Role::from_groups(&dn("CN=Administrateurs-Hyper-V,OU=Groupes,DC=selest,DC=local")), Role::ReadOnly);
-        assert_eq!(Role::from_groups(&dn("CN=Compta,OU=Administrateurs-Locaux,DC=selest,DC=local")), Role::ReadOnly);
-        assert_eq!(Role::from_groups(&dn("CN=Domain Admins Delegues,DC=selest,DC=local")), Role::ReadOnly);
+        assert_eq!(Role::from_groups(&dn("CN=Helpdesk-Lecture,OU=Groupes,DC=example,DC=local")), Role::ReadOnly);
+        assert_eq!(Role::from_groups(&dn("CN=Administrateurs-Hyper-V,OU=Groupes,DC=example,DC=local")), Role::ReadOnly);
+        assert_eq!(Role::from_groups(&dn("CN=Compta,OU=Administrateurs-Locaux,DC=example,DC=local")), Role::ReadOnly);
+        assert_eq!(Role::from_groups(&dn("CN=Domain Admins Delegues,DC=example,DC=local")), Role::ReadOnly);
     }
 }
 
 /// Autorité de certification d'entreprise publiée dans l'annuaire (`pKIEnrollmentService`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertAuthority {
-    /// Nom de l'autorité (`cn`, ex. `SELEST-SRVDC2022-CA`).
+    /// Nom de l'autorité (`cn`, ex. `EXAMPLE-DC01-CA`).
     pub name: String,
     /// Serveur qui l'héberge (`dNSHostName`).
     pub host: String,
@@ -1069,7 +1069,7 @@ impl CertAuthority {
 /// Domaine détecté sur le contrôleur configuré (RootDSE, lecture anonyme sans mot de passe).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainInfo {
-    /// Nom DNS du domaine (ex. `selest.local`), déduit de `defaultNamingContext`.
+    /// Nom DNS du domaine (ex. `example.local`), déduit de `defaultNamingContext`.
     pub dns_domain: String,
     /// DN racine du domaine (`defaultNamingContext`).
     pub base_dn: String,
@@ -1079,7 +1079,7 @@ pub struct DomainInfo {
     pub functional_level: String,
 }
 
-/// `DC=selest,DC=local` → `selest.local` (composants DC seulement, ordre conservé).
+/// `DC=example,DC=local` → `example.local` (composants DC seulement, ordre conservé).
 pub fn dns_from_base_dn(base_dn: &str) -> String {
     base_dn.split(',').filter_map(|part| {
         let (k, v) = part.trim().split_once('=')?;
@@ -1092,7 +1092,7 @@ mod domain_info_tests {
     use super::dns_from_base_dn;
     #[test]
     fn dns_from_base_dn_keeps_dc_components() {
-        assert_eq!(dns_from_base_dn("DC=selest,DC=local"), "selest.local");
+        assert_eq!(dns_from_base_dn("DC=example,DC=local"), "example.local");
         assert_eq!(dns_from_base_dn("dc=Corp, dc=Example ,DC=fr"), "Corp.Example.fr");
         assert_eq!(dns_from_base_dn("OU=x,DC=a,DC=b"), "a.b");
         assert_eq!(dns_from_base_dn(""), "");

@@ -94,6 +94,6 @@ mod tests {
         assert_eq!(v[5].comment, "");
         let en = "Shared resources at \\\\SRV\n\nShare name  Type  Used as  Comment\n\n-----------------------\nData        Disk           Company data\nThe command completed successfully.\n";
         assert_eq!(parse_net_view(en), [ServerShare { name: "Data".into(), kind: "Disk".into(), comment: "Company data".into() }]);
-        assert!(valid_host("srv-fichiers.selest.local") && !valid_host("a b") && !valid_host("x&calc") && !valid_host("-x"));
+        assert!(valid_host("srv-fichiers.example.local") && !valid_host("a b") && !valid_host("x&calc") && !valid_host("-x"));
     }
 }

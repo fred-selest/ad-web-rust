@@ -465,26 +465,26 @@ mod tests {
         let (c, k) = (data.path().join("tls/cert.pem"), data.path().join("tls/key.pem"));
         let dir = pending_dir(data.path());
         assert!(install(&c, &k, &dir, "x").is_err(), "sans demande en cours");
-        start_request(&dir, "srv.selest.local").unwrap();
-        assert_eq!(load_pending(&dir).unwrap().fqdn, "srv.selest.local");
+        start_request(&dir, "srv.example.local").unwrap();
+        assert_eq!(load_pending(&dir).unwrap().fqdn, "srv.example.local");
         let key = std::fs::read_to_string(dir.join("key.pem")).unwrap();
         // Mauvais nom, puis bon nom mais autre clé : refusés, la demande reste.
         assert!(install(&c, &k, &dir, &cert_for_key("autre.local", &key)).is_err());
         let other = rcgen::KeyPair::generate().unwrap().serialize_pem();
-        let err = install(&c, &k, &dir, &cert_for_key("srv.selest.local", &other)).err().unwrap().to_string();
+        let err = install(&c, &k, &dir, &cert_for_key("srv.example.local", &other)).err().unwrap().to_string();
         assert!(err.contains("ne correspond pas"), "{err}");
         assert!(load_pending(&dir).is_some());
         // Bon certificat, collé en base64 sans en-têtes : installé dans <data>/tls.
-        let pem = cert_for_key("srv.selest.local", &key);
+        let pem = cert_for_key("srv.example.local", &key);
         let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
         install(&c, &k, &dir, &b64).unwrap();
         assert!(c.exists() && k.exists() && load_pending(&dir).is_none());
         let info = read_cert_info(&std::fs::read(&c).unwrap()).unwrap();
-        assert!(info.sans.contains(&"srv.selest.local".to_string()) && info.days > 0 && !info.not_after.is_empty());
+        assert!(info.sans.contains(&"srv.example.local".to_string()) && info.days > 0 && !info.not_after.is_empty());
         // Renouvellement : l'ancien certificat est conservé en .bak.
-        start_request(&dir, "srv.selest.local").unwrap();
+        start_request(&dir, "srv.example.local").unwrap();
         let key2 = std::fs::read_to_string(dir.join("key.pem")).unwrap();
-        install(&c, &k, &dir, &cert_for_key("srv.selest.local", &key2)).unwrap();
+        install(&c, &k, &dir, &cert_for_key("srv.example.local", &key2)).unwrap();
         let baks = std::fs::read_dir(data.path().join("tls")).unwrap()
             .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak")).count();
         assert_eq!(baks, 2);
@@ -492,10 +492,10 @@ mod tests {
 
     #[test]
     fn default_fqdn_prefers_current_certificate_then_computer_name() {
-        assert_eq!(default_fqdn(Some("SRV.selest.local"), Some("w.x.lan"), Some("X"), Some("d.local"), "dc"), "srv.selest.local");
+        assert_eq!(default_fqdn(Some("SRV.example.local"), Some("w.x.lan"), Some("X"), Some("d.local"), "dc"), "srv.example.local");
         assert_eq!(default_fqdn(None, Some("Web01.Client.LAN"), Some("WEB01"), Some("ad.client.com"), "dc"), "web01.client.lan");
-        assert_eq!(default_fqdn(None, None, Some("SRVDC2022"), Some("selest.local"), "dc"), "srvdc2022.selest.local");
-        assert_eq!(default_fqdn(None, None, None, Some("selest.local"), "dc.selest.local"), "dc.selest.local");
+        assert_eq!(default_fqdn(None, None, Some("DC01"), Some("example.local"), "dc"), "dc01.example.local");
+        assert_eq!(default_fqdn(None, None, None, Some("example.local"), "dc.example.local"), "dc.example.local");
         assert_eq!(port_of("0.0.0.0:8443"), 8443);
         assert_eq!(port_of("bad"), 5443);
     }

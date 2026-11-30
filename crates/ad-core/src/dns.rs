@@ -92,11 +92,11 @@ mod tests {
         assert_eq!(r.ipv4(), Some(Ipv4Addr::new(192, 0, 2, 252)));
         assert_eq!(r.describe(), "A 192.0.2.252");
         assert!(decode(&raw[..10]).is_none());
-        let zones = vec!["selest.local".to_string(), "lab.selest.local".to_string()];
-        assert_eq!(split_zone("os.selest.local", &zones), Some(("selest.local", "os".into())));
-        assert_eq!(split_zone("a.b.lab.selest.local", &zones), Some(("lab.selest.local", "a.b".into())));
-        assert_eq!(split_zone("selest.local", &zones), Some(("selest.local", "@".into())));
+        let zones = vec!["example.local".to_string(), "lab.example.local".to_string()];
+        assert_eq!(split_zone("os.example.local", &zones), Some(("example.local", "os".into())));
+        assert_eq!(split_zone("a.b.lab.example.local", &zones), Some(("lab.example.local", "a.b".into())));
+        assert_eq!(split_zone("example.local", &zones), Some(("example.local", "@".into())));
         assert_eq!(split_zone("os.exemple.fr", &zones), None);
-        assert_eq!(split_zone("xselest.local", &zones), None);
+        assert_eq!(split_zone("xexample.local", &zones), None);
     }
 }

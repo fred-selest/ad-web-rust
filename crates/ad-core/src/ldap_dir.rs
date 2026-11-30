@@ -2137,7 +2137,7 @@ mod tests {
 
     fn entry(attrs: &[(&str, &[&str])]) -> SearchEntry {
         SearchEntry {
-            dn: "CN=X,DC=selest,DC=local".into(),
+            dn: "CN=X,DC=example,DC=local".into(),
             attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect())).collect(),
             bin_attrs: HashMap::new(),
         }
@@ -2145,7 +2145,7 @@ mod tests {
 
     fn actor(role: Role) -> AuthContext {
         AuthContext { id: "c".into(), server: "s".into(), port: 389, ssl: false, start_tls: false,
-            base_dn: "DC=selest,DC=local".into(), bind_dn: "SELEST\\jean".into(), domain: "selest.local".into(),
+            base_dn: "DC=example,DC=local".into(), bind_dn: "EXAMPLE\\jean".into(), domain: "example.local".into(),
             username: "jean".into(), role, groups: vec![] }
     }
 
@@ -2159,8 +2159,8 @@ mod tests {
         assert!(check_computer_entry(&rodc).is_err());
         let user = entry(&[("objectClass", &["user"]), ("userAccountControl", &["512"])]);
         assert!(check_computer_entry(&user).is_err());
-        assert!(ou_is_protected_name("OU=Domain Controllers,DC=selest,DC=local"));
-        assert!(!ou_is_protected_name("OU=Postes,DC=selest,DC=local"));
+        assert!(ou_is_protected_name("OU=Domain Controllers,DC=example,DC=local"));
+        assert!(!ou_is_protected_name("OU=Postes,DC=example,DC=local"));
     }
 
     #[test]
@@ -2235,8 +2235,8 @@ mod tests {
         let disabled = users_search_filter("", UserState::Disabled, None);
         assert!(disabled.contains("(userAccountControl:1.2.840.113556.1.4.803:=2)"));
         // DN de groupe hostile : parenthèses, étoile et antislash neutralisés.
-        let f = users_search_filter("jean", UserState::Any, Some("CN=a)(uid=*)\\,x,DC=selest,DC=local"));
-        assert!(f.contains("(memberOf=CN=a\\29\\28uid=\\2a\\29\\5c,x,DC=selest,DC=local)"), "{f}");
+        let f = users_search_filter("jean", UserState::Any, Some("CN=a)(uid=*)\\,x,DC=example,DC=local"));
+        assert!(f.contains("(memberOf=CN=a\\29\\28uid=\\2a\\29\\5c,x,DC=example,DC=local)"), "{f}");
         assert!(!f.contains("(uid=*)"), "{f}");
         // Le texte libre reste échappé dans le filtre combiné.
         let f = users_search_filter("x)(a=*", UserState::Locked, None);
@@ -2245,7 +2245,7 @@ mod tests {
 
     #[test]
     fn bitlocker_dn_yields_computer_and_guid() {
-        let (pc, g) = bitlocker_names("CN=2026-01-02T03:04:05+01:00{ab12-cd},CN=PC-01,OU=Postes,DC=selest,DC=local");
+        let (pc, g) = bitlocker_names("CN=2026-01-02T03:04:05+01:00{ab12-cd},CN=PC-01,OU=Postes,DC=example,DC=local");
         assert_eq!((pc.as_str(), g.as_str()), ("PC-01", "AB12-CD"));
         assert_eq!(bitlocker_names("CN=seul"), (String::new(), String::new()));
     }
@@ -2300,8 +2300,8 @@ mod tests {
 
     #[test]
     fn sam_of_normalizes_login_forms() {
-        assert_eq!(sam_of("SELEST\\Jean"), "jean");
-        assert_eq!(sam_of("jean@selest.local"), "jean");
+        assert_eq!(sam_of("EXAMPLE\\Jean"), "jean");
+        assert_eq!(sam_of("jean@example.local"), "jean");
         assert_eq!(sam_of("Jean"), "jean");
     }
 
