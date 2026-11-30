@@ -60,6 +60,10 @@ pub struct AppState {
     pub hooks: Arc<dyn crate::updater::SystemHooks>,
     /// Synchronisation Microsoft Entra Connect à la demande.
     pub adsync: Arc<dyn crate::adsync::AdSync>,
+    /// Licences en attente de l'arrivée du compte dans Microsoft 365.
+    pub pending: Arc<ad_core::pending_license::PendingStore>,
+    /// Énumération des partages d'un serveur (`net view`), remplaçable dans les tests.
+    pub share_scanner: Arc<dyn Fn(&str) -> std::result::Result<Vec<ad_core::smb_scan::ServerShare>, String> + Send + Sync>,
     /// Dernière lecture de la release GitHub (10 min) : la page ne sollicite pas GitHub à chaque affichage.
     pub release_cache: Arc<std::sync::Mutex<Option<(std::time::Instant, std::result::Result<Vec<ad_core::update::ReleaseInfo>, String>)>>>,
     /// Certificat servi en HTTPS, rechargeable à chaud par `/setup/https` (vide si HTTPS inactif).
@@ -222,6 +226,7 @@ pub struct ExportQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct UserCreateForm {
+    #[serde(default)] pub license: String,
     #[serde(default)] pub template: String,
     #[serde(default)] pub csrf_token: String,
     #[serde(default)] pub sam: String,
@@ -251,7 +256,7 @@ async fn naming_view(st: &AppState, ctx: &AuthContext) -> h::NamingView {
     });
     let own = ctx.domain.to_ascii_lowercase();
     if !suffixes.contains(&own) { suffixes.insert(0, own); }
-    h::NamingView { rule: ad_core::naming::load(&st.config.data_dir, &ctx.domain), suffixes }
+    h::NamingView { rule: ad_core::naming::load(&st.config.data_dir, &ctx.domain), suffixes, licenses: Vec::new() }
 }
 
 /// Enregistre la règle de nommage du domaine actif (administrateurs).
@@ -1012,6 +1017,7 @@ pub fn router(state: AppState) -> Router {
         .route("/m365", get(m365_page))
         .route("/m365/connect", post(m365_connect_post))
         .route("/m365/sync", post(m365_sync))
+        .route("/m365/license", get(m365_license_page).post(m365_license_action))
         .route("/audit", get(audit_page))
         .route("/api/forest", get(api_forest))
         .route("/api/summary", get(api_summary))
@@ -1197,14 +1203,35 @@ async fn mfa_enroll_post(State(st): State<AppState>, headers: header::HeaderMap,
 }
 
 /// F9 : partages publiés dans l'annuaire, distincts des partages de l'hôte.
-async fn domain_shares_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+pub struct SharesQuery {
+    #[serde(default)] pub scan: String,
+    #[serde(default)] pub all: String,
+}
+
+/// Partages du domaine : ceux de chaque serveur (énumération à la demande, en parallèle, 8 s par serveur au plus)
+/// et ceux publiés dans l'annuaire.
+async fn domain_shares_page(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<SharesQuery>) -> Response {
     let session = match current_session(&st,&headers) { Ok(s)=>s, Err(r)=>return r };
     let ctx = match require_perm(&st,&session,Permission::DomainShares) { Ok(c)=>c, Err(r)=>return r };
-    let dir=st.directory.clone(); let c2=ctx.clone();
-    match run_blocking(move||dir.list_domain_shares(&c2,200)).await {
-        Ok(v)=>html(StatusCode::OK,h::domain_shares_page(&session.csrf,&v)),
-        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
-    }
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    let (published, computers) = match run_blocking(move || Ok((dir.list_domain_shares(&c2, 200), dir.list_computers(&c2, LIST_LIMIT)))).await {
+        Ok(v) => v, Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    };
+    let published = published.unwrap_or_default();
+    let mut servers: Vec<String> = computers.unwrap_or_default().into_iter()
+        .filter(|c| c.enabled && (c.is_dc || c.os.to_ascii_lowercase().contains("server")) && ad_core::smb_scan::valid_host(&c.name))
+        .map(|c| c.name).collect();
+    servers.sort(); servers.dedup(); servers.truncate(40);
+    let scanned = if q.scan == "1" {
+        let tasks: Vec<_> = servers.iter().cloned().map(|host| { let scanner = st.share_scanner.clone();
+            tokio::task::spawn_blocking(move || { let r = scanner(&host); (host, r) }) }).collect();
+        let mut out = Vec::new();
+        for t in tasks { if let Ok(r) = t.await { out.push(r); } }
+        audit_result(&st, "domain_shares_scan", &session.username, &ctx.domain, &format!("{} serveur(s)", out.len()));
+        Some(out)
+    } else { None };
+    html(StatusCode::OK, h::domain_shares_full(&session.csrf, &published, &servers, scanned.as_deref(), q.all == "1"))
 }
 
 async fn api_domain_shares(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
@@ -1381,7 +1408,10 @@ async fn users_list(State(st): State<AppState>, headers: header::HeaderMap, Quer
     // Modèles affichés au mieux : un fichier illisible ne doit pas bloquer la liste des comptes.
     let templates = if can_write { st.templates.list().unwrap_or_else(|e| { tracing::error!(error = %e, "modèles illisibles"); Vec::new() }) } else { Vec::new() };
     let ous = list_ous_quiet(&st, &ctx).await;
-    let naming = if can_write { naming_view(&st, &ctx).await } else { h::NamingView::default() };
+    let mut naming = if can_write { naming_view(&st, &ctx).await } else { h::NamingView::default() };
+    if can_write && ctx.role.allows(Permission::ManageLicenses) && st.m365.configured() {
+        naming.licenses = st.m365.skus().await.unwrap_or_default().into_iter().map(|s| { let (l, a) = (s.label(), s.available()); (s.id, l, a) }).collect();
+    }
     html(StatusCode::OK, h::users_page(&session.csrf, &users, &ctx.domain, &search, &ctx.base_dn, can_write, &templates, &ous, &naming))
 }
 
@@ -1409,7 +1439,9 @@ async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Que
     let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), user.dn.clone());
     let profile = run_blocking(move || dir.user_profile(&c2, &dn)).await.ok().flatten();
     let licenses = if ctx.role.allows(Permission::ManageLicenses) && st.m365.configured() {
-        Some(license_view(&st, profile.as_ref().map(|p| p.upn.as_str()).unwrap_or(""), &user.sam_account_name).await)
+        let view = license_view(&st, profile.as_ref().map(|p| p.upn.as_str()).unwrap_or(""), &user.sam_account_name).await;
+        let pending = st.pending.for_dn(&user.dn);
+        Some(if pending.is_empty() { view } else { h::LicenseView::WithPending(Box::new(view), pending) })
     } else { None };
     html(StatusCode::OK, h::user_detail_full(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete), fav, &ous, &ctx.base_dn,
         profile.as_ref(), licenses.as_ref()))
@@ -1460,6 +1492,44 @@ async fn user_rename(State(st): State<AppState>, headers: header::HeaderMap, For
         Ok(new_dn) => redirect(&format!("/users/detail?dn={}", h::urlencode(&new_dn))),
         Err(resp) => resp,
     }
+}
+
+/// Met une licence en attente pour un compte qui vient d'être créé et lance la synchronisation (au mieux).
+fn queue_license(st: &AppState, ctx: &AuthContext, actor: &str, dn: &str, upn: &str, sam: &str, sku: &ad_core::m365::Sku) {
+    let detail = format!("{upn} + {} ({}) : en attente de synchronisation", sku.label(), sku.part_number);
+    match st.pending.add(&ctx.domain, dn, upn, sam, &sku.id, &sku.label(), actor) {
+        Ok(_) => audit_result(st, "license_pending", actor, &ctx.domain, &detail),
+        Err(e) => audit_result(st, "license_pending_fail", actor, &ctx.domain, &format!("{detail} : {e}")),
+    }
+    let sync = st.adsync.clone();
+    tokio::task::spawn_blocking(move || { let _ = sync.start(crate::adsync::Cycle::Delta); });
+}
+
+/// Applique les licences en attente dont le compte est arrivé dans Microsoft 365 ; abandonne après 24 h.
+pub async fn process_pending_licenses(st: &AppState) {
+    let queue = st.pending.list();
+    if queue.is_empty() || !st.m365.configured() { return; }
+    let now = chrono::Utc::now();
+    let mut done: Vec<String> = Vec::new();
+    let mut errors: Vec<(String, String)> = Vec::new();
+    for p in &queue {
+        let detail = format!("{} + {} (demandée par {})", p.upn, p.sku_label, p.requested_by);
+        if p.expired(now) {
+            audit_result(st, "license_add_fail", "system", &p.domain, &format!("{detail} : compte jamais apparu dans Microsoft 365 en {} h", ad_core::pending_license::MAX_AGE_HOURS));
+            done.push(p.id.clone());
+            continue;
+        }
+        let user = match st.m365.cloud_user_for(&p.upn, &p.sam).await { Ok(Some(u)) => u, _ => continue };
+        if user.licenses.iter().any(|l| l.eq_ignore_ascii_case(&p.sku_id)) { done.push(p.id.clone()); continue; }
+        match st.m365.assign_license(&user.id, Some(&p.sku_id), None).await {
+            Ok(()) => { audit_result(st, "license_add_ok", "system", &p.domain, &detail); done.push(p.id.clone()); }
+            Err(e) => errors.push((p.id.clone(), e.to_string())),
+        }
+    }
+    let _ = st.pending.replace(|all| all.into_iter().filter(|p| !done.contains(&p.id)).map(|mut p| {
+        if let Some((_, e)) = errors.iter().find(|(id, _)| *id == p.id) { p.attempts += 1; p.last_error = e.clone(); }
+        p
+    }).collect());
 }
 
 /// Licences Microsoft 365 du compte AD d'UPN `upn` (rapprochement par l'identifiant de connexion).
@@ -2759,15 +2829,16 @@ async fn m365_page(State(st): State<AppState>, headers: header::HeaderMap) -> Re
     if !view.configured {
         return html(StatusCode::OK, h::m365_page(&session.csrf, &conn, None));
     }
-    let licenses = match st.m365.license_usage().await {
-        Ok(v)=>format!("<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">Licence</th><th scope=\"col\">Attribuées</th><th scope=\"col\">Achetées</th><th scope=\"col\">Libres</th></tr></thead><tbody>{}</tbody></table></div>",
-            v.iter().map(|l|format!("<tr><td data-label=\"Licence\"><strong>{}</strong><div class=\"sub\">{}</div></td><td data-label=\"Attribuées\">{}</td><td data-label=\"Achetées\">{}</td><td data-label=\"Libres\">{}</td></tr>",
-                security::escape_html(&ad_core::m365::sku_label(&l.sku)), security::escape_html(&l.sku), l.assigned, l.purchased,
-                if l.available <= 0 && l.purchased > 0 { format!("<span class=\"badge warn\">{}</span>", l.available) } else { l.available.to_string() })).collect::<String>()),
+    let licenses = match st.m365.skus().await {
+        Ok(v)=>format!("<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">Licence</th><th scope=\"col\">Attribuées</th><th scope=\"col\">Achetées</th><th scope=\"col\">Libres</th></tr></thead><tbody>{}</tbody></table></div><p class=\"hint\">Cliquez sur une licence pour voir ses titulaires, la retirer ou l'attribuer.</p>",
+            v.iter().map(|l|format!("<tr><td data-label=\"Licence\"><a href=\"/m365/license?sku={}\"><strong>{}</strong></a><div class=\"sub\">{}</div></td><td data-label=\"Attribuées\">{}</td><td data-label=\"Achetées\">{}</td><td data-label=\"Libres\">{}</td></tr>",
+                h::urlencode(&l.id), security::escape_html(&l.label()), security::escape_html(&l.part_number), l.consumed, l.purchased,
+                if l.available() <= 0 && l.purchased > 0 { format!("<span class=\"badge warn\">{}</span>", l.available()) } else { l.available().to_string() })).collect::<String>()),
         Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
     };
     // Comptes Microsoft 365 : boîtes partagées, comptes actifs sans licence, rapprochement avec l'AD.
-    let (mut mailboxes, mut unlicensed) = (String::from("<p class=\"muted\">Indisponible.</p>"), String::new());
+    let mailboxes;
+    let mut unlicensed = String::new();
     let mut upn_block = String::from("<p class=\"muted\">Indisponible.</p>");
     let li = |v:&[String]| v.iter().map(|u|format!("<li>{}</li>",security::escape_html(u))).collect::<String>();
     match (st.m365.users_overview().await, session.active_context()) {
@@ -2812,6 +2883,68 @@ async fn m365_page(State(st): State<AppState>, headers: header::HeaderMap) -> Re
             full = if can_full { format!("<details class=\"inline\"><summary>Synchronisation complète</summary><form method=\"post\" action=\"/m365/sync\"><input type=\"hidden\" name=\"csrf_token\" value=\"{c}\"><input type=\"hidden\" name=\"cycle\" value=\"initial\"><p class=\"hint\">Relit tout l'annuaire (plusieurs minutes). À réserver aux changements de règles de synchronisation ou d'OU synchronisées.</p><button class=\"btn secondary\">Lancer la synchronisation complète</button></form></details>") } else { String::new() })
     };
     html(StatusCode::OK, h::m365_page(&session.csrf, &conn, Some((&org, &licenses, &mailboxes, &upn_block, &unlicensed))))
+}
+
+#[derive(Deserialize)]
+pub struct SkuQuery { #[serde(default)] pub sku: String }
+
+/// Détail d'une licence : stock, titulaires (comptes bloqués signalés), retrait et attribution.
+async fn m365_license_page(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<SkuQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewM365) { Ok(c)=>c, Err(r)=>return r };
+    if !st.m365.configured() { return redirect("/m365"); }
+    let (skus, holders, overview) = tokio::join!(st.m365.skus(), st.m365.license_holders(&q.sku), st.m365.users_overview());
+    let skus = match skus { Ok(v) => v, Err(e) => return page(StatusCode::BAD_GATEWAY, &session.csrf, "Erreur", &e.to_string()) };
+    let Some(sku) = skus.into_iter().find(|s| s.id.eq_ignore_ascii_case(q.sku.trim())) else {
+        return page(StatusCode::NOT_FOUND, &session.csrf, "Introuvable", "Licence inconnue pour ce tenant.");
+    };
+    let holders = holders.map_err(|e| e.to_string());
+    let candidates = overview.map(|o| o.unlicensed).unwrap_or_default();
+    html(StatusCode::OK, h::m365_license_page(&session.csrf, &sku, &holders, &candidates, ctx.role.allows(Permission::ManageLicenses)))
+}
+
+#[derive(Deserialize)]
+pub struct LicenseActionForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub sku: String,
+    #[serde(default)] pub action: String,
+    #[serde(default)] pub user_id: String,
+    #[serde(default)] pub upn: String,
+    #[serde(default)] pub confirm: String,
+}
+
+/// Retire la licence à un titulaire (relu dans Graph) ou l'attribue à un compte désigné par son UPN.
+async fn m365_license_action(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<LicenseActionForm>) -> Response {
+    let event = if f.action == "add" { "license_add" } else { "license_remove" };
+    let w = match write_prelude(&st, &headers, &f.csrf_token, event) { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, event, Permission::ManageLicenses) { return r; }
+    let back = format!("/m365/license?sku={}", h::urlencode(&f.sku));
+    let refuse = |code: StatusCode, msg: &str| page(code, &w.session.csrf, "Refusé", msg);
+    let skus = match st.m365.skus().await { Ok(v) => v, Err(e) => return page(StatusCode::BAD_GATEWAY, &w.session.csrf, "Erreur", &e.to_string()) };
+    let Some(sku) = skus.iter().find(|s| s.id.eq_ignore_ascii_case(f.sku.trim())) else { return refuse(StatusCode::BAD_REQUEST, "Licence inconnue pour ce tenant."); };
+    let (user, add, remove) = if f.action == "add" {
+        if sku.available() <= 0 { return refuse(StatusCode::BAD_REQUEST, "Plus aucune licence disponible de ce type."); }
+        let user = match st.m365.cloud_user(f.upn.trim()).await {
+            Ok(Some(u)) => u,
+            Ok(None) => return refuse(StatusCode::NOT_FOUND, "Aucun compte Microsoft 365 pour cet identifiant."),
+            Err(e) => return refuse(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        if user.licenses.iter().any(|l| l.eq_ignore_ascii_case(&sku.id)) { return refuse(StatusCode::BAD_REQUEST, "Ce compte a déjà cette licence."); }
+        (user, Some(sku.id.as_str()), None)
+    } else {
+        if f.confirm != "1" { return refuse(StatusCode::BAD_REQUEST, "Cochez la case de confirmation pour retirer la licence."); }
+        let holders = match st.m365.license_holders(&sku.id).await { Ok((h, _)) => h, Err(e) => return page(StatusCode::BAD_GATEWAY, &w.session.csrf, "Erreur", &e.to_string()) };
+        let Some(user) = holders.into_iter().find(|u| u.id.eq_ignore_ascii_case(f.user_id.trim())) else { return refuse(StatusCode::BAD_REQUEST, "Ce compte n'a pas (ou plus) cette licence."); };
+        (user, None, Some(sku.id.as_str()))
+    };
+    let detail = format!("{} {} {} ({})", user.upn, if add.is_some() { "+" } else { "-" }, sku.label(), sku.part_number);
+    let (actor, domain) = (w.session.username.clone(), w.ctx.domain.clone());
+    if let Err(r) = audit_required(&st, &w.session.csrf, &format!("{event}_attempt"), &actor, &domain, &detail) { return r; }
+    match st.m365.assign_license(&user.id, add, remove).await {
+        Ok(()) => { audit_result(&st, &format!("{event}_ok"), &actor, &domain, &detail); redirect(&back) }
+        Err(e) => { audit_result(&st, &format!("{event}_fail"), &actor, &domain, &format!("{detail} : {e}"));
+                    page(StatusCode::BAD_GATEWAY, &w.session.csrf, "Licence non modifiée", &e.to_string()) }
+    }
 }
 
 #[derive(Deserialize)]
@@ -3456,11 +3589,27 @@ async fn user_create_form(State(st): State<AppState>, headers: header::HeaderMap
             return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", &m);
         }
     };
+    // Licence demandée : contrôlée AVANT la création (droit, licence du tenant, stock).
+    let license = if f.license.trim().is_empty() { None } else {
+        if !ctx.role.allows(Permission::ManageLicenses) || !st.m365.configured() {
+            return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "Attribution de licence non autorisée.");
+        }
+        match st.m365.skus().await.map(|v| v.into_iter().find(|s| s.id.eq_ignore_ascii_case(f.license.trim()))) {
+            Ok(Some(s)) if s.available() > 0 => Some(s),
+            Ok(Some(_)) => return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "Plus aucune licence disponible de ce type."),
+            Ok(None) => return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "Licence inconnue pour ce tenant."),
+            Err(e) => return page(StatusCode::BAD_GATEWAY, &session.csrf, "Erreur", &e.to_string()),
+        }
+    };
+    let (sam_created, upn_created) = (nw.sam.clone(), format!("{}@{suffix}", nw.sam));
     let detail = format!("{}@{suffix} -> {ou}{}", nw.sam, template.as_ref().map(|t| format!(" (modèle {})", t.name)).unwrap_or_default());
     let (dir, c2, pw, ou2) = (st.directory.clone(), ctx.clone(), f.password.clone(), ou.clone());
     let dn = match audited(&st, &w, "user_create_form", &detail, move || dir.create_user(&c2, &nw, &ou2, &pw)).await {
         Ok(dn) => dn, Err(r) => return r,
     };
+    if let Some(sku) = license {
+        queue_license(&st, ctx, &session.username, &dn, &upn_created, &sam_created, &sku);
+    }
     if group_dns.is_empty() { return redirect(&format!("/users/detail?dn={}", h::urlencode(&dn))); }
     let (dir, c2, d2, g2) = (st.directory.clone(), ctx.clone(), dn.clone(), group_dns.clone());
     match audited(&st, &w, "user_create_groups", &format!("{dn} -> {}", group_dns.join(";")), move || dir.add_to_groups(&c2, &d2, &g2)).await {
@@ -4866,6 +5015,11 @@ mod tests {
             fetcher: Arc::new(FakeGitHub::default()),
             hooks: Arc::new(FakeHooks::new(dir)),
             adsync: Arc::new(FakeAdSync::default()),
+            pending: Arc::new(ad_core::pending_license::PendingStore::new(dir)),
+            share_scanner: Arc::new(|host: &str| if host == "SRV-AD01" { Ok(vec![
+                ad_core::smb_scan::ServerShare { name: "Commun".into(), kind: "Disque".into(), comment: "Dossier commun".into() },
+                ad_core::smb_scan::ServerShare { name: "C$".into(), kind: "Disque".into(), comment: "Partage par défaut".into() }]) }
+                else { Err("serveur injoignable".into()) }),
             release_cache: Arc::new(std::sync::Mutex::new(None)),
             domain_info: Arc::new(std::sync::Mutex::new(None)),
             cert_cache: Default::default(),
@@ -7137,7 +7291,11 @@ mod tests {
                     ("POST", x) if x.ends_with("/oauth2/v2.0/token") => json!({"access_token":"APP"}),
                     ("GET", "/graph/subscribedSkus") => json!({"value":[
                         {"skuId":"sku-basic","skuPartNumber":"O365_BUSINESS_ESSENTIALS","capabilityStatus":"Enabled","consumedUnits":3,"prepaidUnits":{"enabled":5}},
-                        {"skuId":"sku-prem","skuPartNumber":"SPB","capabilityStatus":"Enabled","consumedUnits":2,"prepaidUnits":{"enabled":2}}]}),
+                        {"skuId":"sku-prem","skuPartNumber":"SPB","capabilityStatus":"Enabled","consumedUnits":2,"prepaidUnits":{"enabled":2}},
+                        {"skuId":"aaaaaaaa-0000-0000-0000-00000000b001","skuPartNumber":"EXCHANGESTANDARD","capabilityStatus":"Enabled","consumedUnits":1,"prepaidUnits":{"enabled":4}}]}),
+                    ("GET", "/graph/users") if uri.query().unwrap_or("").contains("skuId") => json!({"value":[{"id":"11111111-2222-3333-4444-555555555555","userPrincipalName":"jdupont@selest.local",
+                        "displayName":"Jean Dupont","accountEnabled":true,"assignedLicenses":[{"skuId":"aaaaaaaa-0000-0000-0000-00000000b001"}]}]}),
+                    ("GET", "/graph/users") => json!({"value":[]}),
                     ("GET", "/graph/users/jdupont@selest.local") => json!({"id":"11111111-2222-3333-4444-555555555555","userPrincipalName":"jdupont@selest.local",
                         "displayName":"Jean Dupont","accountEnabled":true,"usageLocation":"FR","assignedLicenses":[{"skuId":"sku-basic"}]}),
                     ("GET", x) if x.starts_with("/graph/users/") => return (StatusCode::NOT_FOUND, axum::Json(json!({"error":{"code":"Request_ResourceNotFound"}}))).into_response(),
@@ -7215,6 +7373,85 @@ mod tests {
         assert_eq!(post(&app, &st, "/m365/sync", &admin, &[("cycle", "initial")], None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(fake.calls.lock().unwrap().as_slice(), ["Delta", "Initial"]);
         assert!(has_event(&st, "m365_sync_ok") && has_event(&st, "m365_sync_denied_role"));
+    }
+
+    #[tokio::test]
+    async fn licence_page_lists_holders_and_removes_or_assigns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path(), "");
+        let (login, graph, calls) = fake_graph_licenses().await;
+        let creds = ad_core::m365::M365Credentials { tenant_id: "11111111-2222-3333-4444-555555555555".into(),
+            client_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(), client_secret: "s".into(), ..Default::default() };
+        st.m365 = Arc::new(M365Client::with_endpoints(&login, &graph, creds));
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let (_, m365) = get_body(&app, "/m365", &admin).await;
+        assert!(m365.contains("/m365/license?sku=aaaaaaaa-0000-0000-0000-00000000b001"), "licence cliquable : {m365}");
+        let (code, body) = get_body(&app, "/m365/license?sku=aaaaaaaa-0000-0000-0000-00000000b001", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Jean Dupont") && body.contains("Retirer") && body.contains("Attribuer la licence"), "{body}");
+        assert_eq!(get_body(&app, "/m365/license?sku=inconnue", &admin).await.0, StatusCode::NOT_FOUND);
+        // Retrait : titulaire relu dans Graph ; un identifiant étranger est refusé.
+        let sku = "aaaaaaaa-0000-0000-0000-00000000b001";
+        assert_eq!(post(&app, &st, "/m365/license", &admin, &[("sku", sku), ("action", "remove"), ("user_id", "99999999-2222-3333-4444-555555555555"), ("confirm", "1")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/m365/license", &admin, &[("sku", sku), ("action", "remove"), ("user_id", "11111111-2222-3333-4444-555555555555"), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(calls.lock().unwrap().last().unwrap().contains("removeLicenses\":[\"aaaaaaaa-0000-0000-0000-00000000b001\"]"));
+        assert!(has_event(&st, "license_remove_ok"));
+    }
+
+    #[tokio::test]
+    async fn licence_chosen_at_creation_is_queued_synced_then_assigned() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path(), "");
+        let (login, graph, calls) = fake_graph_licenses().await;
+        let creds = ad_core::m365::M365Credentials { tenant_id: "11111111-2222-3333-4444-555555555555".into(),
+            client_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(), client_secret: "s".into(), ..Default::default() };
+        st.m365 = Arc::new(M365Client::with_endpoints(&login, &graph, creds));
+        let fake_sync = Arc::new(FakeAdSync::default());
+        st.adsync = fake_sync.clone();
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let (_, list) = get_body(&app, "/users", &operator).await;
+        assert!(list.contains("name=\"license\"") && list.contains("Microsoft 365 Business Basic — 2 disponible(s)"), "{list}");
+        // Licence épuisée : refusée avant toute création.
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Lea"), ("surname", "Petit"), ("password", "Initial-Secret-123"), ("license", "sku-prem")], None).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        // Création avec licence : en attente + synchronisation lancée.
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Lea"), ("surname", "Petit"), ("password", "Initial-Secret-123"), ("license", "sku-basic")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(st.pending.list().len(), 1);
+        assert_eq!(st.pending.list()[0].upn, "lpetit@selest.local");
+        for _ in 0..50 { if !fake_sync.calls.lock().unwrap().is_empty() { break; } tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+        assert_eq!(fake_sync.calls.lock().unwrap().as_slice(), ["Delta"]);
+        let loc = r.headers()[header::LOCATION].to_str().unwrap().to_string();
+        assert!(get_body(&app, &loc, &operator).await.1.contains("en attente"));
+        // Compte pas encore dans Microsoft 365 : la demande reste.
+        process_pending_licenses(&st).await;
+        assert_eq!(st.pending.list().len(), 1);
+        assert!(calls.lock().unwrap().is_empty());
+        // Demande pour un compte déjà présent (jdupont) : attribuée puis retirée de la file.
+        st.pending.add("selest.local", "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local", "jdupont@selest.local", "jdupont", "sku-prem", "Business Premium", "operateur").unwrap();
+        process_pending_licenses(&st).await;
+        assert_eq!(calls.lock().unwrap().as_slice(), [r#"{"addLicenses":[{"disabledPlans":[],"skuId":"sku-prem"}],"removeLicenses":[]}"#]);
+        assert_eq!(st.pending.list().len(), 1, "seule la demande du compte absent reste");
+        assert!(has_event(&st, "license_pending") && has_event(&st, "license_add_ok"));
+    }
+
+    #[tokio::test]
+    async fn domain_shares_lists_server_shares_on_demand() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let (code, body) = get_body(&app, "/partages/domaine", &operator).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Analyser les serveurs") && body.contains("SRV-AD01") && !body.contains("POSTE-PC01"), "serveurs seulement : {body}");
+        let (_, scanned) = get_body(&app, "/partages/domaine?scan=1", &operator).await;
+        assert!(scanned.contains("\\\\SRV-AD01\\Commun") && scanned.contains("Dossier commun"), "{scanned}");
+        assert!(!scanned.contains("SRV-AD01\\C$</code>"), "partages d'administration masqués par défaut");
+        let (_, all) = get_body(&app, "/partages/domaine?scan=1&all=1", &operator).await;
+        assert!(all.contains("SRV-AD01\\C$</code>") && all.contains("badge off\">administration"));
+        assert!(has_event(&st, "domain_shares_scan"));
     }
 
     #[tokio::test]

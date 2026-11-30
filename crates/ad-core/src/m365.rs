@@ -348,6 +348,23 @@ impl M365Client {
         Ok(None)
     }
 
+    /// Comptes qui détiennent la licence `sku_id` (requête avancée Graph) ; `true` si la liste est tronquée.
+    pub async fn license_holders(&self, sku_id: &str) -> Result<(Vec<CloudUser>, bool)> {
+        if !crate::m365_connect::valid_guid(sku_id) { return Err(AdError::M365("identifiant de licence invalide".into())); }
+        let token = self.access_token().await?;
+        let filter = format!("assignedLicenses/any(x:x/skuId eq {sku_id})");
+        let resp = self.http.get(format!("{}/users", self.graph_base))
+            .query(&[("$filter", filter.as_str()), ("$count", "true"), ("$top", "999"),
+                     ("$select", "id,userPrincipalName,onPremisesUserPrincipalName,displayName,accountEnabled,usageLocation,assignedLicenses")])
+            .header("ConsistencyLevel", "eventual").bearer_auth(token).send().await.map_err(|e| AdError::M365(network_error(e)))?;
+        let status = resp.status().as_u16();
+        let body: Value = resp.json().await.unwrap_or_default();
+        if !(200..300).contains(&status) { return Err(AdError::M365(explain_graph_error(status, &body))); }
+        let mut users: Vec<CloudUser> = body.get("value").and_then(Value::as_array).map(|a| a.iter().filter_map(parse_cloud_user).collect()).unwrap_or_default();
+        users.sort_by_key(|u| u.display_name.to_lowercase());
+        Ok((users, body.get("@odata.nextLink").is_some()))
+    }
+
     /// Ajoute ou retire une licence (`assignLicense`) sur le compte d'identifiant Graph `user_id`.
     pub async fn assign_license(&self, user_id: &str, add: Option<&str>, remove: Option<&str>) -> Result<()> {
         if !crate::m365_connect::valid_guid(user_id) { return Err(AdError::M365("identifiant de compte Microsoft 365 invalide".into())); }
