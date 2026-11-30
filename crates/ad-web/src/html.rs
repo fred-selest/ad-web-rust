@@ -62,7 +62,7 @@ const NAV_GROUPS: &[(&str, &[(&str, &str, &str, u8)])] = &[
     ("Administration", &[
         ("/domains", "Domaines", "🌐", 0), ("/diagnostic", "Diagnostic", "🩺", 2), ("/logs", "Journal du service", "🧾", 2), ("/settings/roles", "Rôles et droits", "🎚️", 2), ("/update", "Mise à jour", "⬆️", 2),
         ("/setup/https", "Configuration HTTPS", "🔏", 2), ("/certificats", "Certificats", "📜", 2),
-        ("/sites", "Sites locaux", "🔀", 2),
+        ("/sites", "Sites locaux", "🔀", 2), ("/api-docs", "API", "🔌", 1),
     ]),
 ];
 
@@ -2375,6 +2375,30 @@ pub fn domain_shares_full(csrf:&str, published:&[ad_core::models::Share], server
     } else { format!(r#"<div class="card"><h2>Publiés dans l'annuaire</h2><div class="table-wrap"><table><thead><tr><th scope="col">Partage</th><th scope="col">Chemin UNC</th><th scope="col">Hôte / description</th></tr></thead><tbody>{rows}</tbody></table></div></div>"#) };
     layout_at("/partages/domaine", "Partages du domaine", csrf, &format!(r#"{intro}{servers_card}{published_card}<p class="muted">Lecture seule, avec le compte du service AD Web. <a href="/partages">Partages de ce serveur</a></p>"#,
         intro=intro("Les dossiers et imprimantes partagés sur les serveurs du domaine.")))
+}
+
+/// Documentation de l'API (lisible sans session).
+pub fn api_docs_page(routes:&[(&str, &str, &str, &str, &str)]) -> String {
+    let rows = |pred: &dyn Fn(&str, &str) -> bool| routes.iter().filter(|(m, p, ..)| pred(m, p)).map(|(m, p, perm, d, params)| format!(
+        "<tr><td data-label=\"Route\"><code>{} {}</code></td><td data-label=\"Rôle\">{}</td><td data-label=\"Description\">{}{}</td></tr>",
+        e(m), e(p), e(perm), e(d), if params.is_empty() { String::new() } else { format!("<div class=\"sub\">{}</div>", e(params)) })).collect::<String>();
+    let table = |r: String| format!("<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">Route</th><th scope=\"col\">Rôle minimal</th><th scope=\"col\">Description et paramètres</th></tr></thead><tbody>{r}</tbody></table></div>");
+    let read = table(rows(&|m, p| m == "GET" || p.starts_with("/api/v1/log")));
+    let write = table(rows(&|m, p| m == "POST" && !p.starts_with("/api/")));
+    layout_at("/api-docs", "API", "", &format!(r##"{intro}
+<div class="card"><h2>1. Se connecter</h2><p>Avec un compte de l'annuaire (mêmes droits que dans le navigateur ; limitation des tentatives et journal identiques) :</p>
+<pre><code>curl -s https://SERVEUR:5443/api/v1/login -H "Content-Type: application/json" \
+  -d '{{"username":"MONDOMAINE\\technicien","password":"…","otp":"123456"}}'</code></pre>
+<p>Réponse : <code>{{"token":"…","csrf_token":"…","domain":"…","role":"Operator","idle_timeout_s":1800,"max_age_s":28800}}</code>. Le champ <code>otp</code> n'est requis que si la double authentification est active pour le compte.</p></div>
+<div class="card"><h2>2. Lire</h2><p>Jeton dans l'en-tête <code>Authorization</code> ; réponses en JSON (<code>format=csv</code> quand c'est indiqué).</p>
+<pre><code>curl -s https://SERVEUR:5443/api/v1/users?q=dupont -H "Authorization: Bearer TOKEN"</code></pre>{read}</div>
+<div class="card"><h2>3. Agir</h2><p>Les actions de l'interface s'appellent avec un formulaire (<code>application/x-www-form-urlencoded</code>), le jeton <strong>et</strong> le <code>csrf_token</code> obtenu à la connexion. Succès : réponse <code>303</code> (redirection) ; refus : <code>400</code>, <code>403</code> ou <code>404</code> avec un message.</p>
+<pre><code>curl -s -o /dev/null -w "%{{http_code}}" https://SERVEUR:5443/users/disable -H "Authorization: Bearer TOKEN" \
+  --data-urlencode "csrf_token=CSRF" --data-urlencode "dn=CN=Jean Dupont,OU=Utilisateurs,DC=exemple,DC=local"</code></pre>{write}</div>
+<div class="card"><h2>4. Se déconnecter</h2><pre><code>curl -s -X POST https://SERVEUR:5443/api/v1/logout -H "Authorization: Bearer TOKEN"</code></pre>
+<p class="hint">La session expire aussi seule après la durée d'inactivité. Chaque action est journalisée au nom du compte connecté, comme dans l'interface. La liste des routes en JSON : <a href="/api-docs?format=json">/api-docs?format=json</a>.</p></div>"##,
+        intro=intro("Automatiser AD Web depuis un script (PowerShell, Bash, Python) : connexion avec un compte AD, lecture en JSON, actions avec les mêmes contrôles que l'interface."),
+        read=read, write=write))
 }
 
 /// Saisie du second facteur.

@@ -487,11 +487,22 @@ fn cookie_for(id: &str, secure: bool, delete: bool) -> String {
 
 /// Lit uniquement le cookie correspondant au mode courant : en mode sécurisé, l'ancien
 /// nom (forgeable depuis un sous-domaine ou en clair) n'est pas accepté.
+/// Identifiant de session : cookie du navigateur, sinon jeton d'API (`Authorization: Bearer <jeton>`).
+/// Le jeton ne dispense pas du jeton CSRF sur les écritures : `POST /api/v1/login` renvoie les deux.
 fn cookie_id(headers: &header::HeaderMap, secure: bool) -> Option<String> {
     let name = cookie_name(secure);
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    raw.split(';').filter_map(|p| p.trim().split_once('=')).find(|(k, _)| *k == name)
-        .map(|(_, v)| v.to_string())
+    let from_cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).and_then(|raw|
+        raw.split(';').filter_map(|p| p.trim().split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v.to_string()));
+    from_cookie.or_else(|| bearer_token(headers))
+}
+
+/// Jeton d'API : `Authorization: Bearer <jeton>` (caractères alphanumériques seulement).
+fn bearer_token(headers: &header::HeaderMap) -> Option<String> {
+    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = v.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && token.len() <= 128 && token.chars().all(|c| c.is_ascii_alphanumeric()))
+        .then(|| token.to_string())
 }
 
 fn cookie_value(headers: &header::HeaderMap, name: &str) -> Option<String> {
@@ -1027,6 +1038,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/forest", get(api_forest))
         .route("/api/summary", get(api_summary))
         .route("/api-docs", get(api_docs))
+        .route("/api/v1/login", post(api_login))
+        .route("/api/v1/logout", post(api_logout))
+        .route("/api/v1/m365/licenses", get(api_m365_licenses))
+        .route("/api/v1/m365/sync-errors", get(api_sync_errors))
+        .route("/api/v1/password-policy", get(api_password_policy))
         .route("/api/v1/m365/organization", get(api_m365_organization))
         .route("/api/v1/audit", get(api_audit))
         .route("/laps/configure", post(laps_configure))
@@ -4977,29 +4993,168 @@ async fn api_audit(State(st): State<AppState>, headers: header::HeaderMap, Query
 }
 
 /// GET /api-docs : liste des routes JSON utiles (lecture seule).
-async fn api_docs() -> Response {
-    let routes = json!([
-        {"method":"GET","path":"/api/health","permission":"public","description":"état du serveur"},
-        {"method":"GET","path":"/api/v1/health","permission":"session","description":"état de la session"},
-        {"method":"GET","path":"/api/v1/users","permission":"ApiRead","description":"liste des utilisateurs (format=csv possible)"},
-        {"method":"GET","path":"/api/v1/groups","permission":"ApiRead","description":"liste des groupes (format=csv possible)"},
-        {"method":"GET","path":"/api/v1/computers","permission":"ApiRead","description":"liste des ordinateurs (format=csv possible)"},
-        {"method":"GET","path":"/api/v1/ous","permission":"ApiRead","description":"liste des OUs"},
-        {"method":"GET","path":"/api/v1/gpos","permission":"ApiRead","description":"liste des GPO"},
-        {"method":"GET","path":"/api/v1/locked","permission":"ApiRead","description":"comptes verrouillés"},
-        {"method":"GET","path":"/api/v1/laps","permission":"ViewLaps","description":"mots de passe LAPS"},
-        {"method":"GET","path":"/api/v1/deleted","permission":"ApiDeleted","description":"corbeille"},
-        {"method":"GET","path":"/api/v1/shares","permission":"ApiShares","description":"partages"},
-        {"method":"GET","path":"/api/v1/shares/domain","permission":"DomainShares","description":"partages publiés dans l'annuaire"},
-        {"method":"GET","path":"/api/v1/search?q=","permission":"ApiRead","description":"recherche rapide"},
-        {"method":"GET","path":"/api/forest","permission":"ApiRead","description":"instantané de la forêt (domaines, niveaux fonctionnels, confiances)"},
-        {"method":"GET","path":"/api/summary","permission":"ApiRead","description":"compteurs consolidés (users, groups, computers, domains)"},
-        {"method":"GET","path":"/api/v1/m365/organization","permission":"ViewM365","description":"organisation Microsoft Graph"},
-        {"method":"GET","path":"/api/v1/audit","permission":"ViewAudit","description":"journal d'audit (format=csv pour l'export)"},
-        {"method":"POST","path":"/laps/configure","permission":"Admin","description":"Update-LapsADSchema via PowerShell"},
-        {"method":"POST","path":"/laps/refresh","permission":"Admin","description":"Invoke-LapsPolicyProcessing via PowerShell"}
-    ]);
-    (StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],routes.to_string()).into_response()
+/// Routes documentées : (méthode, chemin, droit, description, paramètres). Source unique de `/api-docs`.
+pub const API_ROUTES: &[(&str, &str, &str, &str, &str)] = &[
+    ("POST", "/api/v1/login", "public", "Ouvre une session de script avec un compte AD ; renvoie token et csrf_token", "JSON : username, password, otp (si double authentification)"),
+    ("POST", "/api/v1/logout", "session", "Ferme la session du jeton", ""),
+    ("GET", "/api/health", "public", "État du serveur et version", ""),
+    ("GET", "/api/v1/health", "session", "Vérifie que le jeton est valide", ""),
+    ("GET", "/api/v1/users", "ApiRead (Opérateur)", "Utilisateurs", "q (texte), format=csv"),
+    ("GET", "/api/v1/groups", "ApiRead (Opérateur)", "Groupes", "format=csv"),
+    ("GET", "/api/v1/computers", "ApiRead (Opérateur)", "Ordinateurs", "format=csv"),
+    ("GET", "/api/v1/ous", "ApiRead (Opérateur)", "Unités d'organisation", ""),
+    ("GET", "/api/v1/gpos", "ApiRead (Opérateur)", "Stratégies de groupe", ""),
+    ("GET", "/api/v1/locked", "ApiRead (Opérateur)", "Comptes verrouillés", ""),
+    ("GET", "/api/v1/search", "ApiRead (Opérateur)", "Recherche rapide", "q"),
+    ("GET", "/api/forest", "ApiRead (Opérateur)", "Forêt : domaines, niveaux fonctionnels, approbations", ""),
+    ("GET", "/api/summary", "ApiRead (Opérateur)", "Compteurs consolidés", ""),
+    ("GET", "/api/v1/shares/domain", "DomainShares (Opérateur)", "Partages publiés dans l'annuaire", ""),
+    ("GET", "/api/v1/laps", "ViewLaps (Admin)", "Inventaire LAPS (sans mot de passe)", ""),
+    ("GET", "/api/v1/deleted", "ApiDeleted (Admin)", "Corbeille AD", ""),
+    ("GET", "/api/v1/shares", "ApiShares (Admin)", "Partages de ce serveur", ""),
+    ("GET", "/api/v1/audit", "ViewAudit (Admin)", "Journal d'audit", "event, actor, page, format=csv"),
+    ("GET", "/api/v1/password-policy", "ViewSecurity (Admin)", "Stratégie de mot de passe du domaine", ""),
+    ("GET", "/api/v1/m365/organization", "ViewM365 (Admin)", "Organisation Microsoft 365", ""),
+    ("GET", "/api/v1/m365/licenses", "ViewM365 (Admin)", "Licences : identifiant, nom, achetées, attribuées, disponibles", ""),
+    ("GET", "/api/v1/m365/sync-errors", "ViewM365 (Admin)", "Erreurs de synchronisation AD → Microsoft 365", ""),
+    ("POST", "/users/create", "Opérateur", "Crée un compte (licence Microsoft 365 en option)", "given_name, surname, password, sam, display_name, email, target_ou, upn_suffix, template, license (sku_id)"),
+    ("POST", "/users/edit", "Opérateur", "Modifie nom affiché, prénom, nom, e-mail", "dn, display_name, given_name, surname, email"),
+    ("POST", "/users/rename", "Opérateur", "Renomme un compte (CN, et en option identifiant et e-mail)", "dn, given_name, surname, display_name, change_login=1, sam, email"),
+    ("POST", "/users/reset", "Opérateur", "Réinitialise le mot de passe", "dn, password, confirm, must_change=1"),
+    ("POST", "/users/disable", "Opérateur", "Désactive un compte", "dn"),
+    ("POST", "/users/enable", "Opérateur", "Réactive un compte", "dn"),
+    ("POST", "/users/move", "Opérateur", "Déplace un compte", "dn, target_ou"),
+    ("POST", "/users/groups", "Opérateur", "Ajoute un compte à un ou plusieurs groupes", "dn, group (répétable)"),
+    ("POST", "/users/license", "Opérateur", "Ajoute ou retire une licence Microsoft 365", "dn, action=add|remove, sku, confirm=1 (retrait)"),
+    ("POST", "/users/offboard", "Opérateur", "Départ d'un collaborateur", "dn, target_ou"),
+    ("POST", "/verrouilles/unlock", "Opérateur", "Déverrouille un compte", "dn"),
+    ("POST", "/groups/add", "Opérateur", "Ajoute un membre à un groupe", "dn (groupe), member"),
+    ("POST", "/groups/remove", "Opérateur", "Retire un membre d'un groupe", "dn (groupe), member"),
+    ("POST", "/m365/sync", "Opérateur (complète : Admin)", "Lance la synchronisation Entra Connect", "cycle=delta|initial"),
+    ("POST", "/m365/license", "Opérateur", "Retire ou attribue une licence depuis la page de la licence", "sku, action=add|remove, upn (ajout), user_id + confirm=1 (retrait)"),
+    ("POST", "/m365/sync-errors/fix", "Opérateur", "Corrige un conflit de synchronisation dans l'AD", "sam, kind=mail|upn, value"),
+    ("POST", "/password-policy", "Admin", "Modifie la stratégie de mot de passe (Default Domain Policy)", "min_length, history, max_age_days, min_age_days, complexity=1, lockout_threshold, lockout_duration_min, lockout_window_min, confirm=1"),
+    ("POST", "/gpo/backup-all", "Admin", "Sauvegarde toutes les GPO", ""),
+    ("POST", "/laps/configure", "Admin", "Update-LapsADSchema", ""),
+    ("POST", "/laps/refresh", "Admin", "Invoke-LapsPolicyProcessing", ""),
+];
+
+/// GET /api-docs : documentation (page HTML dans un navigateur, JSON pour un script ou avec `?format=json`).
+async fn api_docs(headers: header::HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let wants_html = q.get("format").map(String::as_str) != Some("json")
+        && headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/html"));
+    if wants_html {
+        return html(StatusCode::OK, h::api_docs_page(API_ROUTES));
+    }
+    let routes: Vec<Value> = API_ROUTES.iter().map(|(m, p, perm, d, params)| json!({"method": m, "path": p, "permission": perm, "description": d, "params": params})).collect();
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], Value::Array(routes).to_string()).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ApiLogin {
+    #[serde(default)] pub username: String,
+    #[serde(default)] pub password: String,
+    /// Code TOTP ou code de secours, si la double authentification est active pour ce compte.
+    #[serde(default)] pub otp: String,
+}
+
+fn api_json(status: StatusCode, v: Value) -> Response {
+    (status, [(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response()
+}
+
+/// POST /api/v1/login (JSON) : connexion d'un script avec un compte AD. Mêmes protections que la page de
+/// connexion (limitation des tentatives, journal, double authentification). Renvoie le jeton de session (en-tête
+/// `Authorization: Bearer`) et le jeton CSRF à joindre aux écritures.
+async fn api_login(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: header::HeaderMap,
+                   axum::Json(f): axum::Json<ApiLogin>) -> Response {
+    let ip = client_ip(&st, &headers, peer);
+    if let Err(wait) = st.login_guard.check(&ip, &f.username) {
+        audit_net(&st, "login_throttled", &f.username, "", "tentatives limitées (API)", Some(&ip), Some(false));
+        return api_json(StatusCode::TOO_MANY_REQUESTS, json!({"error": format!("trop de tentatives, réessayer dans {} s", wait.as_secs())}));
+    }
+    if f.username.trim().is_empty() || f.password.is_empty() { return api_error(StatusCode::BAD_REQUEST, "username et password requis"); }
+    let target = match login_target(&st).await { Ok(t) => t, Err(m) => return api_error(StatusCode::SERVICE_UNAVAILABLE, m) };
+    let (dir, user, pwd) = (st.directory.clone(), f.username.clone(), f.password.clone());
+    let ctx = match run_blocking(move || dir.authenticate(&target.server, target.port, target.ssl, target.starttls, &target.base_dn, &user, &pwd)).await {
+        Ok(c) => apply_role_map(&st, c),
+        Err(_) => {
+            st.login_guard.record_failure(&ip, &f.username);
+            audit_net(&st, "login_failed", &f.username, "", "authentification refusée (API)", Some(&ip), Some(false));
+            return api_error(StatusCode::UNAUTHORIZED, "authentification refusée");
+        }
+    };
+    let (user, domain, ctx_id, role) = (ctx.username.clone(), ctx.domain.clone(), ctx.id.clone(), ctx.role);
+    // Double authentification : obligatoire si le compte est enrôlé ou si le service l'exige.
+    let record = st.mfa.load(&mfa::account_key(&user)).ok().flatten();
+    let mfa_ok = match &record {
+        Some(r) => matches!(mfa::verify_code(&r.secret, &f.otp), Ok(true)) || mfa::verify_recovery(r, &f.otp),
+        None => !st.config.mfa_required,
+    };
+    if !mfa_ok {
+        release_conns(&st, vec![ctx_id]).await;
+        st.login_guard.record_failure(&ip, &f.username);
+        audit_net(&st, "mfa_verify_fail", &user, &domain, "code refusé ou absent (API)", Some(&ip), Some(false));
+        let msg = if record.is_none() { "double authentification obligatoire : enrôlez ce compte depuis le navigateur" } else { "code de double authentification (otp) requis ou invalide" };
+        return api_error(StatusCode::UNAUTHORIZED, msg);
+    }
+    st.login_guard.record_success(&ip, &f.username);
+    if audit_required_net(&st, "", "login", &user, &domain, "connexion réussie (API)", Some(&ip), Some(true)).is_err() {
+        release_conns(&st, vec![ctx_id]).await;
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "journal d'audit indisponible : connexion refusée");
+    }
+    let (id, csrf) = match st.sessions.create(&st.config.secret_key, ctx) {
+        Ok(v) => v, Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "création de session impossible"),
+    };
+    let _ = st.sessions.mark_mfa(&id);
+    api_json(StatusCode::OK, json!({"token": id, "csrf_token": csrf, "domain": domain, "role": format!("{role:?}"),
+        "idle_timeout_s": st.config.session_ttl.as_secs(), "max_age_s": st.config.session_max_age.as_secs()}))
+}
+
+/// POST /api/v1/logout : ferme la session du jeton (et sa connexion à l'annuaire).
+async fn api_logout(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let Some(id) = bearer_token(&headers) else { return api_error(StatusCode::UNAUTHORIZED, "jeton requis") };
+    let session = match st.sessions.get(&id) { Ok(s) => s, Err(_) => return api_error(StatusCode::UNAUTHORIZED, "session inconnue ou expirée") };
+    let ids: Vec<String> = session.domains.values().map(|c| c.id.clone()).collect();
+    let _ = st.sessions.destroy(&id);
+    release_conns(&st, ids).await;
+    audit_result(&st, "logout", &session.username, "", "déconnexion (API)");
+    api_json(StatusCode::OK, json!({"status": "ok"}))
+}
+
+/// GET /api/v1/m365/licenses : licences du tenant (identifiant, nom, achetées, attribuées, disponibles).
+async fn api_m365_licenses(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match json_session(&st, &headers) { Ok(s)=>s, Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise") };
+    if let Err(r) = require_api_perm(&st, &session, Permission::ViewM365) { return r; }
+    match st.m365.skus().await {
+        Ok(v) => api_json(StatusCode::OK, Value::Array(v.iter().map(|s| json!({"sku_id": s.id, "part_number": s.part_number, "name": s.label(),
+            "purchased": s.purchased, "assigned": s.consumed, "available": s.available()})).collect())),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, &e.to_string()),
+    }
+}
+
+/// GET /api/v1/m365/sync-errors : conflits de synchronisation signalés par Microsoft 365.
+async fn api_sync_errors(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match json_session(&st, &headers) { Ok(s)=>s, Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise") };
+    if let Err(r) = require_api_perm(&st, &session, Permission::ViewM365) { return r; }
+    match st.m365.sync_errors().await {
+        Ok(v) => api_json(StatusCode::OK, Value::Array(v.iter().map(|x| json!({"account": x.display_name, "upn": x.upn, "sam": x.sam,
+            "category": x.category, "property": x.property, "value": x.value, "occurred": x.occurred, "explanation": x.explain().0})).collect())),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, &e.to_string()),
+    }
+}
+
+/// GET /api/v1/password-policy : stratégie de mot de passe du domaine.
+async fn api_password_policy(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match json_session(&st, &headers) { Ok(s)=>s, Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise") };
+    let ctx = match require_api_perm(&st, &session, Permission::ViewSecurity) { Ok(c)=>c, Err(r)=>return r };
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    match run_blocking(move || dir.password_policy(&c2)).await {
+        Ok(p) => api_json(StatusCode::OK, json!({"min_length": p.min_length, "history": p.history, "max_age_days": p.max_age_days,
+            "min_age_days": p.min_age_days, "complexity": p.complexity, "lockout_threshold": p.lockout_threshold,
+            "lockout_duration_min": p.lockout_duration_min, "lockout_window_min": p.lockout_window_min,
+            "fine_grained": p.fine_grained.iter().map(|(n, prec, len)| json!({"name": n, "precedence": prec, "min_length": len})).collect::<Vec<_>>()})),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 /// POST /laps/configure : `Update-LapsADSchema` (Admin uniquement).
@@ -5328,6 +5483,48 @@ mod tests {
         let has = |p: &str| arr.iter().any(|r| r["path"] == p);
         assert!(has("/api/forest") && has("/api/summary") && has("/api/v1/m365/organization")
             && has("/api/v1/audit") && has("/laps/configure") && has("/laps/refresh"));
+    }
+
+    #[tokio::test]
+    async fn api_login_gives_bearer_token_usable_for_reads_and_csrf_protected_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let login = |body: &str| {
+            let mut req = HttpRequest::builder().method("POST").uri("/api/v1/login")
+                .header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(ConnectInfo(PEER.parse::<SocketAddr>().unwrap()));
+            req
+        };
+        let bad = app.clone().oneshot(login(r#"{"username":"admin","password":""}"#)).await.unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let ok = app.clone().oneshot(login(r#"{"username":"admin","password":"x"}"#)).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(ok.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let (token, csrf) = (v["token"].as_str().unwrap().to_string(), v["csrf_token"].as_str().unwrap().to_string());
+        assert_eq!(v["role"], "Admin");
+        let get = |path: &str, auth: &str| HttpRequest::builder().uri(path).header(header::AUTHORIZATION, auth).body(Body::empty()).unwrap();
+        let r = app.clone().oneshot(get("/api/v1/password-policy", &format!("Bearer {token}"))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let p: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(p["min_length"], 8);
+        assert_eq!(app.clone().oneshot(get("/api/v1/password-policy", "Bearer inconnu")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(app.clone().oneshot(get("/api/v1/password-policy", "Bearer a;b")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        // Écriture : le jeton seul ne suffit pas, le csrf_token est exigé.
+        let write = |csrf: &str| HttpRequest::builder().method("POST").uri("/users/disable")
+            .header(header::AUTHORIZATION, format!("Bearer {token}")).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("csrf_token={}&dn={}", h::urlencode(csrf), h::urlencode("CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local")))).unwrap();
+        assert_eq!(app.clone().oneshot(write("faux")).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(app.clone().oneshot(write(&csrf)).await.unwrap().status(), StatusCode::SEE_OTHER);
+        // Documentation : HTML pour un navigateur, JSON sinon.
+        let docs = HttpRequest::builder().uri("/api-docs").header(header::ACCEPT, "text/html").body(Body::empty()).unwrap();
+        let html_doc = String::from_utf8(axum::body::to_bytes(app.clone().oneshot(docs).await.unwrap().into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        assert!(html_doc.contains("/api/v1/login") && html_doc.contains("Authorization: Bearer"));
+        // Déconnexion : le jeton n'est plus valable.
+        let out = HttpRequest::builder().method("POST").uri("/api/v1/logout").header(header::AUTHORIZATION, format!("Bearer {token}")).body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(out).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(app.clone().oneshot(get("/api/v1/password-policy", &format!("Bearer {token}"))).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert!(has_event(&st, "login"));
     }
 
     #[tokio::test]
