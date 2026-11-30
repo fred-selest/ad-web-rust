@@ -437,6 +437,25 @@ pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
     user_detail_full(csrf, u, plan, can_write, can_delete, favorite, ous, base_dn, None, None)
 }
 
+/// Carte « Renommer » : prénom, nom, nom affiché ; identifiant et e-mail en option.
+fn rename_card(csrf:&str, u:&User, p:Option<&ad_core::models::UserProfile>) -> String {
+    let (given, surname, upn) = p.map(|p| (p.given_name.as_str(), p.surname.as_str(), p.upn.as_str())).unwrap_or(("", "", ""));
+    format!(r#"<details class="card" id="renommer"><summary>Renommer (mariage, erreur de saisie…)</summary><form method="post" action="/users/rename">
+<input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
+<div class="form-grid"><fieldset><legend>Nom</legend>
+<label>Prénom<input name="given_name" value="{g}" maxlength="64"></label>
+<label>Nom<input name="surname" value="{s}" maxlength="64" required></label>
+<label>Nom affiché<input name="display_name" value="" maxlength="64" placeholder="{dn_now}"><span class="hint">Vide : construit selon la règle de nommage du domaine. Le nom de l'objet dans l'annuaire suit le nom affiché.</span></label></fieldset>
+<fieldset><legend>Connexion et messagerie (facultatif)</legend>
+<label><input type="checkbox" name="change_login" value="1"> Changer aussi l'identifiant de connexion</label>
+<label>Nouvel identifiant<input name="sam" maxlength="20" placeholder="{sam}"><span class="hint">Vide : proposé par la règle de nommage à partir du nouveau nom. Actuel : <code>{sam}</code> / <code>{upn}</code>.</span></label>
+<label>Nouvelle adresse e-mail<input name="email" type="email" maxlength="254" placeholder="{mail}"><span class="hint">Vide : inchangée.</span></label></fieldset></div>
+<p class="hint">Si l'identifiant change, la personne se connecte avec le nouveau dès maintenant ; son compte Microsoft 365 suit à la prochaine synchronisation. Son dossier de base et son profil Windows ne sont pas renommés.</p>
+<button>Renommer</button></form></details>"#,
+        c=e(csrf), dn=e(&u.dn), g=e(given), s=e(surname), dn_now=e(&u.display_name), sam=e(&u.sam_account_name),
+        upn=e(if upn.is_empty() { "—" } else { upn }), mail=e(if u.email.is_empty() { "—" } else { &u.email }))
+}
+
 /// Licences Microsoft 365 d'un compte, pour la fiche utilisateur.
 pub enum LicenseView {
     Error(String),
@@ -590,7 +609,8 @@ pub fn user_detail_full(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
         pne=if u.password_never_expires {"<span class=\"badge warn\">n'expire jamais</span>"} else {"expire selon la stratégie du domaine"},
         last=e(&u.last_logon.as_deref().map(fmt_date).unwrap_or_else(|| "jamais".into())),
         grp=group_tags(&u.groups, usize::MAX),
-        actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite), dnu=urlencode(&u.dn), prof=format!("{}{}", profile.map(|p| profile_cards(p, u.password_never_expires)).unwrap_or_default(), licenses.map(|l| license_card(csrf, &u.dn, l)).unwrap_or_default()));
+        actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite), dnu=urlencode(&u.dn), prof=format!("{}{}{}", profile.map(|p| profile_cards(p, u.password_never_expires)).unwrap_or_default(),
+            if can_write { rename_card(csrf, u, profile) } else { String::new() }, licenses.map(|l| license_card(csrf, &u.dn, l)).unwrap_or_default()));
     layout_at("/users", "Fiche utilisateur", csrf, &body)
 }
 

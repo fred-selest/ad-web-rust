@@ -156,6 +156,14 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.25.0 — renommer un utilisateur
+
+1. Carte « Renommer » sur la fiche (Operator) : prénom, nom, nom affiché (règle de nommage si vide) ; le nom de
+   l'objet (CN) suit le nom affiché, dans la même OU. En option : nouvel identifiant de connexion
+   (sAMAccountName + UPN, proposé par la règle de nommage) et nouvelle adresse e-mail. Unicité de l'identifiant
+   et de l'UPN vérifiée avant toute écriture ; comptes privilégiés réservés à l'Admin ; journalisé avec l'ancien
+   et le nouveau nom ; retour sur la fiche au nouveau DN.
+
 ## v1.24.0 — licences Microsoft 365 depuis la fiche utilisateur
 
 1. Carte « Licences Microsoft 365 » sur la fiche utilisateur (Operator, nouveau droit `ManageLicenses`) : compte

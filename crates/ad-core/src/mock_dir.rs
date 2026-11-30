@@ -795,12 +795,33 @@ impl Directory for MockDirectory {
             functional_levels: vec!["Forêt : Windows Server 2016".into(), "Domaine : Windows Server 2016".into()], trusts: Vec::new(), truncated: false })
     }
 
+    fn rename_user(&self, ctx: &AuthContext, dn: &str, r: &crate::models::UserRename) -> Result<String> {
+        let mut st = self.state()?;
+        let users = st.users.get_mut(&ctx.domain).ok_or(AdError::Session)?;
+        if !r.sam.is_empty() && users.iter().any(|u| !u.dn.eq_ignore_ascii_case(dn) && u.sam_account_name.eq_ignore_ascii_case(&r.sam)) {
+            return Err(AdError::Directory(format!("l'identifiant {} est déjà utilisé", r.sam)));
+        }
+        let parent = crate::offboarding::parent_dn(dn).ok_or_else(|| AdError::Directory("DN invalide".into()))?.to_string();
+        let new_dn = format!("CN={},{parent}", crate::security::escape_dn_value(&r.display_name));
+        if users.iter().any(|u| !u.dn.eq_ignore_ascii_case(dn) && u.dn.eq_ignore_ascii_case(&new_dn)) {
+            return Err(AdError::Directory(format!("un objet « {} » existe déjà dans cette OU", r.display_name)));
+        }
+        let u = users.iter_mut().find(|u| u.dn.eq_ignore_ascii_case(dn)).ok_or_else(|| AdError::NotFound(dn.into()))?;
+        u.display_name = r.display_name.clone();
+        if !r.sam.is_empty() { u.sam_account_name = r.sam.clone(); }
+        if !r.email.is_empty() { u.email = r.email.clone(); }
+        u.dn = new_dn.clone();
+        Ok(new_dn)
+    }
+
     fn user_profile(&self, ctx: &AuthContext, dn: &str) -> Result<Option<crate::models::UserProfile>> {
         let st = self.state()?;
         let Some(u) = st.users.get(&ctx.domain).ok_or(AdError::Session)?.iter().find(|u| u.dn.eq_ignore_ascii_case(dn)) else { return Ok(None) };
         let expires = if u.password_never_expires { None } else { Some((chrono::Utc::now() + chrono::Duration::days(9)).format("%Y-%m-%dT%H:%M:%SZ").to_string()) };
         Ok(Some(crate::models::UserProfile {
-            upn: format!("{}@{}", u.sam_account_name, ctx.domain), created: Some("2023-03-01T08:00:00Z".into()),
+            upn: format!("{}@{}", u.sam_account_name, ctx.domain),
+            given_name: u.display_name.split_whitespace().next().unwrap_or("").into(),
+            surname: u.display_name.split_whitespace().skip(1).collect::<Vec<_>>().join(" "), created: Some("2023-03-01T08:00:00Z".into()),
             changed: Some("2026-11-20T09:00:00Z".into()), pwd_last_set: Some("2026-09-01T08:00:00Z".into()), must_change: false,
             pwd_expires: expires, account_expires: None, logon_count: 412, bad_pwd_count: u32::from(u.locked) * 5,
             last_bad_pwd: None, description: String::new(), department: "Comptabilité".into(), title: "Assistant comptable".into(),

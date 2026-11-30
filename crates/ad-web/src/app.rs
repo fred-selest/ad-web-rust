@@ -642,6 +642,7 @@ fn success_message(event: &str) -> Option<&'static str> {
         "gpo_backup_all" => "Toutes les stratégies ont été sauvegardées.",
         "roles_save" => "Groupes des rôles enregistrés : ils s'appliquent aux prochaines connexions.",
         "license_add" => "Licence Microsoft 365 attribuée.",
+        "user_rename" => "Compte renommé.",
         "license_remove" => "Licence Microsoft 365 retirée.",
         "history_revert" => "Changement annulé.",
         "restore_deleted" => "Objet restauré depuis la corbeille.",
@@ -952,6 +953,7 @@ pub fn router(state: AppState) -> Router {
         .route("/settings/roles", get(roles_page).post(roles_save))
         .route("/tools/password", get(password_tools).post(password_check))
         .route("/users/license", post(user_license))
+        .route("/users/rename", post(user_rename))
         .route("/security/fix", post(security_fix))
         .route("/theme", post(theme_set))
         .route("/reports/accounts", get(account_reports))
@@ -1406,6 +1408,53 @@ async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Que
     } else { None };
     html(StatusCode::OK, h::user_detail_full(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete), fav, &ous, &ctx.base_dn,
         profile.as_ref(), licenses.as_ref()))
+}
+
+#[derive(Deserialize)]
+pub struct RenameForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub given_name: String,
+    #[serde(default)] pub surname: String,
+    #[serde(default)] pub display_name: String,
+    #[serde(default)] pub change_login: String,
+    #[serde(default)] pub sam: String,
+    #[serde(default)] pub email: String,
+}
+
+/// Renomme un compte (Operator) : noms, nom de l'objet, et en option identifiant/UPN (règle de nommage du
+/// domaine si le champ est vide) et e-mail. Journalisé avec l'ancien et le nouveau nom.
+async fn user_rename(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<RenameForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "user_rename") { Ok(w) => w, Err(r) => return r };
+    if !dn_within(&f.dn, &w.ctx.base_dn) { return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", "DN hors du domaine actif."); }
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    let current = match run_blocking(move || Ok((dir.get_user(&c2, &dn)?, dir.user_profile(&c2, &dn).ok().flatten()))).await {
+        Ok((Some(u), p)) => (u, p.unwrap_or_default()),
+        Ok((None, _)) => return page(StatusCode::NOT_FOUND, &w.session.csrf, "Introuvable", "Compte introuvable."),
+        Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e.to_string()),
+    };
+    let rule = ad_core::naming::load(&st.config.data_dir, &w.ctx.domain);
+    let display = if f.display_name.trim().is_empty() { ad_core::naming::display(rule.display, &f.given_name, &f.surname) } else { f.display_name.clone() };
+    let (sam, upn) = if f.change_login == "1" {
+        let sam = if f.sam.trim().is_empty() { ad_core::naming::login(rule.login, &f.given_name, &f.surname) } else { f.sam.trim().to_string() };
+        let suffix = if !rule.upn_suffix.is_empty() { rule.upn_suffix.clone() }
+            else { current.1.upn.split_once('@').map(|(_, d)| d.to_string()).unwrap_or_else(|| w.ctx.domain.clone()) };
+        let upn = if sam.is_empty() { String::new() } else { format!("{sam}@{suffix}") };
+        (sam, upn)
+    } else { (String::new(), String::new()) };
+    let r = match ad_core::models::validate_user_rename(ad_core::models::UserRename {
+        given_name: f.given_name.clone(), surname: f.surname.clone(), display_name: display, sam, upn, email: f.email.clone() }) {
+        Ok(r) => r,
+        Err(m) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &m),
+    };
+    let (old_name, old_sam) = (current.0.display_name.clone(), current.0.sam_account_name.clone());
+    let detail = format!("{old_name} ({old_sam}) -> {} ({}){}", r.display_name, if r.sam.is_empty() { old_sam.as_str() } else { r.sam.as_str() },
+        if r.email.is_empty() { String::new() } else { format!(", e-mail {}", r.email) });
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "user_rename", &detail, move || dir.rename_user(&c2, &dn, &r)).await {
+        Ok(new_dn) => redirect(&format!("/users/detail?dn={}", h::urlencode(&new_dn))),
+        Err(resp) => resp,
+    }
 }
 
 /// Licences Microsoft 365 du compte AD d'UPN `upn` (rapprochement par l'identifiant de connexion).
@@ -6476,6 +6525,38 @@ mod tests {
         // CSRF exigé.
         let bad = post(&app, &st, "/tools/password", &reader, &[("password", "x")], Some("faux")).await;
         assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn rename_changes_names_object_and_optionally_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local";
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let operator = session_cookie(&st, Role::Operator);
+        assert!(!get_body(&app, &format!("/users/detail?dn={}", h::urlencode(dn)), &reader).await.1.contains("action=\"/users/rename\""));
+        let (_, body) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode(dn)), &operator).await;
+        assert!(body.contains("action=\"/users/rename\"") && body.contains("value=\"Jean\"") && body.contains("value=\"Dupont\""), "pré-rempli");
+        assert_ne!(post(&app, &st, "/users/rename", &reader, &[("dn", dn), ("surname", "Durand")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/users/rename", &operator, &[("dn", dn), ("surname", "Durand"), ("email", "pas-un-mail")], None).await.status(), StatusCode::BAD_REQUEST);
+        // Nom seul : identifiant inchangé, objet renommé, retour sur la nouvelle fiche.
+        let r = post(&app, &st, "/users/rename", &operator, &[("dn", dn), ("given_name", "Jeanne"), ("surname", "Durand")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let new_dn = "CN=Jeanne Durand,OU=Utilisateurs,DC=selest,DC=local";
+        assert_eq!(r.headers()[header::LOCATION], format!("/users/detail?dn={}", h::urlencode(new_dn)));
+        let ctx = ctx_of(&st, &operator);
+        let u = st.directory.get_user(&ctx, new_dn).unwrap().unwrap();
+        assert_eq!((u.display_name.as_str(), u.sam_account_name.as_str()), ("Jeanne Durand", "jdupont"));
+        // Identifiant selon la règle de nommage (défaut : initiale + nom).
+        let r = post(&app, &st, "/users/rename", &operator, &[("dn", new_dn), ("given_name", "Jeanne"), ("surname", "Durand"), ("change_login", "1")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(st.directory.get_user(&ctx, new_dn).unwrap().unwrap().sam_account_name, "jdurand");
+        // Identifiant déjà pris : refusé.
+        let taken = post(&app, &st, "/users/rename", &operator, &[("dn", new_dn), ("surname", "Durand"), ("change_login", "1"), ("sam", "svc_backup")], None).await;
+        assert_ne!(taken.status(), StatusCode::SEE_OTHER);
+        let log = std::fs::read_to_string(st.audit.path()).unwrap();
+        assert!(log.contains("user_rename_ok") && log.contains("Jean Dupont (jdupont) -> Jeanne Durand (jdupont)") && log.contains("-> Jeanne Durand (jdurand)"), "{log}");
     }
 
     #[tokio::test]

@@ -394,7 +394,7 @@ fn profile_from_entry(e: &SearchEntry) -> crate::models::UserProfile {
     let a = |n: &str| attr_ci(e, n);
     let pwd = a("pwdLastSet");
     crate::models::UserProfile {
-        upn: a("userPrincipalName"),
+        upn: a("userPrincipalName"), given_name: a("givenName"), surname: a("sn"),
         created: generalized_to_iso(&a("whenCreated")), changed: generalized_to_iso(&a("whenChanged")),
         must_change: pwd.trim() == "0", pwd_last_set: filetime_to_iso(&pwd),
         pwd_expires: filetime_to_iso(&a("msDS-UserPasswordExpiryTimeComputed")),
@@ -1051,6 +1051,43 @@ impl Directory for LdapDirectory {
         Ok(())
     }
 
+    fn rename_user(&self, ctx: &AuthContext, dn: &str, r: &crate::models::UserRename) -> Result<String> {
+        let current = self.load_target(ctx, dn, true)?;
+        let current_sam = attr(&current, "sAMAccountName");
+        // Unicité vérifiée avant toute écriture : identifiant et UPN ne doivent désigner aucun autre objet.
+        let taken = |filter: String| -> Result<bool> {
+            Ok(self.search_entries(ctx, &ctx.base_dn, Scope::Subtree, &filter, &["1.1"], 2)?
+                .iter().any(|e| !e.dn.eq_ignore_ascii_case(dn)))
+        };
+        if !r.sam.is_empty() && !r.sam.eq_ignore_ascii_case(&current_sam)
+            && taken(format!("(sAMAccountName={})", escape_ldap_filter(&r.sam)))? {
+            return Err(AdError::Directory(format!("l'identifiant {} est déjà utilisé", r.sam)));
+        }
+        if !r.upn.is_empty() && taken(format!("(userPrincipalName={})", escape_ldap_filter(&r.upn)))? {
+            return Err(AdError::Directory(format!("l'identifiant de connexion {} est déjà utilisé", r.upn)));
+        }
+        let mut mods: Vec<Mod<&str>> = vec![Mod::Replace("displayName", HashSet::from([r.display_name.as_str()]))];
+        for (name, value) in [("givenName", &r.given_name), ("sn", &r.surname)] {
+            mods.push(if value.is_empty() { Mod::Replace(name, HashSet::new()) } else { Mod::Replace(name, HashSet::from([value.as_str()])) });
+        }
+        for (name, value) in [("sAMAccountName", &r.sam), ("userPrincipalName", &r.upn), ("mail", &r.email)] {
+            if !value.is_empty() { mods.push(Mod::Replace(name, HashSet::from([value.as_str()]))); }
+        }
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).modify(dn, mods)?.success()?;
+        // Nom de l'objet (CN) : renommé dans la même OU s'il change.
+        let new_rdn = format!("CN={}", escape_dn_value(&r.display_name));
+        if new_rdn.eq_ignore_ascii_case(rdn_of(dn)) { return Ok(dn.to_string()); }
+        let parent = crate::offboarding::parent_dn(dn).ok_or_else(|| AdError::Directory("DN invalide".into()))?;
+        match conn.with_timeout(self.op_timeout).modifydn(dn, &new_rdn, true, None)?.success() {
+            Ok(_) => Ok(format!("{new_rdn},{parent}")),
+            Err(e) if e.to_string().contains("entryAlreadyExists") || e.to_string().contains("rc=68") =>
+                Err(AdError::Directory(format!("noms et identifiant modifiés, mais un objet « {} » existe déjà dans cette OU : le nom de l'objet (CN) est inchangé", r.display_name))),
+            Err(e) => Err(AdError::Directory(format!("noms et identifiant modifiés, mais le renommage de l'objet a échoué : {e}"))),
+        }
+    }
+
     fn force_password_change(&self, ctx: &AuthContext, dn: &str) -> Result<()> {
         self.load_target(ctx, dn, true)?;
         let shared = self.conn(&ctx.id)?;
@@ -1130,7 +1167,7 @@ impl Directory for LdapDirectory {
     fn user_profile(&self, ctx: &AuthContext, dn: &str) -> Result<Option<crate::models::UserProfile>> {
         if !dn_within(dn, &ctx.base_dn) { return Err(AdError::Directory("compte hors du domaine actif".into())); }
         let found = self.search_entries(ctx, dn, Scope::Base, "(objectClass=user)", &[
-            "userPrincipalName", "whenCreated", "whenChanged", "pwdLastSet", "msDS-UserPasswordExpiryTimeComputed",
+            "userPrincipalName", "givenName", "sn", "whenCreated", "whenChanged", "pwdLastSet", "msDS-UserPasswordExpiryTimeComputed",
             "accountExpires", "logonCount", "badPwdCount", "badPasswordTime", "description", "department", "title",
             "company", "manager", "telephoneNumber", "mobile", "physicalDeliveryOfficeName", "employeeID",
             "homeDirectory", "homeDrive", "scriptPath", "profilePath"], 1)?;
