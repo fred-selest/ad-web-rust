@@ -156,6 +156,17 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.24.0 — licences Microsoft 365 depuis la fiche utilisateur
+
+1. Carte « Licences Microsoft 365 » sur la fiche utilisateur (Operator, nouveau droit `ManageLicenses`) : compte
+   Microsoft 365 retrouvé par l'UPN lu dans l'AD (jamais transmis par le navigateur), licences attribuées avec
+   bouton « Retirer » (confirmation), ajout d'une licence avec le nombre disponible (licences épuisées
+   désactivées), alerte si le pays d'utilisation manque. Chaque modification relue côté serveur (licence du
+   tenant, déjà attribuée ou non, stock) puis journalisée (`license_add` / `license_remove`).
+2. Application Entra : permission `LicenseAssignment.ReadWrite.All` ajoutée (licences seulement, pas les comptes).
+   Installations existantes : « Renouveler le secret » sur la page Microsoft 365 ajoute la permission.
+   Erreurs Microsoft expliquées (permission manquante, pays d'utilisation, stock épuisé).
+
 ## v1.23.0 — fiche utilisateur détaillée
 
 1. Fiche utilisateur (portée de `/users/<dn>/overview`) : organisation (service, fonction, société, responsable

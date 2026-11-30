@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 pub const GRAPH_CLI_CLIENT_ID: &str = "14d82eec-204b-4c2f-b7e8-296a70dab67e";
 /// Application Microsoft Graph (ressource des permissions).
 pub const GRAPH_RESOURCE_APP_ID: &str = "00000003-0000-0000-c000-000000000000";
-/// Permissions d'application accordées : lecture seule, rien d'autre.
-pub const REQUIRED_ROLES: [&str; 2] = ["Organization.Read.All", "User.Read.All"];
+/// Permissions d'application accordées : lecture de l'organisation et des comptes, et attribution des licences
+/// (`LicenseAssignment.ReadWrite.All` ne permet que de modifier les licences, pas les comptes eux-mêmes).
+pub const REQUIRED_ROLES: [&str; 3] = ["Organization.Read.All", "User.Read.All", "LicenseAssignment.ReadWrite.All"];
 /// Droits délégués demandés à l'administrateur, le temps de créer l'application.
 const DELEGATED_SCOPES: &str = "https://graph.microsoft.com/Application.ReadWrite.All \
 https://graph.microsoft.com/AppRoleAssignment.ReadWrite.All https://graph.microsoft.com/Organization.Read.All";
@@ -168,7 +169,7 @@ impl Connector {
             None => {
                 let a = self.post(token, "Création de l'application", "/applications", json!({
                     "displayName": app_name, "signInAudience": "AzureADMyOrg",
-                    "notes": "Lecture seule pour AD Web (licences, comptes, organisation). Créée par l'assistant de connexion.",
+                    "notes": "AD Web : lecture des comptes et de l'organisation, attribution des licences. Créée par l'assistant de connexion.",
                     "requiredResourceAccess": access })).await?;
                 (a.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
                  a.get("appId").and_then(Value::as_str).unwrap_or_default().to_string())
@@ -235,12 +236,14 @@ mod tests {
         let sp = json!({"id":"g","appRoles":[
             {"value":"User.Read.All","id":"df021288-bdef-4463-88db-98f22de89214"},
             {"value":"Organization.Read.All","id":"498476ce-e0fe-48b0-b801-37ba7e2685c6"},
+            {"value":"LicenseAssignment.ReadWrite.All","id":"5facf0c1-8979-4e95-abcf-ff3d079771c0"},
             {"value":"User.ReadWrite.All","id":"x"}]});
         let ids = role_ids(&sp).unwrap();
-        assert_eq!(ids, vec!["498476ce-e0fe-48b0-b801-37ba7e2685c6".to_string(), "df021288-bdef-4463-88db-98f22de89214".to_string()]);
+        assert_eq!(ids, vec!["498476ce-e0fe-48b0-b801-37ba7e2685c6".to_string(), "df021288-bdef-4463-88db-98f22de89214".to_string(),
+                             "5facf0c1-8979-4e95-abcf-ff3d079771c0".to_string()]);
         let access = required_resource_access(&ids);
-        assert_eq!(access[0]["resourceAccess"].as_array().unwrap().len(), 2);
-        assert!(access.to_string().contains("\"Role\"") && !access.to_string().contains("ReadWrite"));
+        assert_eq!(access[0]["resourceAccess"].as_array().unwrap().len(), 3);
+        assert!(access.to_string().contains("\"Role\"") && !access.to_string().contains("\"x\""), "jamais User.ReadWrite.All");
         assert!(role_ids(&json!({"appRoles":[]})).is_err());
     }
 

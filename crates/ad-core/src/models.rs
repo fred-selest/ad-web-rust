@@ -319,15 +319,17 @@ pub enum Permission {
     ManageGpo,
     /// Corrections proposées par l'audit de sécurité : Admin.
     FixSecurity,
+    /// Ajout et retrait de licences Microsoft 365 depuis la fiche d'un compte : Operator.
+    ManageLicenses,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 19] = [
+    pub const ALL: [Permission; 20] = [
         Permission::DirectoryRead, Permission::DirectoryWrite, Permission::ApiRead, Permission::DomainShares,
         Permission::ViewAudit, Permission::ViewSecurity, Permission::ViewM365, Permission::ViewReports,
         Permission::ApiDeleted, Permission::ApiShares, Permission::ViewLaps, Permission::ViewBitlocker,
         Permission::DirectoryDelete, Permission::ManageOu, Permission::ViewHistory, Permission::RevertChanges,
-        Permission::ManageUpdates, Permission::ManageGpo, Permission::FixSecurity,
+        Permission::ManageUpdates, Permission::ManageGpo, Permission::FixSecurity, Permission::ManageLicenses,
     ];
 
     /// Libellé affiché dans la matrice des droits.
@@ -352,13 +354,14 @@ impl Permission {
             Permission::ManageUpdates => "Mettre à jour AD Web, régler les rôles",
             Permission::ManageGpo => "Gérer et sauvegarder les GPO",
             Permission::FixSecurity => "Corrections de l'audit de sécurité",
+            Permission::ManageLicenses => "Attribuer et retirer les licences Microsoft 365",
         }
     }
 
     pub fn min_role(self) -> Role {
         match self {
             Permission::DirectoryRead => Role::ReadOnly,
-            Permission::DirectoryWrite | Permission::ApiRead | Permission::DomainShares => Role::Operator,
+            Permission::DirectoryWrite | Permission::ApiRead | Permission::DomainShares | Permission::ManageLicenses => Role::Operator,
             Permission::ViewAudit | Permission::ViewSecurity | Permission::ViewM365
             | Permission::ViewReports | Permission::ApiDeleted | Permission::ApiShares
             | Permission::ViewLaps | Permission::ViewBitlocker | Permission::DirectoryDelete | Permission::ManageOu

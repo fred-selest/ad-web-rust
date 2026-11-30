@@ -434,7 +434,42 @@ pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_
 }
 
 pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str) -> String {
-    user_detail_full(csrf, u, plan, can_write, can_delete, favorite, ous, base_dn, None)
+    user_detail_full(csrf, u, plan, can_write, can_delete, favorite, ous, base_dn, None, None)
+}
+
+/// Licences Microsoft 365 d'un compte, pour la fiche utilisateur.
+pub enum LicenseView {
+    Error(String),
+    NotFound(String),
+    Found { user: ad_core::m365::CloudUser, skus: Vec<ad_core::m365::Sku> },
+}
+
+/// Carte « Licences Microsoft 365 » : licences du compte (retrait avec confirmation) et ajout d'une licence disponible.
+fn license_card(csrf:&str, dn:&str, view:&LicenseView) -> String {
+    let body = match view {
+        LicenseView::Error(m) => format!("<p class=\"muted\">Lecture impossible : {}</p>", e(m)),
+        LicenseView::NotFound(upn) => format!("<p>Aucun compte Microsoft 365 pour <strong>{}</strong>.</p><p class=\"hint\">Le compte n'est peut-être pas encore synchronisé (Entra Connect, jusqu'à 30 min), ou son identifiant diffère dans Microsoft 365.</p>", e(upn)),
+        LicenseView::Found { user, skus } => {
+            let form = |action: &str, sku: &str, label: &str, danger: bool| format!(
+                r#"<form method="post" action="/users/license" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}"><input type="hidden" name="action" value="{a}"><input type="hidden" name="sku" value="{s}">{cf}<button class="{cls}">{l}</button></form>"#,
+                c=e(csrf), dn=e(dn), a=action, s=e(sku), l=e(label), cls=if danger { "danger" } else { "btn" },
+                cf=if danger { "<label><input type=\"checkbox\" name=\"confirm\" value=\"1\" required> confirmer</label>" } else { "" });
+            let name_of = |id: &str| skus.iter().find(|s| s.id.eq_ignore_ascii_case(id)).map(|s| s.label()).unwrap_or_else(|| id.to_string());
+            let current: String = if user.licenses.is_empty() { "<p class=\"muted\">Aucune licence attribuée.</p>".to_string() } else {
+                format!("<ul class=\"plain\">{}</ul>", user.licenses.iter().map(|id| format!("<li><strong>{}</strong> {}</li>", e(&name_of(id)), form("remove", id, "Retirer", true))).collect::<String>()) };
+            let options: String = skus.iter().filter(|s| !user.licenses.iter().any(|l| l.eq_ignore_ascii_case(&s.id))).map(|s| {
+                let avail = s.available();
+                format!("<option value=\"{}\"{}>{} — {}</option>", e(&s.id), if avail <= 0 { " disabled" } else { "" }, e(&s.label()),
+                    if avail <= 0 { "aucune disponible".to_string() } else { format!("{avail} disponible(s) sur {}", s.purchased) })
+            }).collect();
+            let add = if options.is_empty() { String::new() } else {
+                format!(r#"<form method="post" action="/users/license"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}"><input type="hidden" name="action" value="add"><label>Ajouter une licence<select name="sku" required><option value="">— Choisir —</option>{options}</select></label><button>Attribuer</button></form>"#, c=e(csrf), dn=e(dn)) };
+            let warn = if user.usage_location.is_empty() { "<p class=\"hint\"><span class=\"badge warn\">pays d'utilisation absent</span> Microsoft refusera l'attribution tant que le pays n'est pas défini (attribut « c » dans l'AD, ex. FR).</p>" } else { "" };
+            let state = if user.account_enabled { "" } else { " <span class=\"badge off\">connexion bloquée</span>" };
+            format!("<p>Compte <strong>{}</strong>{state}</p>{current}{add}{warn}", e(&user.upn))
+        }
+    };
+    format!(r#"<div class="card" id="licences"><h2>Licences Microsoft 365</h2>{body}<p class="muted">Chaque modification est journalisée. L'effet dans Microsoft 365 (boîte mail, applications) peut prendre quelques minutes.</p></div>"#)
 }
 
 /// Jours avant une date RFC 3339 (négatif si passée).
@@ -485,7 +520,7 @@ fn profile_cards(p:&ad_core::models::UserProfile, password_never_expires:bool) -
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn user_detail_full(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str, profile:Option<&ad_core::models::UserProfile>) -> String {
+pub fn user_detail_full(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str, profile:Option<&ad_core::models::UserProfile>, licenses:Option<&LicenseView>) -> String {
     let steps: String = plan.iter().map(|s| format!("<li>{}</li>", e(s))).collect();
     let toggle = if u.enabled {
         format!(r#"<div class="card"><h2>Désactiver le compte</h2><p class="hint">La personne ne peut plus se connecter ; rien n'est supprimé et le compte se réactive à tout moment.</p><form method="post" action="/users/disable">
@@ -555,7 +590,7 @@ pub fn user_detail_full(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
         pne=if u.password_never_expires {"<span class=\"badge warn\">n'expire jamais</span>"} else {"expire selon la stratégie du domaine"},
         last=e(&u.last_logon.as_deref().map(fmt_date).unwrap_or_else(|| "jamais".into())),
         grp=group_tags(&u.groups, usize::MAX),
-        actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite), dnu=urlencode(&u.dn), prof=profile.map(|p| profile_cards(p, u.password_never_expires)).unwrap_or_default());
+        actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite), dnu=urlencode(&u.dn), prof=format!("{}{}", profile.map(|p| profile_cards(p, u.password_never_expires)).unwrap_or_default(), licenses.map(|l| license_card(csrf, &u.dn, l)).unwrap_or_default()));
     layout_at("/users", "Fiche utilisateur", csrf, &body)
 }
 
@@ -1069,7 +1104,7 @@ pub fn m365_connection_card(csrf: &str, v: &M365View) -> String {
             return format!(r#"{outcome}<div class="card"><h2>Microsoft 365 non connecté</h2><p>Un administrateur d'AD Web (rôle Admin) peut connecter le tenant Microsoft 365 depuis cette page.</p></div>"#);
         }
         return format!(r#"{outcome}<div class="card"><h2>Connecter Microsoft 365</h2>
-<p>AD Web affiche alors les licences, les boîtes partagées, l'état de la synchronisation et les écarts de comptes entre l'annuaire et Microsoft 365. Accès en <strong>lecture seule</strong>.</p>
+<p>AD Web affiche alors les licences, les boîtes partagées, l'état de la synchronisation et les écarts de comptes entre l'annuaire et Microsoft 365, et permet d'<strong>attribuer ou retirer les licences</strong> depuis la fiche de chaque utilisateur. Aucun autre droit d'écriture sur Microsoft 365.</p>
 <p>{start}</p>
 <p class="hint">Un code s'affiche : le saisir sur la page Microsoft avec un compte <strong>Administrateur général</strong> du tenant (une seule fois). AD Web crée ensuite l'application « {app} » limitée aux permissions <code>Organization.Read.All</code> et <code>User.Read.All</code>, et génère son secret. Le mot de passe Microsoft n'est jamais saisi ni conservé ici.</p>
 {manual}</div>"#, app = e(&v.app_name), manual = m365_manual_form(csrf));
@@ -1095,7 +1130,9 @@ pub fn m365_connection_card(csrf: &str, v: &M365View) -> String {
 <p class="hint">AD Web oublie les identifiants. L'application reste dans Entra ID : la supprimer là-bas pour révoquer l'accès.</p>
 <label><input type="checkbox" name="confirm" value="1" required> confirmer</label> <button type="submit" class="danger">Déconnecter Microsoft 365</button></form></details>"#, c = e(csrf)) };
         let replace = if c.source == "environnement" { format!("<p>{start}</p>{}", m365_manual_form(csrf)) } else { String::new() };
-        format!("<p>{} {}</p>{}{}", m365_action(csrf, "test", "Tester la connexion", ""), renew, replace, disconnect)
+        let lic = if c.source == "environnement" { "<p class=\"hint\">Attribution des licences depuis les fiches : ajoutez la permission d'application <code>LicenseAssignment.ReadWrite.All</code> (consentement administrateur) à l'application déclarée dans M365_CLIENT_ID.</p>" }
+            else { "<p class=\"hint\">Attribution des licences depuis les fiches utilisateur : si la connexion date d'avant la v1.24.0, cliquez « Renouveler le secret » pour ajouter la permission <code>LicenseAssignment.ReadWrite.All</code> (compte Administrateur général).</p>" };
+        format!("<p>{} {}</p>{lic}{}{}", m365_action(csrf, "test", "Tester la connexion", ""), renew, replace, disconnect)
     };
     format!(r#"{outcome}<div class="card"><div class="card-header"><h2 class="card-title">Connexion</h2><span class="badge ok">Connecté</span></div>
 <dl class="props"><dt>Tenant</dt><dd><code>{tenant}</code></dd><dt>Application</dt><dd>{app}</dd><dt>Configurée par</dt><dd>{source}</dd>{when}<dt>Secret</dt><dd>{expiry}</dd></dl>{actions}</div>"#,
@@ -1124,7 +1161,7 @@ pub fn m365_flow_page(csrf: &str, stage: &crate::m365_setup::Stage, can_manage: 
 <li>Ouvrir <a href="{u}" target="_blank" rel="noopener noreferrer"><strong>{u}</strong></a></li>
 <li>Saisir le code <strong class="code" style="font-size:1.6em;letter-spacing:.12em;font-family:monospace">{code}</strong></li>
 <li>Se connecter avec un compte <strong>Administrateur général</strong> du tenant et accepter les autorisations demandées.</li></ol>
-<p class="hint">Les droits demandés servent uniquement à créer l'application AD Web en lecture seule ; ils ne sont pas conservés. Le code expire au bout de 15 minutes.</p></div>"#,
+<p class="hint">Les droits demandés servent uniquement à créer l'application AD Web (lecture, et attribution des licences) ; ils ne sont pas conservés. Le code expire au bout de 15 minutes.</p></div>"#,
             u = e(uri), code = e(user_code)),
         Stage::Working(step) => format!("<div class=\"card\"><p>{} en cours…</p></div>", e(step)),
         _ => String::new(),
