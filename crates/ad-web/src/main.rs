@@ -8,6 +8,7 @@ mod certs;
 mod sites;
 mod ports;
 mod m365_setup;
+mod logbuf;
 
 use ad_core::{audit::AuditLog, config::Config, directory::Directory, ldap_dir::LdapDirectory,
               login_guard::LoginGuard, m365::M365Client, mock_dir::MockDirectory, offboarding::OffboardStore,
@@ -184,10 +185,14 @@ async fn main() -> anyhow::Result<()> {
         Some("self-test") => return updater::self_test_command(),
         _ => {}
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "info".into()))
-        .init();
+    {
+        use tracing_subscriber::prelude::*;
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+            .with(tracing_subscriber::fmt::layer())
+            .with(logbuf::CaptureLayer)
+            .init();
+    }
 
     let config = Arc::new(Config::from_env()?);
     std::fs::create_dir_all(&config.data_dir)?;

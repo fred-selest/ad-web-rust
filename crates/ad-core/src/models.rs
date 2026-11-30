@@ -312,6 +312,39 @@ pub enum Permission {
 }
 
 impl Permission {
+    pub const ALL: [Permission; 19] = [
+        Permission::DirectoryRead, Permission::DirectoryWrite, Permission::ApiRead, Permission::DomainShares,
+        Permission::ViewAudit, Permission::ViewSecurity, Permission::ViewM365, Permission::ViewReports,
+        Permission::ApiDeleted, Permission::ApiShares, Permission::ViewLaps, Permission::ViewBitlocker,
+        Permission::DirectoryDelete, Permission::ManageOu, Permission::ViewHistory, Permission::RevertChanges,
+        Permission::ManageUpdates, Permission::ManageGpo, Permission::FixSecurity,
+    ];
+
+    /// Libellé affiché dans la matrice des droits.
+    pub fn label(self) -> &'static str {
+        match self {
+            Permission::DirectoryRead => "Consulter l'annuaire (comptes, groupes, ordinateurs, OU, GPO, corbeille)",
+            Permission::DirectoryWrite => "Gérer les comptes (créer, modifier, désactiver, déverrouiller, mot de passe, départ)",
+            Permission::ApiRead => "API JSON de lecture",
+            Permission::DomainShares => "Partages publiés dans l'annuaire",
+            Permission::ViewAudit => "Journal d'audit",
+            Permission::ViewSecurity => "Sécurité, diagnostic, journal du service",
+            Permission::ViewM365 => "Microsoft 365",
+            Permission::ViewReports => "Exports et audit des mots de passe",
+            Permission::ApiDeleted => "API : objets supprimés",
+            Permission::ApiShares => "API : partages du serveur",
+            Permission::ViewLaps => "Mots de passe LAPS",
+            Permission::ViewBitlocker => "Clés BitLocker",
+            Permission::DirectoryDelete => "Supprimer des objets",
+            Permission::ManageOu => "Créer et supprimer des OU",
+            Permission::ViewHistory => "Journal des changements",
+            Permission::RevertChanges => "Annuler un changement",
+            Permission::ManageUpdates => "Mettre à jour AD Web, régler les rôles",
+            Permission::ManageGpo => "Gérer et sauvegarder les GPO",
+            Permission::FixSecurity => "Corrections de l'audit de sécurité",
+        }
+    }
+
     pub fn min_role(self) -> Role {
         match self {
             Permission::DirectoryRead => Role::ReadOnly,

@@ -49,6 +49,7 @@ const NAV_GROUPS: &[(&str, &[(&str, &str, &str, u8)])] = &[
     ("Comptes", &[
         ("/verrouilles", "Comptes verrouillés", "🔒", 0), ("/corbeille", "Corbeille AD", "🗑️", 0),
         ("/users/offboard/reports", "Départs", "🚪", 1), ("/laps", "LAPS", "🔑", 2), ("/bitlocker", "BitLocker", "🔐", 2),
+        ("/tools/password", "Générateur de mots de passe", "🎲", 0),
     ]),
     ("Partages & M365", &[
         ("/partages", "Partages du serveur", "🗂️", 0), ("/partages/domaine", "Partages publiés", "🗄️", 1), ("/m365", "Microsoft 365", "☁️", 2),
@@ -59,7 +60,7 @@ const NAV_GROUPS: &[(&str, &[(&str, &str, &str, u8)])] = &[
         ("/audit", "Journal d'audit", "📒", 2), ("/rapports", "Exports", "📤", 2),
     ]),
     ("Administration", &[
-        ("/domains", "Domaines", "🌐", 0), ("/diagnostic", "Diagnostic", "🩺", 2), ("/update", "Mise à jour", "⬆️", 2),
+        ("/domains", "Domaines", "🌐", 0), ("/diagnostic", "Diagnostic", "🩺", 2), ("/logs", "Journal du service", "🧾", 2), ("/settings/roles", "Rôles et droits", "🎚️", 2), ("/update", "Mise à jour", "⬆️", 2),
         ("/setup/https", "Configuration HTTPS", "🔏", 2), ("/certificats", "Certificats", "📜", 2),
         ("/sites", "Sites locaux", "🔀", 2),
     ]),
@@ -644,6 +645,78 @@ pub fn diagnostic_page(csrf:&str, checks:&[crate::diagnostic::Check]) -> String 
     layout_at("/diagnostic", "Diagnostic", csrf, &format!("{summary}{cards}<p class=\"muted\">Lecture seule ; aucun secret n'est affiché. <a href=\"/diagnostic\">Relancer</a></p>"))
 }
 
+/// Journal du service : derniers messages en mémoire (`level` = `error`, `warn` ou `info`).
+pub fn logs_page(csrf:&str, lines:&[crate::logbuf::LogLine], level:&str, counts:(usize, usize)) -> String {
+    use tracing::Level;
+    let tab = |v: &str, label: &str| format!("<a class=\"chip{}\" href=\"/logs?level={v}\">{label}</a>", if v == level { " active" } else { "" });
+    let rows: String = lines.iter().map(|l| {
+        let (cls, txt) = match l.level { Level::ERROR => ("bad", "erreur"), Level::WARN => ("warn", "attention"), _ => ("off", "info") };
+        format!(r#"<tr><td data-label="Date">{when}</td><td data-label="Niveau"><span class="badge {cls}">{txt}</span></td><td data-label="Message">{m}<div class="sub">{t}</div></td></tr>"#,
+            when=e(&fmt_when(Some(&l.time))), m=e(&l.message), t=e(&l.target))
+    }).collect();
+    let table = if lines.is_empty() { "<div class=\"empty-state\"><p>Aucun message à ce niveau depuis le démarrage du service.</p></div>".to_string() } else {
+        format!(r#"<div class="table-wrap"><table><thead><tr><th scope="col">Date</th><th scope="col">Niveau</th><th scope="col">Message</th></tr></thead><tbody>{rows}</tbody></table></div>"#) };
+    layout_at("/logs", "Journal du service", csrf, &format!(r#"{intro}<p>{a} {b} {c}</p>
+<div class="card"><div class="card-header"><h2 class="card-title">{n} message(s)</h2><span class="muted">{err} erreur(s) · {warn} avertissement(s) depuis le démarrage</span></div>{table}</div>
+<p class="muted">Conservés en mémoire ({cap} derniers messages), effacés au redémarrage du service. Le journal complet reste dans le dossier de journaux du service Windows (WinSW). Les actions des utilisateurs sont dans le <a href="/audit">journal d'audit</a>.</p>"#,
+        intro=intro("Les derniers messages techniques du service AD Web : erreurs de connexion à l'annuaire, échecs de mise à jour, problèmes de certificat…"),
+        a=tab("error", "Erreurs"), b=tab("warn", "Erreurs et avertissements"), c=tab("info", "Tout"),
+        n=lines.len(), err=counts.0, warn=counts.1, cap=crate::logbuf::CAPACITY, table=table))
+}
+
+/// Outils de mot de passe : génération et test de robustesse (le mot de passe testé n'est jamais réaffiché).
+pub fn password_tools_page(csrf:&str, generated:&[String], len:usize, result:Option<&ad_core::password_strength::Assessment>, policy:Option<&ad_core::models::PasswordPolicy>) -> String {
+    let lens: String = [12usize, 16, 20, 24, 32].iter().map(|l| format!("<option value=\"{l}\"{}>{l} caractères</option>", if *l == len { " selected" } else { "" })).collect();
+    let list: String = generated.iter().map(|p| format!("<li><code class=\"secret\">{}</code></li>", e(p))).collect();
+    let policy_txt = match policy {
+        Some(p) => format!("Stratégie du domaine : <strong>{} caractères</strong> au moins{}.", p.min_length, if p.complexity { ", 3 types de caractères (complexité)" } else { ", sans exigence de complexité" }),
+        None => "Stratégie du domaine non lue : seule la robustesse est évaluée.".to_string(),
+    };
+    let verdict = match result {
+        None => String::new(),
+        Some(a) => {
+            let cls = match a.score { 0 | 1 => "bad", 2 => "warn", _ => "ok" };
+            let types = ["minuscules", "majuscules", "chiffres", "symboles"].iter().zip(a.classes).map(|(n, on)| format!("<span class=\"badge {}\">{n}</span>", if on { "ok" } else { "off" })).collect::<Vec<_>>().join(" ");
+            let issues: String = if a.issues.is_empty() { "<p>Aucun point faible détecté.</p>".to_string() } else {
+                format!("<ul>{}</ul>", a.issues.iter().map(|i| format!("<li>{}</li>", e(i))).collect::<String>()) };
+            let pol = match a.policy_ok { Some(true) => "<span class=\"badge ok\">conforme à la stratégie du domaine</span>", Some(false) => "<span class=\"badge bad\">non conforme à la stratégie du domaine</span>", None => "" };
+            format!(r#"<div class="card" id="resultat"><div class="card-header"><h2 class="card-title">Résultat : {label}</h2><span class="badge {cls}">{score}/4</span></div>
+<progress max="4" value="{score}" aria-label="Robustesse">{score}/4</progress>
+<p>{len} caractères · {types} · environ {bits} bits {pol}</p>{issues}</div>"#,
+                label=e(a.label()), cls=cls, score=a.score, len=a.length, types=types, bits=a.entropy_bits, pol=pol, issues=issues)
+        }
+    };
+    layout_at("/tools/password", "Générateur de mots de passe", csrf, &format!(r#"{intro}<div class="grid">
+<div class="card"><h2>Générer</h2><form method="get" action="/tools/password"><label>Longueur<select name="len">{lens}</select></label><button>Générer 5 mots de passe</button></form>
+{gen}<p class="hint">Sans caractères ambigus (0/O, 1/l/I). Générés pour vous seul, jamais enregistrés.</p></div>
+<div class="card"><h2>Tester un mot de passe</h2><form method="post" action="/tools/password#resultat"><input type="hidden" name="csrf_token" value="{c}">
+<label>Mot de passe<input name="password" type="password" autocomplete="off" required maxlength="256"></label><button>Tester</button></form>
+<p class="hint">{policy_txt} Le mot de passe testé n'est ni enregistré, ni journalisé, ni réaffiché.</p></div></div>{verdict}"#,
+        intro=intro("Créez un mot de passe solide à communiquer à un utilisateur, ou vérifiez qu'un mot de passe respecte la stratégie du domaine."),
+        lens=lens, gen=if list.is_empty() { String::new() } else { format!("<ol>{list}</ol>") }, c=e(csrf), policy_txt=policy_txt, verdict=verdict))
+}
+
+/// Rôles : groupes AD ajoutés aux rôles Opérateur et Admin, et matrice des droits par rôle.
+pub fn roles_page(csrf:&str, map:&ad_core::role_map::RoleMap, error:Option<&str>) -> String {
+    use ad_core::models::{Permission, Role};
+    let yes = "<span class=\"badge ok\">oui</span>"; let no = "<span class=\"badge off\">non</span>";
+    let rows: String = Permission::ALL.iter().map(|p| format!(
+        "<tr><td data-label=\"Droit\">{}</td><td data-label=\"Lecture seule\">{}</td><td data-label=\"Opérateur\">{}</td><td data-label=\"Admin\">{}</td></tr>",
+        e(p.label()), if Role::ReadOnly.allows(*p) { yes } else { no }, if Role::Operator.allows(*p) { yes } else { no }, if Role::Admin.allows(*p) { yes } else { no })).collect();
+    let err = error.map(|m| format!("<p class=\"alert\" role=\"alert\">Réglage enregistré illisible ({}) : seuls les groupes intégrés donnent des droits. Enregistrer remplace le fichier.</p>", e(m))).unwrap_or_default();
+    layout_at("/settings/roles", "Rôles et droits", csrf, &format!(r#"{intro}{err}
+<form method="post" action="/settings/roles" class="card"><input type="hidden" name="csrf_token" value="{c}"><h2>Groupes qui donnent un rôle</h2>
+<div class="form-grid"><label>Rôle Opérateur<textarea name="operator" rows="6" placeholder="Un groupe par ligne, ex. :&#10;Support informatique">{op}</textarea><span class="hint">Gestion courante des comptes : création, mot de passe, déverrouillage, départ.</span></label>
+<label>Rôle Admin<textarea name="admin" rows="6" placeholder="Un groupe par ligne">{ad}</textarea><span class="hint">Tous les droits, y compris suppressions, GPO, LAPS, BitLocker et mise à jour.</span></label></div>
+<p class="hint">Nom exact du groupe (CN), un par ligne, {max} au plus par rôle. L'appartenance doit être <strong>directe</strong> (les groupes imbriqués ne sont pas suivis). S'applique aux connexions suivantes : une session déjà ouverte garde son rôle jusqu'à la déconnexion.</p>
+<button>Enregistrer</button></form>
+<div class="card"><h2>Groupes intégrés (toujours actifs)</h2><p><strong>Admin</strong> : Admins du domaine / Domain Admins, Administrateurs de l'entreprise / Enterprise Admins, Administrateurs du schéma / Schema Admins, Administrateurs / Administrators.<br><strong>Opérateur</strong> : Server Operators / Operateurs serveur, IT Support, Helpdesk.<br>Tout autre compte : <strong>lecture seule</strong>.</p>
+<p class="muted">Les groupes ajoutés ici ne retirent jamais de droit : le rôle retenu est le plus élevé.</p></div>
+<div class="card"><h2>Ce que permet chaque rôle</h2><div class="table-wrap"><table><thead><tr><th scope="col">Droit</th><th scope="col">Lecture seule</th><th scope="col">Opérateur</th><th scope="col">Admin</th></tr></thead><tbody>{rows}</tbody></table></div></div>"#,
+        intro=intro("Choisissez quels groupes Active Directory donnent accès aux actions d'AD Web, sans mettre vos techniciens dans « Admins du domaine »."),
+        err=err, c=e(csrf), op=e(&map.operator.join("\n")), ad=e(&map.admin.join("\n")), max=ad_core::role_map::MAX_GROUPS, rows=rows))
+}
+
 /// Carte de suppression (Admin) : confirmation explicite par case à cocher, sans JavaScript.
 fn delete_card(csrf:&str, action:&str, dn:&str, title:&str, note:&str) -> String {
     format!(r#"<div class="card"><h2>{t}</h2><p class="muted">{n}</p><form method="post" action="{a}">
@@ -1131,7 +1204,8 @@ pub fn gpo_backups_page(csrf:&str, list:&[ad_core::gpo_backup::BackupInfo], sysv
         Some(p) => format!("dossier SYSVOL local <code>{}</code>", e(&p.display().to_string())),
         None => "chemin réseau SYSVOL de chaque stratégie (<code>\\\\domaine\\SysVol\\…</code>)".to_string(),
     };
-    layout_at("/gpo", "Sauvegardes des GPO", csrf, &format!(r#"{intro}<div class="card"><div class="card-header"><h2 class="card-title">{n} sauvegarde(s)</h2></div>{table}</div>
+    layout_at("/gpo", "Sauvegardes des GPO", csrf, &format!(r#"{intro}<form method="post" action="/gpo/backup-all" class="card"><input type="hidden" name="csrf_token" value="{c}"><p class="hint">Avant une intervention importante (migration, nettoyage), sauvegardez toutes les stratégies d'un coup.</p><button>Sauvegarder toutes les stratégies</button></form>
+<div class="card"><div class="card-header"><h2 class="card-title">{n} sauvegarde(s)</h2></div>{table}</div>
 <div class="card"><h2>Restaurer une stratégie</h2><ol>
 <li>Dans le dossier de données d'AD Web, ouvrez <code>gpo-backups\&lt;dossier&gt;\sysvol</code>.</li>
 <li>Recopiez son contenu dans <code>\\&lt;domaine&gt;\SysVol\&lt;domaine&gt;\Policies\{{GUID}}</code> (le GUID est dans <code>gpo.json</code>).</li>
@@ -1140,7 +1214,15 @@ pub fn gpo_backups_page(csrf:&str, list:&[ad_core::gpo_backup::BackupInfo], sysv
 <p class="muted">Source : {source}. Les liens et l'état de la stratégie au moment de la sauvegarde sont conservés dans <code>gpo.json</code>.</p>
 <p><a href="/gpo">← Retour aux stratégies</a></p>"#,
         intro=intro("Copie des paramètres d'une stratégie de groupe (dossier SYSVOL) avant une modification risquée, pour pouvoir revenir en arrière."),
-        n=list.len(), table=table, source=source))
+        n=list.len(), table=table, source=source, c=e(csrf)))
+}
+
+/// Résultat d'une sauvegarde de toutes les GPO avec au moins un échec.
+pub fn gpo_backup_all_page(csrf:&str, summary:&str, failures:&[(String, String)]) -> String {
+    let li: String = failures.iter().map(|(n, r)| format!("<li><strong>{}</strong> : {}</li>", e(n), e(r))).collect();
+    layout_at("/gpo", "Sauvegarde incomplète", csrf, &format!(r#"<div class="card"><p class="alert" role="status">{s}.</p><ul>{li}</ul>
+<p class="muted">Les autres stratégies sont sauvegardées. Cause fréquente : dossier SYSVOL illisible par le compte du service (voir <a href="/diagnostic">Diagnostic</a>).</p></div>
+<p><a href="/gpo/backups">Voir les sauvegardes</a></p>"#, s=e(summary)))
 }
 
 /// Stratégies résultantes d'un objet (calcul à partir des liens du domaine et des OU parentes).

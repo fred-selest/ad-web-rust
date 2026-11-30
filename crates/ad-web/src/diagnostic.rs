@@ -70,6 +70,9 @@ pub async fn collect(st: &AppState, ctx: &AuthContext) -> Vec<Check> {
     out.push(check("Service", "Annuaire", if cfg.mock { Warn } else { Good },
         if cfg.mock { "backend de DÉMONSTRATION (AD_MOCK) : aucune donnée réelle".to_string() } else { "Active Directory (LDAP)".into() }));
     out.push(check("Service", "Sessions ouvertes", Info, st.sessions.count().to_string()));
+    let (errors, warnings) = crate::logbuf::global().counts();
+    out.push(check("Service", "Journal du service", if errors > 0 { Warn } else { Good },
+        format!("{errors} erreur(s), {warnings} avertissement(s) depuis le démarrage (page Journal du service)")));
 
     // ---- Annuaire (connexion de la session courante)
     let tls = if ctx.ssl { "LDAPS" } else if ctx.start_tls { "StartTLS" } else { "en clair" };

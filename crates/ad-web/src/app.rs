@@ -639,6 +639,8 @@ fn success_message(event: &str) -> Option<&'static str> {
         "gpo_inheritance" => "Héritage des stratégies modifié.",
         "gpo_backup" => "Sauvegarde de la stratégie enregistrée.",
         "gpo_backup_delete" => "Sauvegarde supprimée.",
+        "gpo_backup_all" => "Toutes les stratégies ont été sauvegardées.",
+        "roles_save" => "Groupes des rôles enregistrés : ils s'appliquent aux prochaines connexions.",
         "history_revert" => "Changement annulé.",
         "restore_deleted" => "Objet restauré depuis la corbeille.",
         "laps_configure" => "Configuration LAPS appliquée.",
@@ -944,6 +946,9 @@ pub fn router(state: AppState) -> Router {
         .route("/history/revert", post(history_revert))
         .route("/update", get(update_page))
         .route("/diagnostic", get(diagnostic_page))
+        .route("/logs", get(logs_page))
+        .route("/settings/roles", get(roles_page).post(roles_save))
+        .route("/tools/password", get(password_tools).post(password_check))
         .route("/security/fix", post(security_fix))
         .route("/theme", post(theme_set))
         .route("/reports/accounts", get(account_reports))
@@ -957,6 +962,7 @@ pub fn router(state: AppState) -> Router {
         .route("/gpo/backups", get(gpo_backups))
         .route("/gpo/backup", post(gpo_backup))
         .route("/gpo/backups/delete", post(gpo_backup_delete))
+        .route("/gpo/backup-all", post(gpo_backup_all))
         .route("/gpo/link", post(gpo_link))
         .route("/gpo/status", post(gpo_status))
         .route("/gpo/inheritance", post(gpo_inheritance))
@@ -1074,7 +1080,7 @@ async fn login_post_inner(st: &AppState, peer: SocketAddr, headers: &header::Hea
     let password = f.password.clone();
     let dir = st.directory.clone();
     let ctx = match run_blocking(move || dir.authenticate(&target.server, target.port, target.ssl, target.starttls, &target.base_dn, &username, &password)).await {
-        Ok(ctx) => ctx,
+        Ok(ctx) => apply_role_map(&st, ctx),
         Err(e) => {
             st.login_guard.record_failure(&ip, &f.username);
             audit_net(&st, "login_failed", &f.username, "", "authentification refusée", Some(&ip), Some(false));
@@ -1778,7 +1784,7 @@ async fn domain_connect(State(st): State<AppState>, headers: header::HeaderMap,
     let user=f.username.clone(); let pwd=f.password.clone();
     let dir=st.directory.clone();
     let ctx = match run_blocking(move || dir.authenticate(&target.server,target.port,target.ssl,target.starttls,&target.base_dn,&user,&pwd)).await {
-        Ok(c)=>c,
+        Ok(c)=>apply_role_map(&st, c),
         Err(e)=>{
             st.login_guard.record_failure(&ip,&f.username);
             audit_net(&st,"login_failed",&f.username,&base_for_log,"authentification refusée (ajout de domaine)",Some(&ip),Some(false));
@@ -2964,6 +2970,50 @@ async fn gpo_backup(State(st): State<AppState>, headers: header::HeaderMap, Form
     }).await {
         Ok(_) => redirect("/gpo/backups"), Err(r) => r,
     }
+}
+
+/// Sauvegarde de toutes les GPO du domaine. Chaque GPO est journalisée ; une erreur n'arrête pas les autres.
+async fn gpo_backup_all(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GpoBackupForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "gpo_backup_all") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "gpo_backup_all", Permission::ManageGpo) { return r; }
+    let (user, domain) = (w.session.username.clone(), w.ctx.domain.clone());
+    if let Err(r) = audit_required(&st, &w.session.csrf, "gpo_backup_all_attempt", &user, &domain, "") { return r; }
+    let (dir, c2, root, sysvol, actor) = (st.directory.clone(), w.ctx.clone(), gpo_backup_root(&st), st.config.sysvol_root.clone(), user.clone());
+    let res = run_blocking(move || {
+        std::fs::create_dir_all(&root)?;
+        let mut out: Vec<(String, std::result::Result<String, String>)> = Vec::new();
+        for g in dir.list_gpos(&c2, 2000)? {
+            let r = (|| {
+                let detail = dir.get_gpo(&c2, &g.guid)?.ok_or_else(|| AdError::NotFound(g.guid.clone()))?;
+                let src = ad_core::gpo_backup::source_dir(&detail, &c2.domain, sysvol.as_deref())?;
+                ad_core::gpo_backup::backup(&root, &src, &detail, &c2.domain, &actor).map(|b| b.id)
+            })();
+            out.push((format!("{} {}", g.name, g.guid), r.map_err(|e| e.to_string())));
+        }
+        Ok(out)
+    }).await;
+    let results = match res {
+        Ok(v) => v,
+        Err(e) => {
+            audit_result(&st, "gpo_backup_all_fail", &user, &domain, &e.to_string());
+            return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e.to_string());
+        }
+    };
+    for (name, r) in &results {
+        match r {
+            Ok(id) => audit_result(&st, "gpo_backup_ok", &user, &domain, &format!("{name} -> {id}")),
+            Err(e) => audit_result(&st, "gpo_backup_fail", &user, &domain, &format!("{name} : {e}")),
+        }
+    }
+    let failed: Vec<&(String, std::result::Result<String, String>)> = results.iter().filter(|(_, r)| r.is_err()).collect();
+    let summary = format!("{} sauvegardée(s), {} en échec", results.len() - failed.len(), failed.len());
+    if failed.is_empty() {
+        audit_result(&st, "gpo_backup_all_ok", &user, &domain, &summary);
+        return redirect("/gpo/backups");
+    }
+    audit_result(&st, "gpo_backup_all_fail", &user, &domain, &summary);
+    let failures: Vec<(String, String)> = failed.iter().map(|(n, r)| (n.clone(), r.as_ref().err().cloned().unwrap_or_default())).collect();
+    html(StatusCode::OK, h::gpo_backup_all_page(&w.session.csrf, &summary, &failures))
 }
 
 async fn gpo_backup_delete(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<GpoBackupForm>) -> Response {
@@ -4251,6 +4301,97 @@ async fn diagnostic_page(State(st): State<AppState>, headers: header::HeaderMap)
     html(StatusCode::OK, h::diagnostic_page(&session.csrf, &checks))
 }
 
+#[derive(Deserialize)]
+pub struct PasswordToolQuery { #[serde(default)] pub len: Option<usize> }
+
+#[derive(Deserialize)]
+pub struct PasswordCheckForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub password: String,
+}
+
+async fn password_policy_quiet(st: &AppState, ctx: &ad_core::models::AuthContext) -> Option<ad_core::models::PasswordPolicy> {
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    run_blocking(move || dir.password_policy(&c2)).await.ok()
+}
+
+/// Générateur de mots de passe (tous rôles) : `?len=` génère 5 mots de passe, jamais enregistrés.
+async fn password_tools(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<PasswordToolQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
+    let len = q.len.unwrap_or(16).clamp(12, 64);
+    let generated: Vec<String> = if q.len.is_some() { (0..5).map(|_| ad_core::security::generate_password(len)).collect() } else { Vec::new() };
+    let policy = password_policy_quiet(&st, &ctx).await;
+    html(StatusCode::OK, h::password_tools_page(&session.csrf, &generated, len, None, policy.as_ref()))
+}
+
+/// Test de robustesse : le mot de passe n'est ni journalisé ni renvoyé dans la page.
+async fn password_check(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<PasswordCheckForm>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = check_csrf(&st, &session.id, &f.csrf_token) { return r; }
+    let ctx = match session.active_context() { Some(c) => c.clone(), None => return redirect("/domains") };
+    if f.password.is_empty() || f.password.len() > 256 { return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "Mot de passe vide ou trop long."); }
+    let policy = password_policy_quiet(&st, &ctx).await;
+    let user = session.username.rsplit(['\\', '/']).next().unwrap_or("").split('@').next().unwrap_or("").to_string();
+    let domain_label = ctx.domain.split('.').next().unwrap_or("").to_string();
+    let a = ad_core::password_strength::assess(&f.password, policy.as_ref(), &[&user, &domain_label]);
+    html(StatusCode::OK, h::password_tools_page(&session.csrf, &[], 16, Some(&a), policy.as_ref()))
+}
+
+/// Rôle effectif à la connexion : groupes intégrés + groupes configurés dans `/settings/roles`.
+/// Un fichier de réglage illisible n'ajoute aucun droit (journalisé en avertissement).
+fn apply_role_map(st: &AppState, mut ctx: ad_core::models::AuthContext) -> ad_core::models::AuthContext {
+    match ad_core::role_map::RoleMap::load(&st.config.data_dir) {
+        Ok(m) => ctx.role = m.effective(ctx.role, &ctx.groups),
+        Err(e) => tracing::warn!(error = %e, "réglage des rôles illisible : rôles intégrés seulement"),
+    }
+    ctx
+}
+
+#[derive(Deserialize)]
+pub struct RolesForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub operator: String,
+    #[serde(default)] pub admin: String,
+}
+
+async fn roles_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = require_perm(&st, &session, Permission::ManageUpdates) { return r; }
+    let (map, error) = match ad_core::role_map::RoleMap::load(&st.config.data_dir) {
+        Ok(m) => (m, None), Err(e) => (Default::default(), Some(e.to_string())) };
+    html(StatusCode::OK, h::roles_page(&session.csrf, &map, error.as_deref()))
+}
+
+/// Enregistre les groupes des rôles (Admin, journalisé avec l'avant/après).
+async fn roles_save(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<RolesForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "roles_save") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "roles_save", Permission::ManageUpdates) { return r; }
+    let new = match (ad_core::role_map::RoleMap::parse_list(&f.operator), ad_core::role_map::RoleMap::parse_list(&f.admin)) {
+        (Ok(operator), Ok(admin)) => ad_core::role_map::RoleMap { operator, admin },
+        (Err(e), _) | (_, Err(e)) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &e.to_string()),
+    };
+    let old = ad_core::role_map::RoleMap::load(&st.config.data_dir).unwrap_or_default();
+    let detail = format!("opérateur [{}] -> [{}] ; admin [{}] -> [{}]", old.operator.join(", "), new.operator.join(", "), old.admin.join(", "), new.admin.join(", "));
+    let data_dir = st.config.data_dir.clone();
+    match audited(&st, &w, "roles_save", &detail, move || new.save(&data_dir)).await {
+        Ok(()) => redirect("/settings/roles"), Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LogsQuery { #[serde(default)] pub level: String }
+
+/// Journal du service en mémoire (Admin).
+async fn logs_page(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<LogsQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = require_perm(&st, &session, Permission::ViewSecurity) { return r; }
+    let (level, min) = match q.level.as_str() {
+        "error" => ("error", tracing::Level::ERROR), "info" => ("info", tracing::Level::INFO), _ => ("warn", tracing::Level::WARN) };
+    let buf = crate::logbuf::global();
+    html(StatusCode::OK, h::logs_page(&session.csrf, &buf.recent(min, crate::logbuf::CAPACITY), level, buf.counts()))
+}
+
 /// Ajoute/retire un favori : propre à l'utilisateur, ouvert à tous les rôles (aucune écriture dans l'annuaire).
 async fn favorite_toggle(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<FavoriteForm>) -> Response {
     let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
@@ -4940,6 +5081,49 @@ mod tests {
             assert!(!body.contains(f), "{f} encore présent");
         }
         assert!(!body.contains("value=\"admin\""), "identifiant pré-rempli");
+    }
+
+    #[tokio::test]
+    async fn role_groups_are_admin_only_audited_and_raise_role_at_next_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(get_body(&app, "/settings/roles", &operator).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/settings/roles", &operator, &[("operator", "Utilisateurs du Domaine")], None).await.status(), StatusCode::FORBIDDEN);
+        let (code, body) = get_body(&app, "/settings/roles", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Ce que permet chaque rôle") && body.contains("Clés BitLocker"));
+        assert_eq!(post(&app, &st, "/settings/roles", &admin, &[("operator", "a*b")], None).await.status(), StatusCode::BAD_REQUEST);
+        // Avant : un compte ordinaire est en lecture seule.
+        let login = || {
+            let token = login_csrf(&st.config.secret_key, NONCE);
+            let body = format!("csrf_token={}&username=utilisateur&password=mdp", h::urlencode(&token));
+            let mut req = HttpRequest::builder().method("POST").uri("/login")
+                .header(header::COOKIE, format!("adweb_login={NONCE}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(Body::from(body)).unwrap();
+            req.extensions_mut().insert(ConnectInfo(PEER.parse::<SocketAddr>().unwrap()));
+            req
+        };
+        let role_after_login = |resp: &Response| {
+            let set = resp.headers().get_all(header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok())
+                .find(|v| v.starts_with("adweb_session=")).unwrap().to_string();
+            let id = set.trim_start_matches("adweb_session=").split(';').next().unwrap().to_string();
+            st.sessions.get(&id).unwrap().active_context().unwrap().role
+        };
+        let before = app.clone().oneshot(login()).await.unwrap();
+        assert_eq!(role_after_login(&before), Role::ReadOnly);
+        assert_eq!(post(&app, &st, "/settings/roles", &admin, &[("operator", "Utilisateurs du Domaine\nSupport"), ("admin", "")], None).await.status(), StatusCode::SEE_OTHER);
+        let after = app.clone().oneshot(login()).await.unwrap();
+        assert_eq!(role_after_login(&after), Role::Operator, "groupe ajouté au rôle Opérateur");
+        let log = std::fs::read_to_string(st.audit.path()).unwrap();
+        assert!(log.contains("roles_save_ok") && log.contains("Utilisateurs du Domaine") && log.contains("roles_save_denied_role"));
+        // Fichier illisible : aucun droit ajouté, page en avertissement.
+        std::fs::write(dir.path().join("roles.json"), "{").unwrap();
+        let broken = app.clone().oneshot(login()).await.unwrap();
+        assert_eq!(role_after_login(&broken), Role::ReadOnly);
+        assert!(get_body(&app, "/settings/roles", &admin).await.1.contains("Réglage enregistré illisible"));
     }
 
     #[tokio::test]
@@ -6171,6 +6355,56 @@ mod tests {
         assert!(ad_core::gpo_backup::list(&dir.path().join("gpo-backups"), "selest.local").is_empty());
         let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
         assert!(log.contains("gpo_backup_ok") && log.contains("gpo_backup_delete_ok") && log.contains("gpo_backup_denied_role"), "{log}");
+        // Tout sauvegarder : la GPO sans dossier SYSVOL échoue sans bloquer l'autre.
+        assert_eq!(post(&app, &st, "/gpo/backup-all", &operator, &[], None).await.status(), StatusCode::FORBIDDEN);
+        let r = post(&app, &st, "/gpo/backup-all", &admin, &[], None).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        assert!(body.contains("Sauvegarde incomplète") && body.contains("1 sauvegardée(s), 1 en échec") && body.contains("Ancienne stratégie"), "{body}");
+        assert_eq!(ad_core::gpo_backup::list(&dir.path().join("gpo-backups"), "selest.local").len(), 1);
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+        assert!(log.contains("gpo_backup_all_fail") && log.contains("gpo_backup_fail"));
+    }
+
+    #[tokio::test]
+    async fn password_tools_generate_and_assess_without_echo_or_logging() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let (code, page0) = get_body(&app, "/tools/password", &reader).await;
+        assert_eq!(code, StatusCode::OK, "ouvert à tous les rôles");
+        assert!(!page0.contains("<code class=\"secret\">"), "rien de généré sans demande");
+        let (_, generated) = get_body(&app, "/tools/password?len=20", &reader).await;
+        assert_eq!(generated.matches("<code class=\"secret\">").count(), 5);
+        let r = post(&app, &st, "/tools/password", &reader, &[("password", "Azerty2024!")], None).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        assert!(body.contains("Résultat : très faible") || body.contains("Résultat : faible"), "{body}");
+        assert!(body.contains("mot de passe très courant") && !body.contains("Azerty2024!"), "jamais réaffiché");
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+        assert!(!log.contains("Azerty2024"), "jamais journalisé");
+        // CSRF exigé.
+        let bad = post(&app, &st, "/tools/password", &reader, &[("password", "x")], Some("faux")).await;
+        assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn service_log_page_is_admin_only_and_filters_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        crate::logbuf::global().push(crate::logbuf::LogLine { time: chrono::Utc::now().to_rfc3339(), level: tracing::Level::WARN,
+            target: "ad_web::test".into(), message: "avertissement <b>logs-route</b>".into() });
+        crate::logbuf::global().push(crate::logbuf::LogLine { time: chrono::Utc::now().to_rfc3339(), level: tracing::Level::INFO,
+            target: "ad_web::test".into(), message: "info-logs-route".into() });
+        assert_eq!(get_body(&app, "/logs", &session_cookie(&st, Role::Operator)).await.0, StatusCode::FORBIDDEN);
+        let admin = session_cookie(&st, Role::Admin);
+        let (code, body) = get_body(&app, "/logs", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("avertissement &lt;b&gt;logs-route&lt;/b&gt;") && !body.contains("info-logs-route"), "échappé, INFO masqué par défaut");
+        let (_, all) = get_body(&app, "/logs?level=info", &admin).await;
+        assert!(all.contains("info-logs-route"));
     }
 
     #[tokio::test]

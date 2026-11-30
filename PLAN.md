@@ -156,6 +156,26 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.21.0 — rôles configurables
+
+1. `/settings/roles` (Admin, porté du mappage groupe → droits de `core/granular_permissions.py`) : groupes AD
+   ajoutés aux rôles Opérateur et Admin (CN exact, appartenance directe, 30 au plus par rôle), enregistrés dans
+   `data/roles.json` et appliqués aux connexions suivantes. Les groupes intégrés restent actifs : le réglage ne
+   retire jamais de droit et ne peut pas verrouiller l'accès Admin ; un fichier illisible n'ajoute aucun droit.
+   Matrice « ce que permet chaque rôle » ; chaque enregistrement journalisé avec l'avant/après.
+   Non repris : permissions à la carte par groupe (57 permissions Python), au profit de trois rôles lisibles.
+
+## v1.20.0 — journal du service, sauvegarde de toutes les GPO, outils de mot de passe
+
+1. `/logs` (Admin, porté de `/errors` et `/logs`) : derniers messages du service (1 000, en mémoire) filtrables
+   par niveau (erreurs, avertissements, tout), messages échappés et tronqués ; compteur repris dans `/diagnostic`.
+2. « Sauvegarder toutes les stratégies » sur `/gpo/backups` (porté de `gpo.backup_all`) : une erreur sur une GPO
+   n'arrête pas les autres ; chaque GPO journalisée, récapitulatif des échecs.
+3. `/tools/password` (tous rôles, porté de `/admin/generate-password` et `/admin/check-password-strength`) :
+   génération de 5 mots de passe (12 à 64 caractères, sans caractères ambigus) et test de robustesse comparé à la
+   stratégie du domaine (longueur, complexité), mots de passe courants (variantes l33t comprises), identifiant ou
+   domaine, suites de clavier, répétitions, années. Le mot de passe testé n'est ni journalisé ni réaffiché.
+
 ## v1.19.0 — stratégies appliquées et sauvegarde des GPO
 
 1. `/gpo/resultant` (porté des vues « applied » / « scope » de `routes/gpo`) : GPO qui s'appliquent à un compte,
