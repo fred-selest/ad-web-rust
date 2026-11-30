@@ -35,6 +35,7 @@ pub mod favorites;
 pub mod security_audit;
 pub mod gpo_rsop;
 pub mod gpo_backup;
+pub mod password_strength;
 
 use thiserror::Error;
 

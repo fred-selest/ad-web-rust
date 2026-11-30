@@ -45,6 +45,7 @@ h1{font-size:24px;line-height:1.25;margin:0}h2{font-size:17px;margin:0 0 12px}h3
 .ctx{display:flex;align-items:center;gap:var(--sp-sm);margin-left:auto;font-size:14px;flex-wrap:wrap}
 .chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:var(--bg);border:1px solid var(--border);font-size:13px;color:var(--fg);text-decoration:none}
 .chip:hover{border-color:var(--primary)}
+.chip.active{border-color:var(--primary);background:var(--primary);color:#fff}
 .role{font-size:12px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--primary-soft);color:var(--primary-dark)}
 .role.admin{background:var(--warn-bg);color:var(--warn-fg)}
 .theme-switch{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
