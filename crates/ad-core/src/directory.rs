@@ -169,6 +169,10 @@ pub trait Directory: Send + Sync {
             Ok(crate::gpo_rsop::ContainerLinks { dn: c, gplink, block })
         }).collect()
     }
+    /// Écrit la stratégie de mot de passe sur l'objet domaine (effet immédiat ; la GPO est modifiée à part).
+    fn set_domain_password_policy(&self, _ctx: &AuthContext, _p: &crate::pwd_policy::PolicyEdit) -> Result<()> { Err(unsupported("stratégie de mot de passe")) }
+    /// Version d'une GPO (`versionNumber`), à aligner sur `GPT.INI` après modification de SYSVOL.
+    fn set_gpo_version(&self, _ctx: &AuthContext, _guid: &str, _version: u32) -> Result<()> { Err(unsupported("version de GPO")) }
     /// État d'une GPO (`flags` 0 à 3).
     fn set_gpo_flags(&self, _ctx: &AuthContext, _guid: &str, _flags: i32) -> Result<()> { Err(unsupported("état des GPO")) }
 }

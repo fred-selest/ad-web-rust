@@ -58,6 +58,8 @@ pub struct AppState {
     pub started: std::time::Instant,
     pub fetcher: Arc<dyn crate::updater::Fetcher>,
     pub hooks: Arc<dyn crate::updater::SystemHooks>,
+    /// Synchronisation Microsoft Entra Connect à la demande.
+    pub adsync: Arc<dyn crate::adsync::AdSync>,
     /// Dernière lecture de la release GitHub (10 min) : la page ne sollicite pas GitHub à chaque affichage.
     pub release_cache: Arc<std::sync::Mutex<Option<(std::time::Instant, std::result::Result<Vec<ad_core::update::ReleaseInfo>, String>)>>>,
     /// Certificat servi en HTTPS, rechargeable à chaud par `/setup/https` (vide si HTTPS inactif).
@@ -643,6 +645,8 @@ fn success_message(event: &str) -> Option<&'static str> {
         "roles_save" => "Groupes des rôles enregistrés : ils s'appliquent aux prochaines connexions.",
         "license_add" => "Licence Microsoft 365 attribuée.",
         "user_rename" => "Compte renommé.",
+        "m365_sync" => "Synchronisation lancée : les changements arrivent dans Microsoft 365 d'ici une à deux minutes.",
+        "password_policy_save" => "Stratégie de mot de passe enregistrée (Default Domain Policy sauvegardée avant modification).",
         "license_remove" => "Licence Microsoft 365 retirée.",
         "history_revert" => "Changement annulé.",
         "restore_deleted" => "Objet restauré depuis la corbeille.",
@@ -930,7 +934,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ous/create", post(ou_create))
         .route("/ous/delete", post(ou_delete))
         .route("/verrouilles/unlock-all", post(locked_unlock_all))
-        .route("/password-policy", get(password_policy_page))
+        .route("/password-policy", get(password_policy_page).post(password_policy_save))
         .route("/groups/edit", post(group_edit))
         .route("/ous/edit", post(ou_edit))
         .route("/alerts/export", get(alerts_export))
@@ -1007,6 +1011,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sites/ports/restore", post(sites_ports_restore))
         .route("/m365", get(m365_page))
         .route("/m365/connect", post(m365_connect_post))
+        .route("/m365/sync", post(m365_sync))
         .route("/audit", get(audit_page))
         .route("/api/forest", get(api_forest))
         .route("/api/summary", get(api_summary))
@@ -2798,7 +2803,33 @@ async fn m365_page(State(st): State<AppState>, headers: header::HeaderMap) -> Re
             security::escape_html(o.on_premises_last_sync.as_deref().unwrap_or("—"))),
         Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
     };
+    let can_sync = session.active_context().is_some_and(|c| c.role.can_write());
+    let can_full = session.active_context().is_some_and(|c| c.role.allows(Permission::ManageUpdates));
+    let org = if !can_sync { org } else {
+        let c = security::escape_html(&session.csrf);
+        format!("{org}<div class=\"btn-row\"><form method=\"post\" action=\"/m365/sync\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"{c}\"><input type=\"hidden\" name=\"cycle\" value=\"delta\"><button>Synchroniser maintenant</button></form>{full}</div>\
+<p class=\"hint\">Envoie tout de suite vers Microsoft 365 les changements de l'AD (nouveau compte, mot de passe, nom…) au lieu d'attendre le cycle automatique de 30 minutes. Fonctionne sur le serveur où Microsoft Entra Connect est installé.</p>",
+            full = if can_full { format!("<details class=\"inline\"><summary>Synchronisation complète</summary><form method=\"post\" action=\"/m365/sync\"><input type=\"hidden\" name=\"csrf_token\" value=\"{c}\"><input type=\"hidden\" name=\"cycle\" value=\"initial\"><p class=\"hint\">Relit tout l'annuaire (plusieurs minutes). À réserver aux changements de règles de synchronisation ou d'OU synchronisées.</p><button class=\"btn secondary\">Lancer la synchronisation complète</button></form></details>") } else { String::new() })
+    };
     html(StatusCode::OK, h::m365_page(&session.csrf, &conn, Some((&org, &licenses, &mailboxes, &upn_block, &unlicensed))))
+}
+
+#[derive(Deserialize)]
+pub struct SyncForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub cycle: String,
+}
+
+/// Lance un cycle Microsoft Entra Connect (Operator) ; la synchronisation complète demande le rôle Admin.
+async fn m365_sync(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<SyncForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "m365_sync") { Ok(w) => w, Err(r) => return r };
+    let cycle = crate::adsync::Cycle::parse(&f.cycle);
+    if cycle == crate::adsync::Cycle::Initial {
+        if let Err(r) = require_write_perm(&st, &w, "m365_sync", Permission::ManageUpdates) { return r; }
+    }
+    let sync = st.adsync.clone();
+    let res = audited(&st, &w, "m365_sync", cycle.label(), move || sync.start(cycle).map_err(AdError::Directory)).await;
+    match res { Ok(_) => redirect("/m365"), Err(r) => r }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -3829,8 +3860,62 @@ async fn password_policy_page(State(st): State<AppState>, headers: header::Heade
     let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c) => c, Err(r) => return r };
     let (dir, c2) = (st.directory.clone(), ctx.clone());
     match run_blocking(move || dir.password_policy(&c2)).await {
-        Ok(p) => html(StatusCode::OK, h::password_policy_page(&session.csrf, &p)),
+        Ok(p) => html(StatusCode::OK, h::password_policy_page_full(&session.csrf, &p, ctx.role.allows(Permission::ManageGpo))),
         Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PolicyForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub min_length: u32,
+    #[serde(default)] pub history: u32,
+    #[serde(default)] pub max_age_days: u32,
+    #[serde(default)] pub min_age_days: u32,
+    #[serde(default)] pub complexity: String,
+    #[serde(default)] pub lockout_threshold: u32,
+    #[serde(default)] pub lockout_duration_min: u32,
+    #[serde(default)] pub lockout_window_min: u32,
+    #[serde(default)] pub confirm: String,
+}
+
+/// Applique une stratégie de mot de passe : sauvegarde de la « Default Domain Policy », modification de son
+/// `GptTmpl.inf` et de sa version (SYSVOL + AD), puis attributs du domaine. Renvoie l'identifiant de la sauvegarde.
+fn apply_password_policy(dir: &dyn Directory, ctx: &AuthContext, edit: &ad_core::pwd_policy::PolicyEdit,
+                         sysvol: Option<&std::path::Path>, backups: &std::path::Path, actor: &str) -> Result<String> {
+    use ad_core::pwd_policy as pp;
+    edit.validate().map_err(AdError::Directory)?;
+    let detail = dir.get_gpo(ctx, pp::DEFAULT_DOMAIN_POLICY)?.ok_or_else(|| AdError::NotFound("Default Domain Policy".into()))?;
+    let src = ad_core::gpo_backup::source_dir(&detail, &ctx.domain, sysvol)?;
+    if !src.is_dir() { return Err(AdError::Directory(format!("dossier SYSVOL de la Default Domain Policy inaccessible ({}) : définir AD_SYSVOL_ROOT", src.display()))); }
+    std::fs::create_dir_all(backups)?;
+    let backup = ad_core::gpo_backup::backup(backups, &src, &detail, &ctx.domain, actor)?;
+    let inf = pp::INF_PATH.iter().fold(src.clone(), |p, part| p.join(part));
+    let (text, utf16) = match std::fs::read(&inf) { Ok(b) => pp::decode_inf(&b), Err(_) => (String::new(), true) };
+    if let Some(parent) = inf.parent() { std::fs::create_dir_all(parent)?; }
+    std::fs::write(&inf, pp::encode_inf(&pp::apply_to_inf(&text, &edit.inf_values()), utf16))?;
+    let ini = src.join("GPT.INI");
+    let (ini_text, version) = pp::bump_gpt_ini(&std::fs::read_to_string(&ini).unwrap_or_default());
+    std::fs::write(&ini, ini_text)?;
+    dir.set_gpo_version(ctx, pp::DEFAULT_DOMAIN_POLICY, version)?;
+    dir.set_domain_password_policy(ctx, edit)?;
+    Ok(backup.id)
+}
+
+async fn password_policy_save(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<PolicyForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "password_policy_save") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "password_policy_save", Permission::ManageGpo) { return r; }
+    if f.confirm != "1" { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Cochez la case de confirmation : la stratégie s'applique à tous les comptes du domaine."); }
+    let edit = ad_core::pwd_policy::PolicyEdit { min_length: f.min_length, history: f.history, max_age_days: f.max_age_days,
+        min_age_days: f.min_age_days, complexity: f.complexity == "1", lockout_threshold: f.lockout_threshold,
+        lockout_duration_min: f.lockout_duration_min, lockout_window_min: f.lockout_window_min };
+    if let Err(m) = edit.validate() { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &m); }
+    let (dir, c2, sysvol, root, actor, e2) = (st.directory.clone(), w.ctx.clone(), st.config.sysvol_root.clone(), gpo_backup_root(&st),
+        w.session.username.clone(), edit.clone());
+    match audited(&st, &w, "password_policy_save", &edit.summary(),
+        move || apply_password_policy(dir.as_ref(), &c2, &e2, sysvol.as_deref(), &root, &actor)).await {
+        Ok(_) => { if let Ok(mut c) = st.security_cache.lock() { c.clear(); } redirect("/password-policy") }
+        Err(r) => r,
     }
 }
 
@@ -4728,6 +4813,15 @@ mod tests {
     use std::time::Duration;
     use tower::ServiceExt;
 
+    /// Faux Entra Connect : enregistre les cycles demandés.
+    #[derive(Default)]
+    struct FakeAdSync { calls: std::sync::Mutex<Vec<String>> }
+    impl crate::adsync::AdSync for FakeAdSync {
+        fn start(&self, cycle: crate::adsync::Cycle) -> std::result::Result<String, String> {
+            self.calls.lock().unwrap().push(cycle.policy().to_string()); Ok("Success".into())
+        }
+    }
+
     fn test_state(dir: &std::path::Path, proxies: &str) -> AppState {
         build_state(dir, proxies, 1000, 1000).0
     }
@@ -4771,6 +4865,7 @@ mod tests {
             updates: Arc::new(ad_core::update::UpdateStore::new(dir).unwrap()),
             fetcher: Arc::new(FakeGitHub::default()),
             hooks: Arc::new(FakeHooks::new(dir)),
+            adsync: Arc::new(FakeAdSync::default()),
             release_cache: Arc::new(std::sync::Mutex::new(None)),
             domain_info: Arc::new(std::sync::Mutex::new(None)),
             cert_cache: Default::default(),
@@ -6469,6 +6564,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn password_policy_is_written_to_default_domain_policy_and_domain() {
+        use ad_core::pwd_policy as pp;
+        let dir = tempfile::tempdir().unwrap();
+        let sysvol = tempfile::tempdir().unwrap();
+        let ddp = sysvol.path().join("Policies").join(pp::DEFAULT_DOMAIN_POLICY);
+        let secedit = pp::INF_PATH[..4].iter().fold(ddp.clone(), |p, s| p.join(s));
+        std::fs::create_dir_all(&secedit).unwrap();
+        let inf = "[Unicode]\r\nUnicode=yes\r\n[System Access]\r\nMinimumPasswordLength = 7\r\nLSAAnonymousNameLookup = 0\r\n[Version]\r\nsignature=\"$CHICAGO$\"\r\n";
+        std::fs::write(secedit.join("GptTmpl.inf"), pp::encode_inf(inf, true)).unwrap();
+        std::fs::write(ddp.join("GPT.INI"), "[General]\r\nVersion=3\r\n").unwrap();
+        let mut st = test_state(dir.path(), "");
+        let mut cfg = (*st.config).clone(); cfg.sysvol_root = Some(sysvol.path().into()); st.config = Arc::new(cfg);
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        assert!(!get_body(&app, "/password-policy", &session_cookie(&st, Role::Admin)).await.1.is_empty());
+        let (_, page_admin) = get_body(&app, "/password-policy", &admin).await;
+        assert!(page_admin.contains("Modifier la stratégie") && page_admin.contains("name=\"min_length\" value=\"8\""), "pré-rempli");
+        let form = [("min_length","12"),("history","24"),("max_age_days","0"),("min_age_days","1"),("complexity","1"),
+                    ("lockout_threshold","10"),("lockout_duration_min","15"),("lockout_window_min","15"),("confirm","1")];
+        assert_eq!(post(&app, &st, "/password-policy", &operator, &form, None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/password-policy", &admin, &form[..8], None).await.status(), StatusCode::BAD_REQUEST, "confirmation exigée");
+        let mut bad = form; bad[0] = ("min_length", "15");
+        assert_eq!(post(&app, &st, "/password-policy", &admin, &bad, None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/password-policy", &admin, &form, None).await.status(), StatusCode::SEE_OTHER);
+        // GPO : fichier mis à jour (UTF-16 conservé, autres réglages gardés), version incrémentée, sauvegarde faite.
+        let (text, utf16) = pp::decode_inf(&std::fs::read(secedit.join("GptTmpl.inf")).unwrap());
+        assert!(utf16 && text.contains("MinimumPasswordLength = 12") && text.contains("MaximumPasswordAge = -1") && text.contains("LSAAnonymousNameLookup = 0"), "{text}");
+        assert!(std::fs::read_to_string(ddp.join("GPT.INI")).unwrap().contains("Version=4"));
+        assert_eq!(ad_core::gpo_backup::list(&dir.path().join("gpo-backups"), "selest.local").len(), 1, "sauvegarde avant modification");
+        // Domaine : la page affiche la nouvelle stratégie ; journal.
+        let (_, after) = get_body(&app, "/password-policy", &admin).await;
+        assert!(after.contains("12 caractères") && after.contains("10 tentatives"), "{after}");
+        assert!(has_event(&st, "password_policy_save_ok") && has_event(&st, "password_policy_save_denied_role"));
+    }
+
+    #[tokio::test]
     async fn gpo_backups_copy_sysvol_and_are_admin_only() {
         use ad_core::mock_dir::MOCK_GPO1;
         let dir = tempfile::tempdir().unwrap();
@@ -7065,6 +7197,24 @@ mod tests {
         // Fiche : UPN différent dans Microsoft 365, compte retrouvé par l'identifiant AD synchronisé.
         let (_, fiche) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode("CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local")), &admin).await;
         assert!(fiche.contains("jdupont@t.onmicrosoft.com") && fiche.contains("Microsoft 365 Business Basic (sans Teams)"), "{fiche}");
+    }
+
+    #[tokio::test]
+    async fn ad_sync_is_started_on_demand_and_full_sync_is_admin_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path(), "");
+        let fake = Arc::new(FakeAdSync::default());
+        st.adsync = fake.clone();
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let operator = session_cookie(&st, Role::Operator);
+        assert_ne!(post(&app, &st, "/m365/sync", &reader, &[("cycle", "delta")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/m365/sync", &operator, &[("cycle", "delta")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/m365/sync", &operator, &[("cycle", "initial")], None).await.status(), StatusCode::FORBIDDEN);
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(post(&app, &st, "/m365/sync", &admin, &[("cycle", "initial")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(fake.calls.lock().unwrap().as_slice(), ["Delta", "Initial"]);
+        assert!(has_event(&st, "m365_sync_ok") && has_event(&st, "m365_sync_denied_role"));
     }
 
     #[tokio::test]

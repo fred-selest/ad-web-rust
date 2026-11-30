@@ -1912,6 +1912,33 @@ impl Directory for LdapDirectory {
         Ok(())
     }
 
+    fn set_domain_password_policy(&self, ctx: &AuthContext, p: &crate::pwd_policy::PolicyEdit) -> Result<()> {
+        p.validate().map_err(AdError::Directory)?;
+        let e = self.search_entries(ctx, &ctx.base_dn, Scope::Base, "(objectClass=domainDNS)", &["pwdProperties"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound(ctx.base_dn.clone()))?;
+        let props = p.pwd_properties(attr(&e, "pwdProperties").trim().parse().unwrap_or(0)).to_string();
+        let mut values = p.domain_attributes();
+        values.push(("pwdProperties", props));
+        let mods: Vec<Mod<&str>> = values.iter().map(|(k, v)| Mod::Replace(*k, HashSet::from([v.as_str()]))).collect();
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).modify(&ctx.base_dn, mods)?.success()?;
+        Ok(())
+    }
+
+    fn set_gpo_version(&self, ctx: &AuthContext, guid: &str, version: u32) -> Result<()> {
+        let guid = normalize_guid(guid).ok_or_else(|| AdError::Directory("GUID de GPO invalide".into()))?;
+        let policies = format!("CN=Policies,CN=System,{}", ctx.base_dn);
+        let e = self.search_entries(ctx, &policies, Scope::OneLevel,
+            &format!("(&(objectClass=groupPolicyContainer)(cn={}))", escape_ldap_filter(&guid)), &["1.1"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound(format!("GPO {guid}")))?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let v = version.to_string();
+        conn.with_timeout(self.op_timeout).modify(&e.dn, vec![Mod::Replace("versionNumber", HashSet::from([v.as_str()]))])?.success()?;
+        Ok(())
+    }
+
     fn set_gpo_flags(&self, ctx: &AuthContext, guid: &str, flags: i32) -> Result<()> {
         if !(0..=3).contains(&flags) { return Err(AdError::Directory("état de GPO invalide".into())); }
         let guid = normalize_guid(guid).ok_or_else(|| AdError::Directory("GUID de GPO invalide".into()))?;

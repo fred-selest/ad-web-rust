@@ -9,6 +9,7 @@ mod sites;
 mod ports;
 mod m365_setup;
 mod logbuf;
+mod adsync;
 
 use ad_core::{audit::AuditLog, config::Config, directory::Directory, ldap_dir::LdapDirectory,
               login_guard::LoginGuard, m365::M365Client, mock_dir::MockDirectory, offboarding::OffboardStore,
@@ -231,6 +232,7 @@ async fn main() -> anyhow::Result<()> {
         updates: Arc::new(ad_core::update::UpdateStore::new(&config.data_dir)?),
         fetcher: Arc::new(updater::GitHubFetcher::new(&config.update_token).map_err(|e| anyhow::anyhow!(e))?),
         hooks: Arc::new(updater::RealHooks),
+        adsync: Arc::new(adsync::RealAdSync),
         release_cache: Arc::new(std::sync::Mutex::new(None)),
         domain_info: Arc::new(std::sync::Mutex::new(None)),
         cert_cache: Default::default(),

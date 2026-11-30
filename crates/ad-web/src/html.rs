@@ -1313,7 +1313,32 @@ pub fn ous_page(csrf:&str, ous:&[OrganizationalUnit], can_manage:bool, base_dn:&
         n=ous.len(), rows=rows, empty=empty, create=create, ha=ha))
 }
 
-pub fn password_policy_page(csrf:&str, p:&ad_core::models::PasswordPolicy) -> String {
+pub fn password_policy_page(csrf:&str, p:&ad_core::models::PasswordPolicy) -> String { password_policy_page_full(csrf, p, false) }
+
+/// Formulaire de modification (Admin) pré-rempli avec la stratégie actuelle.
+fn password_policy_form(csrf:&str, p:&ad_core::models::PasswordPolicy) -> String {
+    let v = ad_core::pwd_policy::PolicyEdit::from_policy(p);
+    let num = |name: &str, label: &str, value: u32, min: u32, max: u32, hint: &str| format!(
+        r#"<label>{label}<input type="number" name="{name}" value="{value}" min="{min}" max="{max}" required><span class="hint">{hint}</span></label>"#);
+    format!(r#"<details class="card" id="modifier"><summary>Modifier la stratégie</summary><form method="post" action="/password-policy">
+<input type="hidden" name="csrf_token" value="{c}"><div class="form-grid"><fieldset><legend>Mots de passe</legend>{a}{b}{d}{f}
+<label><input type="checkbox" name="complexity" value="1"{cx}> Exiger la complexité (3 types de caractères parmi minuscules, majuscules, chiffres, symboles)</label></fieldset>
+<fieldset><legend>Verrouillage du compte</legend>{g}{h}{i}</fieldset></div>
+<p class="hint">Enregistré dans la GPO « Default Domain Policy » (sauvegardée automatiquement avant la modification, voir <a href="/gpo/backups">Sauvegardes des GPO</a>) et appliqué immédiatement au domaine. Les comptes gardent leur mot de passe actuel : la nouvelle stratégie s'applique au prochain changement.</p>
+<label><input type="checkbox" name="confirm" value="1" required> Je confirme : la stratégie s'applique à tous les comptes du domaine</label>
+<button class="danger">Enregistrer la stratégie</button></form></details>"#,
+        c=e(csrf),
+        a=num("min_length", "Longueur minimale", v.min_length, 0, 14, "0 à 14 caractères (12 recommandés). Au-delà, utilisez une stratégie affinée."),
+        b=num("history", "Historique", v.history, 0, 24, "Nombre d'anciens mots de passe interdits (24 recommandés)."),
+        d=num("max_age_days", "Durée de vie maximale (jours)", v.max_age_days, 0, 999, "0 = n'expire jamais (recommandé avec des mots de passe longs)."),
+        f=num("min_age_days", "Durée de vie minimale (jours)", v.min_age_days, 0, 998, "Empêche de revenir aussitôt à l'ancien (1 recommandé)."),
+        cx=if v.complexity { " checked" } else { "" },
+        g=num("lockout_threshold", "Seuil (tentatives)", v.lockout_threshold, 0, 999, "0 = jamais de verrouillage (déconseillé). 10 recommandé."),
+        h=num("lockout_duration_min", "Durée de verrouillage (minutes)", v.lockout_duration_min, 0, 99999, "0 = jusqu'au déverrouillage par un administrateur."),
+        i=num("lockout_window_min", "Fenêtre d'observation (minutes)", v.lockout_window_min, 0, 99999, "Durée après laquelle le compteur d'échecs repart à zéro."))
+}
+
+pub fn password_policy_page_full(csrf:&str, p:&ad_core::models::PasswordPolicy, can_edit:bool) -> String {
     let opt = |v: Option<u64>, unit: &str, none: &str| v.map(|n| format!("{n} {unit}")).unwrap_or_else(|| none.to_string());
     let findings: String = p.findings().iter().map(|f| format!("<li>{}</li>", e(f))).collect();
     let findings = if findings.is_empty() { "<p class=\"muted\">Aucun écart aux recommandations courantes.</p>".to_string() } else { format!("<ul>{findings}</ul>") };
@@ -1332,6 +1357,7 @@ pub fn password_policy_page(csrf:&str, p:&ad_core::models::PasswordPolicy) -> St
         thr=if p.lockout_threshold == 0 { "aucun".to_string() } else { format!("{} tentatives", p.lockout_threshold) },
         dur=opt(p.lockout_duration_min, "min", "jusqu'au déverrouillage manuel"), win=p.lockout_window_min,
         findings=findings, psos=psos);
+    let body = if can_edit { format!("{body}{}", password_policy_form(csrf, p)) } else { body };
     layout_at("/password-policy", "Stratégie de mot de passe", csrf, &body)
 }
 
