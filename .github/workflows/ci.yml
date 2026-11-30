@@ -1,31 +1,33 @@
 name: ci
 
+# Gratuit dans le quota GitHub : uniquement des machines Linux (minute comptée 1×, contre 2× sous Windows).
+# L'exécutable Windows est compilé depuis Linux (cible x86_64-pc-windows-gnu, MinGW) pour vérifier qu'il se
+# construit ; il est auto-testé sur une vraie machine Windows seulement au moment de la publication.
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# Un nouveau push sur la PR annule l'exécution précédente : pas de minutes perdues.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # Un seul job (GitHub arrondit chaque job à la minute supérieure).
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
-
-  # Profil release pour les tests ET le binaire : les dépendances ne sont compilées qu'une fois, et le cache
-  # (clé windows-release) est réutilisé par le workflow de publication.
-  windows-build:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: MinGW (éditeur de liens Windows)
+        run: sudo apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64 > /dev/null
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-release
-      - run: cargo build --release --locked -p ad-web
-      - run: cargo test --workspace --locked --release
+          shared-key: linux-and-windows-gnu
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p ad-web --target x86_64-pc-windows-gnu

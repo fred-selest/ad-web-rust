@@ -8,7 +8,8 @@ sur GitHub. Seul un binaire **signé par la clé de release** est installé.
 ## Chaîne de confiance
 
 1. Un tag `vX.Y.Z` (identique à la version du `Cargo.toml`) déclenche `.github/workflows/release.yml`.
-2. Le workflow teste, compile `ad-web.exe` sous Windows, vérifie `ad-web.exe self-test`, puis publie :
+2. Le workflow teste et compile `ad-web.exe` **depuis Linux** (cible `x86_64-pc-windows-gnu`, MinGW), vérifie `ad-web.exe self-test`
+   sur une machine Windows (environ 1 minute), puis publie :
    - `ad-web.exe` ;
    - `ad-web-update.json` : version, cible (`windows-x86_64`), SHA-256 et taille du binaire ;
    - `ad-web-update.json.sig` : signature Ed25519 (base64) du manifeste, faite avec le secret `UPDATE_SIGNING_KEY`.
@@ -110,3 +111,16 @@ compilé bloque la publication (message explicite) ; deux fusions rapprochées s
 | « version X attendue, Y en service » | Le binaire copié n'est pas celui annoncé : utiliser le retour arrière. |
 | « Retour automatique effectué » | La nouvelle version n'a pas passé le contrôle de santé : cause dans le journal d'audit (`update_auto_rollback`) et le journal WinSW. |
 | « Intervention manuelle requise » | Contrôle de santé raté et aucune version `.old` : remettre l'exécutable sauvegardé à la main. |
+
+## Coût GitHub Actions (dépôt privé, offre gratuite)
+
+Le quota gratuit est de 2 000 minutes par mois. Une minute de machine Windows en coûte deux, et GitHub arrondit
+chaque job à la minute supérieure. Pour rester dans le quota sans rien payer :
+
+- la CI des PR n'utilise que Linux : tests, puis compilation de l'exécutable Windows par MinGW ;
+- une nouvelle poussée sur une PR annule la CI précédente ;
+- la publication compile sous Linux et n'utilise Windows que pour l'auto-test, soit environ 1 minute comptée 2.
+
+Si le quota est épuisé, GitHub refuse de lancer les jobs (« recent account payments have failed or your spending
+limit needs to be increased ») jusqu'au mois suivant. Pour continuer sans payer : un *runner auto-hébergé*
+(machine du réseau, minutes non décomptées) ou un dépôt public (minutes illimitées).

@@ -156,6 +156,13 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## CI gratuite (v1.25.0)
+
+- CI des PR et publication compilées sous Linux, l'exécutable Windows par MinGW (`x86_64-pc-windows-gnu`) :
+  plus de compilation sur machine Windows, comptée double dans le quota GitHub. Seul l'auto-test du binaire
+  publié tourne sous Windows (environ 1 minute). CI annulée à chaque nouvelle poussée ; plus de CI sur `main`
+  (la publication refait les tests). Binaire sans symboles (`strip`), environ 19 Mo.
+
 ## v1.25.0 — renommer un utilisateur
 
 1. Carte « Renommer » sur la fiche (Operator) : prénom, nom, nom affiché (règle de nommage si vide) ; le nom de
