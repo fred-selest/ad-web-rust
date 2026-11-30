@@ -789,6 +789,18 @@ impl Directory for MockDirectory {
         Ok(())
     }
 
+    fn forest_snapshot(&self, ctx: &AuthContext, _limit: usize) -> Result<crate::forest::ForestSnapshot> {
+        self.state()?.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        Ok(crate::forest::ForestSnapshot { root_dn: format!("CN=Configuration,{}", ctx.base_dn), domains: vec![ctx.domain.clone()],
+            functional_levels: vec!["Forêt : Windows Server 2016".into(), "Domaine : Windows Server 2016".into()], trusts: Vec::new(), truncated: false })
+    }
+
+    fn fsmo_roles(&self, ctx: &AuthContext) -> Result<Vec<crate::models::FsmoRole>> {
+        self.state()?.users.get(&ctx.domain).ok_or(AdError::Session)?;
+        Ok(crate::forest::fsmo_objects(&ctx.base_dn).into_iter().map(|(role, _)| crate::models::FsmoRole {
+            role: role.into(), server: "SRV-AD01".into(), site: "Default-First-Site-Name".into(), error: None }).collect())
+    }
+
     fn gp_container(&self, ctx: &AuthContext, dn: &str) -> Result<(String, bool)> {
         if !dn_within(dn, &ctx.base_dn) { return Err(AdError::Directory("cible hors du domaine actif".into())); }
         let st = self.state()?;

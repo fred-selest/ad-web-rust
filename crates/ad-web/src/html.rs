@@ -866,20 +866,72 @@ pub fn search_page(csrf:&str, query:&str, hits:&[SearchHit]) -> String {
         q=e(query), rows=rows, empty=empty))
 }
 
-pub fn domains_page(csrf:&str, domains:&[String], active:&str) -> String {
-    let items: String = domains.iter().map(|d| {
-        let sel = if d == active { " (actif)" } else { "" };
-        format!("<li>{name}<form method=\"post\" action=\"/domains/switch\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"{c}\"><input type=\"hidden\" name=\"domain\" value=\"{d}\"><button>Utiliser</button></form> \
-<form method=\"post\" action=\"/domains/disconnect\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"{c}\"><input type=\"hidden\" name=\"domain\" value=\"{d}\"><button class=\"danger\">Déconnecter</button></form></li>",
-            name=e(&format!("{d}{sel}")), c=e(csrf), d=e(d))
+/// Lectures du domaine actif pour la page Domaines (chacune peut échouer seule).
+pub type DomainDetails = (
+    std::result::Result<ad_core::forest::ForestSnapshot, String>,
+    std::result::Result<Vec<ad_core::models::FsmoRole>, String>,
+    std::result::Result<Vec<Computer>, String>,
+);
+
+pub fn domains_page(csrf:&str, connected:&[ad_core::models::AuthContext], active:&str, details:Option<&DomainDetails>) -> String {
+    let role = |r: ad_core::models::Role| match r { ad_core::models::Role::Admin => "Admin", ad_core::models::Role::Operator => "Opérateur", ad_core::models::Role::ReadOnly => "Lecture seule" };
+    let rows: String = connected.iter().map(|c| {
+        let is_active = c.domain == active;
+        let tls = if c.ssl { "LDAPS" } else if c.start_tls { "StartTLS" } else { "non chiffrée" };
+        let actions = format!(r#"{use_}<form method="post" action="/domains/disconnect" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="domain" value="{d}"><button class="btn secondary">Déconnecter</button></form>"#,
+            use_=if is_active { String::new() } else { format!(r#"<form method="post" action="/domains/switch" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="domain" value="{d}"><button>Utiliser</button></form> "#, c=e(csrf), d=e(&c.domain)) },
+            c=e(csrf), d=e(&c.domain));
+        format!(r#"<tr><td data-label="Domaine"><strong>{d}</strong>{act}</td><td data-label="Compte">{u}<div class="sub">{r}</div></td><td data-label="Connexion">{srv}:{port}<div class="sub"><span class="badge {tc}">{tls}</span></div></td><td data-label="Actions">{actions}</td></tr>"#,
+            d=e(&c.domain), act=if is_active { " <span class=\"badge ok\">actif</span>" } else { "" }, u=e(&c.username), r=role(c.role),
+            srv=e(&c.server), port=c.port, tc=if c.ssl || c.start_tls { "ok" } else { "warn" }, tls=tls, actions=actions)
     }).collect();
-    let body=format!(r#"<div class="card"><h2>Domaines connectés</h2><ul>{items}</ul></div>
-<div class="card"><h2>Connecter un domaine</h2><form method="post" action="/domains/connect">
+    let err_card = |title: &str, msg: &str| format!("<div class=\"card\"><h2>{}</h2><p class=\"muted\">Lecture impossible : {}</p></div>", e(title), e(msg));
+    let detail_cards = match details {
+        None => String::new(),
+        Some((forest, fsmo, dcs)) => {
+            let forest_card = match forest {
+                Ok(f) => {
+                    let li = |v: &[String], empty: &str| if v.is_empty() { format!("<span class=\"muted\">{empty}</span>") } else { format!("<ul>{}</ul>", v.iter().map(|x| format!("<li>{}</li>", e(x))).collect::<String>()) };
+                    format!(r#"<div class="card"><h2>Forêt</h2><dl class="props"><dt>Domaines de la forêt</dt><dd>{d}{t}</dd><dt>Niveaux fonctionnels</dt><dd>{l}</dd><dt>Approbations</dt><dd>{tr}</dd></dl></div>"#,
+                        d=li(&f.domains, "aucun"), t=if f.truncated { "<p class=\"hint\">Liste tronquée.</p>" } else { "" },
+                        l=li(&f.functional_levels, "non lus"), tr=li(&f.trusts, "aucune approbation"))
+                }
+                Err(m) => err_card("Forêt", m),
+            };
+            let fsmo_card = match fsmo {
+                Ok(roles) => {
+                    let servers: Vec<&str> = roles.iter().filter(|r| r.error.is_none()).map(|r| r.server.as_str()).collect();
+                    let single = !servers.is_empty() && servers.iter().all(|s| s.eq_ignore_ascii_case(servers[0]));
+                    let rows: String = roles.iter().map(|r| format!("<tr><td data-label=\"Rôle\">{}</td><td data-label=\"Titulaire\">{}</td></tr>", e(&r.role),
+                        match &r.error { None => format!("<strong>{}</strong><div class=\"sub\">{}</div>", e(&r.server), e(&r.site)), Some(m) => format!("<span class=\"badge warn\">non lu</span> <span class=\"muted\">{}</span>", e(m)) })).collect();
+                    format!(r#"<div class="card"><h2>Maîtres d'opérations (FSMO)</h2><div class="table-wrap"><table><thead><tr><th scope="col">Rôle</th><th scope="col">Titulaire</th></tr></thead><tbody>{rows}</tbody></table></div><p class="hint">{note}</p></div>"#,
+                        note=if single { "Tous les rôles sont sur le même contrôleur : avant de le retirer ou de le réinstaller, transférez-les (ntdsutil ou Move-ADDirectoryServerOperationMasterRole)." } else { "Rôles répartis sur plusieurs contrôleurs." })
+                }
+                Err(m) => err_card("Maîtres d'opérations (FSMO)", m),
+            };
+            let dc_card = match dcs {
+                Ok(list) if list.is_empty() => "<div class=\"card\"><h2>Contrôleurs de domaine</h2><p class=\"muted\">Aucun contrôleur trouvé dans la liste des ordinateurs.</p></div>".to_string(),
+                Ok(list) => {
+                    let rows: String = list.iter().map(|c| format!("<tr><td data-label=\"Nom\"><strong>{}</strong><div class=\"sub\">{}</div></td><td data-label=\"Système\">{}</td><td data-label=\"Dernière connexion\">{}</td></tr>",
+                        e(&c.name), e(&location_of(&c.dn)), e(&c.os), e(&fmt_day(c.last_logon.as_deref())))).collect();
+                    format!(r#"<div class="card"><h2>Contrôleurs de domaine ({n})</h2><div class="table-wrap"><table><thead><tr><th scope="col">Nom</th><th scope="col">Système</th><th scope="col">Dernière connexion</th></tr></thead><tbody>{rows}</tbody></table></div>{warn}</div>"#,
+                        n=list.len(), warn=if list.len() == 1 { "<p class=\"hint\">Un seul contrôleur : s'il tombe, plus personne ne peut ouvrir de session. Un second contrôleur est recommandé.</p>" } else { "" })
+                }
+                Err(m) => err_card("Contrôleurs de domaine", m),
+            };
+            format!("<h2 class=\"section\">Domaine actif : {}</h2><div class=\"grid\">{forest_card}{fsmo_card}</div>{dc_card}", e(active))
+        }
+    };
+    let body=format!(r#"{intro}<div class="card"><div class="card-header"><h2 class="card-title">Domaines connectés</h2></div><div class="table-wrap"><table><thead><tr><th scope="col">Domaine</th><th scope="col">Compte</th><th scope="col">Connexion</th><th scope="col">Actions</th></tr></thead><tbody>{rows}</tbody></table></div></div>
+{detail_cards}
+<details class="card"><summary>Connecter un autre compte</summary><form method="post" action="/domains/connect">
 <input type="hidden" name="csrf_token" value="{c}">
 <p class="hint">Contrôleur et chiffrement fixés par la configuration du service : seul le compte change.</p>
 <label>Utilisateur<input name="username" required autocomplete="username"></label>
 <label>Mot de passe<input name="password" type="password" required autocomplete="current-password"></label>
-<button>Connecter</button></form></div>"#, items=items, c=e(csrf));
+<button>Connecter</button></form></details>"#,
+        intro=intro("Les domaines ouverts dans cette session, la structure de la forêt et les contrôleurs qui la font tourner."),
+        rows=rows, detail_cards=detail_cards, c=e(csrf));
     layout_at("/domains", "Domaines", csrf, &body)
 }
 
@@ -2194,9 +2246,16 @@ mod tests {
 
     #[test]
     fn domains_page_offers_disconnect_per_domain() {
-        let html = domains_page("tok", &["a.local".into(), "b<x>.local".into()], "a.local");
+        let ctx = |d: &str| ad_core::models::AuthContext { id: d.into(), server: "srv".into(), port: 636, ssl: true, start_tls: false,
+            base_dn: "DC=x".into(), bind_dn: "u".into(), domain: d.into(), username: "u".into(), role: ad_core::models::Role::Operator, groups: vec![] };
+        let html = domains_page("tok", &[ctx("a.local"), ctx("b<x>.local")], "a.local", None);
         assert_eq!(html.matches("action=\"/domains/disconnect\"").count(), 2);
-        assert!(!html.contains("b<x>") && html.contains("b&lt;x&gt;.local"));
+        assert_eq!(html.matches("action=\"/domains/switch\"").count(), 1, "pas de bouton Utiliser sur le domaine actif");
+        assert!(!html.contains("b<x>") && html.contains("b&lt;x&gt;.local") && html.contains("LDAPS"));
+        // Une lecture en échec n'empêche pas les autres cartes.
+        let details: DomainDetails = (Err("refus <x>".into()), Ok(vec![ad_core::models::FsmoRole { role: "Émulateur PDC".into(), server: "SRVDC2022".into(), site: "Site".into(), error: None }]), Ok(vec![]));
+        let full = domains_page("tok", &[ctx("a.local")], "a.local", Some(&details));
+        assert!(full.contains("Lecture impossible : refus &lt;x&gt;") && full.contains("SRVDC2022") && full.contains("Aucun contrôleur"));
     }
 
     #[test]

@@ -272,6 +272,16 @@ impl Role {
     }
 }
 
+/// Titulaire d'un rôle FSMO (maître d'opérations).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FsmoRole {
+    pub role: String,
+    pub server: String,
+    pub site: String,
+    /// Rôle non lu (droits, attribut absent) : jamais présenté comme connu.
+    pub error: Option<String>,
+}
+
 /// Permissions applicatives, chacune rattachée à un rôle minimal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Permission {

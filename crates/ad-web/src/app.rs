@@ -1716,11 +1716,26 @@ async fn search(State(st): State<AppState>, headers: header::HeaderMap, Query(q)
     html(StatusCode::OK,h::search_page(&session.csrf,&query,&hits))
 }
 
+/// Domaines : connexions de la session, puis forêt, approbations, rôles FSMO et contrôleurs du domaine actif.
+/// Chaque lecture est indépendante : une erreur s'affiche dans sa carte sans masquer le reste.
 async fn domains(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
     let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
-    let mut names: Vec<String> = session.domains.keys().cloned().collect();
-    names.sort();
-    html(StatusCode::OK,h::domains_page(&session.csrf,&names,session.active.as_deref().unwrap_or("")))
+    let mut connected: Vec<ad_core::models::AuthContext> = session.domains.values().cloned().collect();
+    connected.sort_by(|a, b| a.domain.cmp(&b.domain));
+    let active = session.active.clone().unwrap_or_default();
+    let details = match session.active_context() {
+        None => None,
+        Some(ctx) => {
+            let (dir, c2) = (st.directory.clone(), ctx.clone());
+            let res = run_blocking(move || Ok((
+                dir.forest_snapshot(&c2, 100).map_err(|e| e.to_string()),
+                dir.fsmo_roles(&c2).map_err(|e| e.to_string()),
+                dir.list_computers(&c2, LIST_LIMIT).map(|v| v.into_iter().filter(|c| c.is_dc || c.dn.to_ascii_uppercase().contains("OU=DOMAIN CONTROLLERS,")).collect::<Vec<_>>()).map_err(|e| e.to_string()),
+            ))).await;
+            res.ok()
+        }
+    };
+    html(StatusCode::OK, h::domains_page(&session.csrf, &connected, &active, details.as_ref()))
 }
 
 async fn domain_switch(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -6387,6 +6402,18 @@ mod tests {
         // CSRF exigé.
         let bad = post(&app, &st, "/tools/password", &reader, &[("password", "x")], Some("faux")).await;
         assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn domains_page_shows_forest_fsmo_and_controllers() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let (code, body) = get_body(&app, "/domains", &session_cookie(&st, Role::ReadOnly)).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Domaine actif : selest.local") && body.contains("Windows Server 2016") && body.contains("aucune approbation"), "{body}");
+        assert_eq!(body.matches("SRV-AD01").count(), 5, "les 5 rôles FSMO");
+        assert!(body.contains("Tous les rôles sont sur le même contrôleur") && body.contains("Contrôleurs de domaine"));
     }
 
     #[tokio::test]

@@ -1103,6 +1103,11 @@ impl Directory for LdapDirectory {
 
     /// F9 : partages déclarés dans l'annuaire. `objectClass=volume` porte les attributs
     /// `cn`/`name`, `uNCName` (chemin), `description`, `hostComputer` (lecture seule).
+    fn fsmo_roles(&self, ctx: &AuthContext) -> Result<Vec<crate::models::FsmoRole>> {
+        self.context(&ctx.id)?;
+        Ok(crate::forest::read_fsmo(ctx, self))
+    }
+
     fn forest_snapshot(&self, ctx: &AuthContext, limit: usize) -> Result<crate::forest::ForestSnapshot> {
         crate::forest::read_forest(ctx, self, limit)
     }

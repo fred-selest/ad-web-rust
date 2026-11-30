@@ -156,6 +156,14 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.22.0 — page Domaines complète
+
+1. `/domains` (porté de la page « Domaines » Python : forêt, approbations, contrôleurs) : domaines connectés avec
+   compte, rôle, serveur et chiffrement ; pour le domaine actif, forêt (domaines, niveaux fonctionnels,
+   approbations), titulaires des 5 rôles FSMO (avec conseil de transfert s'ils sont tous sur un seul contrôleur)
+   et contrôleurs de domaine (alerte s'il n'y en a qu'un). Chaque lecture échoue seule, sans masquer les autres.
+   Non repris : domaines mémorisés (le portage n'autorise que le contrôleur configuré).
+
 ## v1.21.0 — rôles configurables
 
 1. `/settings/roles` (Admin, porté du mappage groupe → droits de `core/granular_permissions.py`) : groupes AD

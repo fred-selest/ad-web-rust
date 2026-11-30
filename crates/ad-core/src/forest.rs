@@ -108,6 +108,48 @@ pub fn read_forest(ctx: &AuthContext, dir: &crate::ldap_dir::LdapDirectory, limi
     Ok(snapshot)
 }
 
+/// Les cinq rôles FSMO (maîtres d'opérations) et l'objet qui porte chacun d'eux (`fSMORoleOwner`).
+pub fn fsmo_objects(base_dn: &str) -> [(&'static str, String); 5] {
+    [
+        ("Contrôleur de schéma", format!("CN=Schema,CN=Configuration,{base_dn}")),
+        ("Maître d'attribution de noms de domaine", format!("CN=Partitions,CN=Configuration,{base_dn}")),
+        ("Émulateur PDC", base_dn.to_string()),
+        ("Maître RID", format!("CN=RID Manager$,CN=System,{base_dn}")),
+        ("Maître d'infrastructure", format!("CN=Infrastructure,{base_dn}")),
+    ]
+}
+
+/// Nom du serveur titulaire à partir du DN `CN=NTDS Settings,CN=<SERVEUR>,CN=Servers,CN=<Site>,…`.
+pub fn fsmo_server(owner_dn: &str) -> String {
+    let mut parts = owner_dn.split(',').map(str::trim);
+    match (parts.next(), parts.next()) {
+        (Some(first), Some(second)) if first.eq_ignore_ascii_case("CN=NTDS Settings") =>
+            second.split_once('=').map(|(_, v)| v.to_string()).unwrap_or_default(),
+        _ => owner_dn.to_string(),
+    }
+}
+
+/// Site AD du titulaire (`CN=<Site>` après `CN=Servers`), vide si absent.
+pub fn fsmo_site(owner_dn: &str) -> String {
+    let parts: Vec<&str> = owner_dn.split(',').map(str::trim).collect();
+    parts.iter().position(|p| p.eq_ignore_ascii_case("CN=Servers"))
+        .and_then(|i| parts.get(i + 1)).and_then(|p| p.split_once('=')).map(|(_, v)| v.to_string()).unwrap_or_default()
+}
+
+/// Titulaire de chaque rôle FSMO : `(rôle, serveur ou message d'erreur, lisible)`.
+pub fn read_fsmo(ctx: &AuthContext, dir: &crate::ldap_dir::LdapDirectory) -> Vec<crate::models::FsmoRole> {
+    fsmo_objects(&ctx.base_dn).into_iter().map(|(role, dn)| {
+        match dir.search_entries(ctx, &dn, Scope::Base, "(objectClass=*)", &["fSMORoleOwner"], 1) {
+            Ok(found) => {
+                let owner = found.first().map(|e| attr(&e.attrs, "fSMORoleOwner")).unwrap_or_default();
+                if owner.is_empty() { crate::models::FsmoRole { role: role.into(), server: String::new(), site: String::new(), error: Some("attribut absent ou illisible".into()) } }
+                else { crate::models::FsmoRole { role: role.into(), server: fsmo_server(&owner), site: fsmo_site(&owner), error: None } }
+            }
+            Err(e) => crate::models::FsmoRole { role: role.into(), server: String::new(), site: String::new(), error: Some(e.to_string()) },
+        }
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +166,15 @@ mod tests {
         let dir = crate::ldap_dir::LdapDirectory::new(std::time::Duration::from_secs(1));
         // Pas de connexion LDAP établie : read_forest remonte l'erreur de session.
         assert!(read_forest(&ctx(), &dir, 10).is_err());
+    }
+
+    #[test]
+    fn fsmo_owner_is_read_from_ntds_settings_dn() {
+        let dn = "CN=NTDS Settings,CN=SRVDC2022,CN=Servers,CN=Default-First-Site-Name,CN=Sites,CN=Configuration,DC=selest,DC=local";
+        assert_eq!(fsmo_server(dn), "SRVDC2022");
+        assert_eq!(fsmo_site(dn), "Default-First-Site-Name");
+        assert_eq!(fsmo_server("CN=autre"), "CN=autre");
+        assert_eq!(fsmo_objects("DC=x")[3].1, "CN=RID Manager$,CN=System,DC=x");
     }
 
     #[test]
