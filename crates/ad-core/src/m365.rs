@@ -176,8 +176,22 @@ impl Sku {
 }
 
 /// Nom commercial des licences les plus courantes ; à défaut, la référence technique.
+/// Les variantes européennes sans Teams (`…_EEA_(no_Teams)`, `…_(no_Teams)`) gardent leur nom suivi de « (sans Teams) ».
 pub fn sku_label(part: &str) -> String {
+    for suffix in ["_EEA_(no_Teams)", "_(no_Teams)", "_no_Teams"] {
+        if let Some(base) = part.strip_suffix(suffix) { return format!("{} (sans Teams)", sku_label(base)); }
+    }
     let name = match part {
+        "Microsoft_365_Business_Basic" => "Microsoft 365 Business Basic",
+        "Microsoft_365_Business_Standard" => "Microsoft 365 Business Standard",
+        "Microsoft_365_Business_Premium" => "Microsoft 365 Business Premium",
+        "Microsoft_365_E3" => "Microsoft 365 E3",
+        "Microsoft_365_E5" => "Microsoft 365 E5",
+        "Office_365_E1" => "Office 365 E1",
+        "Office_365_E3" => "Office 365 E3",
+        "Office_365_E5" => "Office 365 E5",
+        "Microsoft_Teams_EEA_New" | "Microsoft_Teams_Enterprise_New" => "Microsoft Teams Enterprise",
+        "EXCHANGESTANDARD_GOV" => "Exchange Online (Plan 1)",
         "O365_BUSINESS_ESSENTIALS" => "Microsoft 365 Business Basic",
         "O365_BUSINESS_PREMIUM" => "Microsoft 365 Business Standard",
         "SPB" => "Microsoft 365 Business Premium",
@@ -255,6 +269,17 @@ pub fn valid_upn(upn: &str) -> bool {
         && u.chars().all(|c| c.is_alphanumeric() || "@.-_'+".contains(c))
 }
 
+/// Revendication `roles` d'un jeton JWT (partie centrale en base64url), sans vérifier sa signature :
+/// sert seulement à afficher les permissions accordées, jamais à une décision d'accès.
+pub fn token_roles(token: &str) -> Vec<String> {
+    use base64::Engine;
+    let Some(payload) = token.split('.').nth(1) else { return Vec::new() };
+    let Ok(raw) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')) else { return Vec::new() };
+    serde_json::from_slice::<Value>(&raw).ok()
+        .and_then(|v| v.get("roles").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()))
+        .unwrap_or_default()
+}
+
 /// Corps de `assignLicense` : une licence ajoutée ou retirée.
 pub fn assign_body(add: Option<&str>, remove: Option<&str>) -> Value {
     serde_json::json!({
@@ -283,19 +308,44 @@ impl M365Client {
         Ok(parse_skus(&self.graph("/subscribedSkus").await?))
     }
 
-    /// Compte Microsoft 365 par UPN ; `None` s'il n'existe pas (pas encore synchronisé, autre UPN…).
-    pub async fn cloud_user(&self, upn: &str) -> Result<Option<CloudUser>> {
+    /// Permissions d'application effectivement accordées (revendication `roles` du jeton d'accès).
+    pub async fn granted_roles(&self) -> Result<Vec<String>> {
+        if !self.configured() { return Ok(Vec::new()); }
+        Ok(token_roles(&self.access_token().await?))
+    }
+
+    /// Compte Microsoft 365 rapproché d'un compte AD : par UPN, puis (UPN différent dans Microsoft 365, ex.
+    /// suffixe `.local` non routable) par l'UPN AD enregistré par la synchronisation, puis par identifiant AD.
+    /// `None` s'il n'existe pas (pas encore synchronisé…). Un résultat ambigu n'est jamais retenu.
+    pub async fn cloud_user(&self, upn: &str) -> Result<Option<CloudUser>> { self.cloud_user_for(upn, "").await }
+
+    pub async fn cloud_user_for(&self, upn: &str, sam: &str) -> Result<Option<CloudUser>> {
         if !self.configured() { return Ok(None); }
         if !valid_upn(upn) { return Err(AdError::M365(format!("identifiant de connexion inutilisable : {upn}"))); }
+        const SELECT: &str = "id,userPrincipalName,onPremisesUserPrincipalName,displayName,accountEnabled,usageLocation,assignedLicenses";
         let token = self.access_token().await?;
         let resp = self.http.get(format!("{}/users/{}", self.graph_base, upn.trim()))
-            .query(&[("$select", "id,userPrincipalName,displayName,accountEnabled,usageLocation,assignedLicenses")])
-            .bearer_auth(token).send().await.map_err(|e| AdError::M365(network_error(e)))?;
+            .query(&[("$select", SELECT)])
+            .bearer_auth(&token).send().await.map_err(|e| AdError::M365(network_error(e)))?;
         let status = resp.status().as_u16();
-        if status == 404 { return Ok(None); }
         let body: Value = resp.json().await.unwrap_or_default();
-        if !(200..300).contains(&status) { return Err(AdError::M365(explain_graph_error(status, &body))); }
-        Ok(parse_cloud_user(&body))
+        if status != 404 {
+            if !(200..300).contains(&status) { return Err(AdError::M365(explain_graph_error(status, &body))); }
+            return Ok(parse_cloud_user(&body));
+        }
+        // Repli : requête avancée (ConsistencyLevel: eventual) sur l'identité AD synchronisée.
+        let quote = |v: &str| v.replace('\'', "''");
+        let mut filters = vec![format!("onPremisesUserPrincipalName eq '{}'", quote(upn.trim()))];
+        if crate::models::validate_sam(sam).is_ok() { filters.push(format!("onPremisesSamAccountName eq '{}'", quote(sam.trim()))); }
+        for filter in filters {
+            let resp = self.http.get(format!("{}/users", self.graph_base))
+                .query(&[("$filter", filter.as_str()), ("$select", SELECT), ("$count", "true"), ("$top", "2")])
+                .header("ConsistencyLevel", "eventual").bearer_auth(&token).send().await.map_err(|e| AdError::M365(network_error(e)))?;
+            if !resp.status().is_success() { continue; }
+            let body: Value = resp.json().await.unwrap_or_default();
+            if let Some([one]) = body.get("value").and_then(Value::as_array).map(Vec::as_slice) { return Ok(parse_cloud_user(one)); }
+        }
+        Ok(None)
     }
 
     /// Ajoute ou retire une licence (`assignLicense`) sur le compte d'identifiant Graph `user_id`.
@@ -382,11 +432,20 @@ pub fn parse_organization(body: &Value) -> OrganizationInfo {
     }
 }
 
-/// Vue Graph des comptes (lecture seule) : licences gaspillées et UPN pour le rapprochement avec l'AD.
+/// Vue Graph des comptes (lecture seule) : licences gaspillées, classement des comptes et UPN pour le
+/// rapprochement avec l'AD.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UsersOverview {
     pub wasted: usize,
+    /// UPN de rapprochement : l'UPN **AD** enregistré par la synchronisation (`onPremisesUserPrincipalName`)
+    /// pour un compte synchronisé, sinon l'UPN Microsoft 365. Invités exclus.
     pub upns: Vec<String>,
+    /// Boîtes partagées probables : membre, sans licence, connexion bloquée, avec une adresse.
+    pub shared: Vec<String>,
+    /// Comptes actifs (connexion autorisée) sans aucune licence : (nom, UPN).
+    pub unlicensed: Vec<(String, String)>,
+    /// Comptes invités (externes), jamais listés.
+    pub guests: usize,
     /// Plus de 999 comptes : seule la première page de Graph est lue.
     pub truncated: bool,
 }
@@ -395,18 +454,30 @@ impl M365Client {
     /// GET uniquement, aucune écriture Graph.
     pub async fn users_overview(&self) -> Result<UsersOverview> {
         if !self.configured() { return Ok(UsersOverview::default()); }
-        let body = self.graph("/users?$select=userPrincipalName,accountEnabled,assignedLicenses&$top=999").await?;
+        let body = self.graph("/users?$select=displayName,mail,userPrincipalName,onPremisesUserPrincipalName,accountEnabled,assignedLicenses,userType&$top=999").await?;
         Ok(parse_graph_users(&body))
     }
 }
 
-/// Réponse `/users` -> licences gaspillées + UPN (comptes invités `#EXT#` exclus).
+/// Réponse `/users` -> licences gaspillées, classement (boîtes partagées, comptes sans licence, invités) et UPN.
 pub fn parse_graph_users(body: &Value) -> UsersOverview {
-    let upns = body.get("value").and_then(Value::as_array).map(|items| items.iter()
-        .filter_map(|u| u.get("userPrincipalName").and_then(Value::as_str))
-        .filter(|u| !u.contains("#EXT#"))
-        .map(str::to_string).collect()).unwrap_or_default();
-    UsersOverview { wasted: count_wasted_licenses(body), upns, truncated: body.get("@odata.nextLink").is_some() }
+    let mut o = UsersOverview { wasted: count_wasted_licenses(body), truncated: body.get("@odata.nextLink").is_some(), ..Default::default() };
+    let s = |u: &Value, k: &str| u.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    for u in body.get("value").and_then(Value::as_array).into_iter().flatten() {
+        let upn = s(u, "userPrincipalName");
+        if upn.contains("#EXT#") || s(u, "userType").eq_ignore_ascii_case("Guest") { o.guests += 1; continue; }
+        let onprem = s(u, "onPremisesUserPrincipalName");
+        o.upns.push(if onprem.is_empty() { upn.clone() } else { onprem });
+        let licensed = u.get("assignedLicenses").and_then(Value::as_array).is_some_and(|v| !v.is_empty());
+        if licensed { continue; }
+        let enabled = u.get("accountEnabled").and_then(Value::as_bool).unwrap_or(false);
+        let mail = s(u, "mail");
+        if !enabled && !mail.is_empty() { o.shared.push(mail); }
+        else if enabled { o.unlicensed.push((s(u, "displayName"), upn)); }
+    }
+    o.shared.sort_by_key(|m| m.to_lowercase());
+    o.unlicensed.sort_by_key(|(n, _)| n.to_lowercase());
+    o
 }
 
 /// Écarts d'UPN entre AD et Graph (comparaison insensible à la casse, résultat trié).
@@ -471,11 +542,37 @@ mod tests {
             {"userPrincipalName":"ext_x#EXT#@selest.onmicrosoft.com","accountEnabled":true,"assignedLicenses":[]}
         ]});
         let o = parse_graph_users(&body);
-        assert_eq!((o.wasted, o.upns.len(), o.truncated), (2, 2, false));
+        assert_eq!((o.wasted, o.upns.len(), o.truncated, o.guests), (2, 2, false, 1));
         assert!(parse_graph_users(&json!({"value": [], "@odata.nextLink": "x"})).truncated);
         let d = compare_upns(&["jean@exemple.fr".into(), "bob@exemple.fr".into()], &o.upns);
         assert_eq!((d.common, d.only_ad.clone(), d.only_graph.clone()),
             (1, vec!["bob@exemple.fr".to_string()], vec!["marie@exemple.fr".to_string()]));
+    }
+
+    #[test]
+    fn accounts_are_classified_and_matched_on_the_ad_upn() {
+        let body = json!({"value": [
+            {"displayName":"Contact","mail":"contact@exemple.fr","userPrincipalName":"contact@exemple.fr","accountEnabled":false,"assignedLicenses":[],"userType":"Member"},
+            {"displayName":"Paul","mail":"paul@exemple.fr","userPrincipalName":"paul@exemple.fr","accountEnabled":true,"assignedLicenses":[],"userType":"Member"},
+            {"displayName":"Invité","mail":"x@gmail.com","userPrincipalName":"x_gmail.com#EXT#@t.onmicrosoft.com","accountEnabled":true,"assignedLicenses":[],"userType":"Guest"},
+            {"displayName":"Poste","userPrincipalName":"asus-pc3@t.onmicrosoft.com","onPremisesUserPrincipalName":"asus-pc3@exemple.local","accountEnabled":true,"assignedLicenses":[{"skuId":"a"}],"userType":"Member"}
+        ]});
+        let o = parse_graph_users(&body);
+        assert_eq!(o.shared, ["contact@exemple.fr"], "connexion bloquée + sans licence = boîte partagée");
+        assert_eq!(o.unlicensed, [("Paul".to_string(), "paul@exemple.fr".to_string())]);
+        assert_eq!(o.guests, 1, "invité jamais listé");
+        let d = compare_upns(&["asus-pc3@exemple.local".into()], &o.upns);
+        assert_eq!((d.common, d.only_ad.len()), (1, 0), "rapproché par l'UPN AD synchronisé");
+    }
+
+    #[test]
+    fn eea_licences_and_token_roles() {
+        assert_eq!(sku_label("Microsoft_365_Business_Basic_EEA_(no_Teams)"), "Microsoft 365 Business Basic (sans Teams)");
+        assert_eq!(sku_label("O365_BUSINESS_PREMIUM"), "Microsoft 365 Business Standard");
+        use base64::Engine;
+        let p = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"roles":["User.Read.All","LicenseAssignment.ReadWrite.All"]}"#);
+        assert_eq!(token_roles(&format!("h.{p}.s")), ["User.Read.All", "LicenseAssignment.ReadWrite.All"]);
+        assert!(token_roles("opaque").is_empty());
     }
 
     #[test]

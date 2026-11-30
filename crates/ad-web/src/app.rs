@@ -1404,7 +1404,7 @@ async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Que
     let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), user.dn.clone());
     let profile = run_blocking(move || dir.user_profile(&c2, &dn)).await.ok().flatten();
     let licenses = if ctx.role.allows(Permission::ManageLicenses) && st.m365.configured() {
-        Some(license_view(&st, profile.as_ref().map(|p| p.upn.as_str()).unwrap_or("")).await)
+        Some(license_view(&st, profile.as_ref().map(|p| p.upn.as_str()).unwrap_or(""), &user.sam_account_name).await)
     } else { None };
     html(StatusCode::OK, h::user_detail_full(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete), fav, &ous, &ctx.base_dn,
         profile.as_ref(), licenses.as_ref()))
@@ -1458,9 +1458,9 @@ async fn user_rename(State(st): State<AppState>, headers: header::HeaderMap, For
 }
 
 /// Licences Microsoft 365 du compte AD d'UPN `upn` (rapprochement par l'identifiant de connexion).
-async fn license_view(st: &AppState, upn: &str) -> h::LicenseView {
+async fn license_view(st: &AppState, upn: &str, sam: &str) -> h::LicenseView {
     if upn.trim().is_empty() { return h::LicenseView::Error("identifiant de connexion (UPN) absent dans l'AD : impossible de retrouver le compte Microsoft 365".into()); }
-    let (skus, user) = tokio::join!(st.m365.skus(), st.m365.cloud_user(upn));
+    let (skus, user) = tokio::join!(st.m365.skus(), st.m365.cloud_user_for(upn, sam));
     match (skus, user) {
         (Err(e), _) | (_, Err(e)) => h::LicenseView::Error(e.to_string()),
         (Ok(_), Ok(None)) => h::LicenseView::NotFound(upn.to_string()),
@@ -1489,12 +1489,14 @@ async fn user_license(State(st): State<AppState>, headers: header::HeaderMap, Fo
     if event == "license_remove" && f.confirm != "1" { return refuse(StatusCode::BAD_REQUEST, "Cochez la case de confirmation pour retirer la licence."); }
     if !st.m365.configured() { return refuse(StatusCode::BAD_REQUEST, "Microsoft 365 n'est pas connecté (page Microsoft 365)."); }
     let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    let dn2 = f.dn.clone(); let dir2 = st.directory.clone(); let c3 = w.ctx.clone();
+    let sam = run_blocking(move || dir2.get_user(&c3, &dn2)).await.ok().flatten().map(|u| u.sam_account_name).unwrap_or_default();
     let upn = match run_blocking(move || dir.user_profile(&c2, &dn)).await {
         Ok(Some(p)) if !p.upn.trim().is_empty() => p.upn,
         Ok(_) => return refuse(StatusCode::BAD_REQUEST, "Compte sans identifiant de connexion (UPN) dans l'AD."),
         Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e.to_string()),
     };
-    let (skus, user) = tokio::join!(st.m365.skus(), st.m365.cloud_user(&upn));
+    let (skus, user) = tokio::join!(st.m365.skus(), st.m365.cloud_user_for(&upn, &sam));
     let (skus, user) = match (skus, user) {
         (Ok(s), Ok(Some(u))) => (s, u),
         (Ok(_), Ok(None)) => return refuse(StatusCode::NOT_FOUND, &format!("Aucun compte Microsoft 365 pour {upn}.")),
@@ -2743,43 +2745,51 @@ async fn m365_page(State(st): State<AppState>, headers: header::HeaderMap) -> Re
     if let Some(f) = flow.as_ref().filter(|f| f.active()) {
         return html(StatusCode::OK, h::m365_flow_page(&session.csrf, &f.stage, can_manage));
     }
+    let license_write = if st.m365.configured() {
+        st.m365.granted_roles().await.ok().map(|r| r.iter().any(|x| x == "LicenseAssignment.ReadWrite.All"))
+    } else { None };
     let view = h::M365View { creds: st.m365.credentials(), configured: st.m365.configured(), can_manage,
-        flow: flow.map(|f| f.stage), app_name: crate::m365_setup::app_name() };
+        flow: flow.map(|f| f.stage), app_name: crate::m365_setup::app_name(), license_write };
     let conn = h::m365_connection_card(&session.csrf, &view);
     if !view.configured {
         return html(StatusCode::OK, h::m365_page(&session.csrf, &conn, None));
     }
     let licenses = match st.m365.license_usage().await {
-        Ok(v)=>format!("<table><thead><tr><th>SKU</th><th>Attribuées</th><th>Achetées</th><th>Libres</th></tr></thead><tbody>{}</tbody></table>",
-            v.iter().map(|l|format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                security::escape_html(&l.sku),l.assigned,l.purchased,l.available)).collect::<String>()),
+        Ok(v)=>format!("<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">Licence</th><th scope=\"col\">Attribuées</th><th scope=\"col\">Achetées</th><th scope=\"col\">Libres</th></tr></thead><tbody>{}</tbody></table></div>",
+            v.iter().map(|l|format!("<tr><td data-label=\"Licence\"><strong>{}</strong><div class=\"sub\">{}</div></td><td data-label=\"Attribuées\">{}</td><td data-label=\"Achetées\">{}</td><td data-label=\"Libres\">{}</td></tr>",
+                security::escape_html(&ad_core::m365::sku_label(&l.sku)), security::escape_html(&l.sku), l.assigned, l.purchased,
+                if l.available <= 0 && l.purchased > 0 { format!("<span class=\"badge warn\">{}</span>", l.available) } else { l.available.to_string() })).collect::<String>()),
         Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
     };
-    let mailboxes = match st.m365.shared_mailboxes().await {
-        Ok(v)=>format!("<ul>{}</ul>",v.iter().map(|m|format!("<li>{}</li>",security::escape_html(&m.address))).collect::<String>()),
-        Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
-    };
-    // F7 : licences gaspillées (comptes désactivés qui consomment un SKU) + rapprochement UPN AD/Graph.
+    // Comptes Microsoft 365 : boîtes partagées, comptes actifs sans licence, rapprochement avec l'AD.
+    let (mut mailboxes, mut unlicensed) = (String::from("<p class=\"muted\">Indisponible.</p>"), String::new());
     let mut upn_block = String::from("<p class=\"muted\">Indisponible.</p>");
+    let li = |v:&[String]| v.iter().map(|u|format!("<li>{}</li>",security::escape_html(u))).collect::<String>();
     match (st.m365.users_overview().await, session.active_context()) {
-        (Ok(ov), Some(ctx)) => {
-            let dir=st.directory.clone(); let c2=ctx.clone();
-            match run_blocking(move||dir.list_upns(&c2,1000)).await {
-                Ok(ad)=>{
-                    let diff = ad_core::m365::compare_upns(&ad.upns, &ov.upns);
-                    let li = |v:&[String]| v.iter().map(|u|format!("<li>{}</li>",security::escape_html(u))).collect::<String>();
-                    upn_block = format!(
-                        "<p>Licences gaspillées (comptes désactivés avec licence) : <strong>{}</strong> · UPN communs : <strong>{}</strong>{}.</p>\
-<p>Uniquement dans l'AD : <ul>{}</ul></p><p>Uniquement dans Graph : <ul>{}</ul></p>",
-                        ov.wasted, diff.common,
-                        if ad.truncated || ov.truncated { " (liste tronquée)" } else { "" },
-                        li(&diff.only_ad), li(&diff.only_graph));
+        (Ok(ov), ctx) => {
+            mailboxes = if ov.shared.is_empty() { "<p class=\"muted\">Aucune.</p>".to_string() } else {
+                format!("<ul>{}</ul><p class=\"hint\">Comptes sans licence dont la connexion est bloquée et qui ont une adresse : c'est le profil d'une boîte partagée. Microsoft Graph ne permet pas de le confirmer sans Exchange.</p>", li(&ov.shared)) };
+            unlicensed = if ov.unlicensed.is_empty() { String::new() } else {
+                format!("<div class=\"card\"><div class=\"card-header\"><h2 class=\"card-title\">Comptes actifs sans licence</h2><span class=\"muted\">{n}</span></div><details><summary>Voir les {n} compte(s)</summary><ul>{items}</ul></details><p class=\"hint\">Connexion autorisée mais aucune licence : pas de messagerie ni d'Office. Attribuez une licence depuis la fiche de l'utilisateur, ou bloquez le compte s'il ne sert plus.</p></div>",
+                    n=ov.unlicensed.len(), items=ov.unlicensed.iter().map(|(n,u)| format!("<li>{} <span class=\"muted\">{}</span></li>", security::escape_html(n), security::escape_html(u))).collect::<String>()) };
+            if let Some(ctx) = ctx {
+                let dir=st.directory.clone(); let c2=ctx.clone();
+                match run_blocking(move||dir.list_upns(&c2,1000)).await {
+                    Ok(ad)=>{
+                        let diff = ad_core::m365::compare_upns(&ad.upns, &ov.upns);
+                        upn_block = format!(
+                            "<p>Licences gaspillées (comptes bloqués avec licence) : <strong>{}</strong> · comptes rapprochés : <strong>{}</strong>{} · invités : {}.</p>\
+<details><summary>Uniquement dans l'AD ({})</summary><ul>{}</ul><p class=\"hint\">Comptes non synchronisés (hors du périmètre d'Entra Connect, ou créés récemment).</p></details>\
+<details><summary>Uniquement dans Microsoft 365 ({})</summary><ul>{}</ul><p class=\"hint\">Comptes créés directement dans Microsoft 365.</p></details>\
+<p class=\"hint\">Rapprochement sur l'UPN AD enregistré par la synchronisation : un compte dont l'identifiant diffère dans Microsoft 365 (suffixe .local, .onmicrosoft.com) est bien reconnu.</p>",
+                            ov.wasted, diff.common, if ad.truncated || ov.truncated { " (liste tronquée)" } else { "" }, ov.guests,
+                            diff.only_ad.len(), li(&diff.only_ad), diff.only_graph.len(), li(&diff.only_graph));
+                    }
+                    Err(e)=>{ upn_block = format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())); }
                 }
-                Err(e)=>{ upn_block = format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())); }
             }
         }
-        (Err(e), _) => { upn_block = format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())); }
-        _ => {}
+        (Err(e), _) => { let m = format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())); mailboxes = m.clone(); upn_block = m; }
     }
     let org = match st.m365.organization().await {
         Ok(o)=>format!("<dl class=\"props\"><dt>Organisation</dt><dd>{}</dd><dt>Synchronisation locale</dt><dd>{}</dd><dt>Dernière synchronisation</dt><dd>{}</dd></dl>",
@@ -2788,7 +2798,7 @@ async fn m365_page(State(st): State<AppState>, headers: header::HeaderMap) -> Re
             security::escape_html(o.on_premises_last_sync.as_deref().unwrap_or("—"))),
         Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
     };
-    html(StatusCode::OK, h::m365_page(&session.csrf, &conn, Some((&org, &licenses, &mailboxes, &upn_block))))
+    html(StatusCode::OK, h::m365_page(&session.csrf, &conn, Some((&org, &licenses, &mailboxes, &upn_block, &unlicensed))))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -7009,6 +7019,52 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
         (format!("http://{addr}/login"), format!("http://{addr}/graph"), calls)
+    }
+
+    #[tokio::test]
+    async fn m365_page_labels_licences_classifies_accounts_and_reads_granted_roles() {
+        use axum::http::{Method, Uri};
+        use base64::Engine;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"roles":["User.Read.All","LicenseAssignment.ReadWrite.All"]}"#);
+        let token = format!("h.{payload}.s");
+        let app_g = Router::new().fallback(move |method: Method, uri: Uri| {
+            let token = token.clone();
+            async move {
+                let (p, q) = (uri.path().to_string(), uri.query().unwrap_or("").to_string());
+                let r = match (method.as_str(), p.as_str()) {
+                    ("POST", x) if x.ends_with("/oauth2/v2.0/token") => json!({"access_token": token}),
+                    ("GET", "/graph/organization") => json!({"value":[{"displayName":"Test","onPremisesSyncEnabled":true}]}),
+                    ("GET", "/graph/subscribedSkus") => json!({"value":[{"skuId":"b","skuPartNumber":"Microsoft_365_Business_Basic_EEA_(no_Teams)","capabilityStatus":"Enabled","consumedUnits":3,"prepaidUnits":{"enabled":3}}]}),
+                    ("GET", "/graph/users") if q.contains("onPremisesSamAccountName") => json!({"value":[{"id":"11111111-2222-3333-4444-555555555555",
+                        "userPrincipalName":"jdupont@t.onmicrosoft.com","accountEnabled":true,"usageLocation":"FR","assignedLicenses":[{"skuId":"b"}]}]}),
+                    ("GET", "/graph/users") if q.contains("filter") => json!({"value":[]}),
+                    ("GET", "/graph/users") => json!({"value":[
+                        {"displayName":"Accueil","mail":"accueil@exemple.fr","userPrincipalName":"accueil@exemple.fr","accountEnabled":false,"assignedLicenses":[],"userType":"Member"},
+                        {"displayName":"Paul Actif","mail":"paul@exemple.fr","userPrincipalName":"paul@exemple.fr","accountEnabled":true,"assignedLicenses":[],"userType":"Member"},
+                        {"displayName":"Invité","mail":"invite@gmail.com","userPrincipalName":"invite_gmail.com#EXT#@t.onmicrosoft.com","accountEnabled":true,"assignedLicenses":[],"userType":"Guest"}]}),
+                    ("GET", x) if x.starts_with("/graph/users/") => return (StatusCode::NOT_FOUND, axum::Json(json!({}))).into_response(),
+                    _ => return (StatusCode::NOT_FOUND, axum::Json(json!({"error":{"message":format!("inattendu {method} {p}")}}))).into_response(),
+                };
+                axum::Json(r).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app_g).await.unwrap(); });
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path(), "");
+        let creds = ad_core::m365::M365Credentials { tenant_id: "11111111-2222-3333-4444-555555555555".into(),
+            client_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(), client_secret: "s".into(), ..Default::default() };
+        st.m365 = Arc::new(M365Client::with_endpoints(&format!("http://{addr}/login"), &format!("http://{addr}/graph"), creds));
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let (_, body) = get_body(&app, "/m365", &admin).await;
+        assert!(body.contains("Microsoft 365 Business Basic (sans Teams)") && body.contains("attribution des licences autorisée"), "{body}");
+        assert!(body.contains("accueil@exemple.fr") && body.contains("Comptes actifs sans licence") && body.contains("Paul Actif"));
+        assert!(!body.contains("invite@gmail.com") && !body.contains("invite_gmail"), "invité jamais affiché");
+        // Fiche : UPN différent dans Microsoft 365, compte retrouvé par l'identifiant AD synchronisé.
+        let (_, fiche) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode("CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local")), &admin).await;
+        assert!(fiche.contains("jdupont@t.onmicrosoft.com") && fiche.contains("Microsoft 365 Business Basic (sans Teams)"), "{fiche}");
     }
 
     #[tokio::test]

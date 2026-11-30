@@ -156,6 +156,18 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.26.0 — page Microsoft 365 corrigée sur un tenant réel
+
+1. Licences : noms commerciaux (variantes européennes « sans Teams » comprises), référence technique en sous-titre,
+   stock épuisé signalé.
+2. Permission d'attribution des licences lue dans le jeton (revendication `roles`) : « autorisée » ou « non
+   autorisée » avec la marche à suivre, au lieu d'un rappel permanent.
+3. Comptes Microsoft 365 classés : boîtes partagées probables (sans licence, connexion bloquée, avec adresse),
+   comptes actifs sans licence (nouvelle carte), invités exclus de toutes les listes.
+4. Rapprochement AD / Microsoft 365 sur l'UPN AD enregistré par la synchronisation (`onPremisesUserPrincipalName`) :
+   un compte dont l'UPN diffère (suffixe `.local`, `.onmicrosoft.com`) n'apparaît plus des deux côtés ; listes
+   repliables. Fiche utilisateur : compte Microsoft 365 retrouvé aussi par UPN AD ou identifiant AD synchronisés.
+
 ## CI gratuite (v1.25.0)
 
 - CI des PR et publication compilées sous Linux, l'exécutable Windows par MinGW (`x86_64-pc-windows-gnu`) :

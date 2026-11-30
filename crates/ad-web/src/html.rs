@@ -1102,6 +1102,8 @@ pub struct M365View {
     pub flow: Option<crate::m365_setup::Stage>,
     /// Nom de l'application qui sera créée dans Entra ID.
     pub app_name: String,
+    /// Permission `LicenseAssignment.ReadWrite.All` lue dans le jeton : `None` = non vérifiée.
+    pub license_write: Option<bool>,
 }
 
 fn m365_action(csrf: &str, action: &str, label: &str, class: &str) -> String {
@@ -1150,8 +1152,12 @@ pub fn m365_connection_card(csrf: &str, v: &M365View) -> String {
 <p class="hint">AD Web oublie les identifiants. L'application reste dans Entra ID : la supprimer là-bas pour révoquer l'accès.</p>
 <label><input type="checkbox" name="confirm" value="1" required> confirmer</label> <button type="submit" class="danger">Déconnecter Microsoft 365</button></form></details>"#, c = e(csrf)) };
         let replace = if c.source == "environnement" { format!("<p>{start}</p>{}", m365_manual_form(csrf)) } else { String::new() };
-        let lic = if c.source == "environnement" { "<p class=\"hint\">Attribution des licences depuis les fiches : ajoutez la permission d'application <code>LicenseAssignment.ReadWrite.All</code> (consentement administrateur) à l'application déclarée dans M365_CLIENT_ID.</p>" }
-            else { "<p class=\"hint\">Attribution des licences depuis les fiches utilisateur : si la connexion date d'avant la v1.24.0, cliquez « Renouveler le secret » pour ajouter la permission <code>LicenseAssignment.ReadWrite.All</code> (compte Administrateur général).</p>" };
+        let lic = match (v.license_write, c.source == "environnement") {
+            (Some(true), _) => "<p><span class=\"badge ok\">attribution des licences autorisée</span> <span class=\"muted\">depuis la fiche de chaque utilisateur</span></p>".to_string(),
+            (Some(false), true) => "<p><span class=\"badge warn\">attribution des licences non autorisée</span> Ajoutez la permission d'application <code>LicenseAssignment.ReadWrite.All</code> (consentement administrateur) à l'application déclarée dans M365_CLIENT_ID.</p>".to_string(),
+            (Some(false), false) => "<p><span class=\"badge warn\">attribution des licences non autorisée</span> Cliquez « Renouveler le secret » avec un compte Administrateur général pour ajouter la permission <code>LicenseAssignment.ReadWrite.All</code>.</p>".to_string(),
+            (None, _) => String::new(),
+        };
         format!("<p>{} {}</p>{lic}{}{}", m365_action(csrf, "test", "Tester la connexion", ""), renew, replace, disconnect)
     };
     format!(r#"{outcome}<div class="card"><div class="card-header"><h2 class="card-title">Connexion</h2><span class="badge ok">Connecté</span></div>
@@ -1162,7 +1168,7 @@ pub fn m365_connection_card(csrf: &str, v: &M365View) -> String {
 fn m365_manual_form(csrf: &str) -> String {
     format!(r#"<details id="manuel"><summary>Saisie manuelle (application déjà créée dans Entra ID)</summary>
 <ol class="hint"><li>Entra ID → Inscriptions d'applications → Nouvelle inscription (compte de cette organisation uniquement).</li>
-<li>Autorisations d'API → Microsoft Graph → <em>Autorisations d'application</em> : <code>Organization.Read.All</code> et <code>User.Read.All</code>, puis « Accorder un consentement d'administrateur ».</li>
+<li>Autorisations d'API → Microsoft Graph → <em>Autorisations d'application</em> : <code>Organization.Read.All</code>, <code>User.Read.All</code> et <code>LicenseAssignment.ReadWrite.All</code> (attribution des licences), puis « Accorder un consentement d'administrateur ».</li>
 <li>Certificats &amp; secrets → Nouveau secret client : copier sa <strong>valeur</strong>.</li></ol>
 <form method="post" action="/m365/connect" autocomplete="off"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="manual">
 <label>ID de l'annuaire (tenant)<input name="tenant_id" required maxlength="128" placeholder="00000000-0000-0000-0000-000000000000 ou contoso.onmicrosoft.com" spellcheck="false"></label>
@@ -1192,12 +1198,12 @@ pub fn m365_flow_page(csrf: &str, stage: &crate::m365_setup::Stage, can_manage: 
 }
 
 /// Page `/m365` : connexion puis, si connecté, données Graph (organisation, licences, boîtes, UPN).
-pub fn m365_page(csrf:&str, conn:&str, data: Option<(&str, &str, &str, &str)>)->String {
+pub fn m365_page(csrf:&str, conn:&str, data: Option<(&str, &str, &str, &str, &str)>)->String {
     let data = match data {
         None => String::new(),
-        Some((org, licenses, mailboxes, upn)) => format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Organisation & synchronisation</h2></div>{org}</div>
+        Some((org, licenses, mailboxes, upn, unlicensed)) => format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Organisation & synchronisation</h2></div>{org}</div>
 <div class="card"><div class="card-header"><h2 class="card-title">Licences</h2></div>{licenses}</div><div class="card"><div class="card-header"><h2 class="card-title">Boîtes partagées</h2></div>{mailboxes}</div>
-<div class="card"><div class="card-header"><h2 class="card-title">Rapprochement UPN AD / Graph</h2></div>{upn}</div>"#),
+{unlicensed}<div class="card"><div class="card-header"><h2 class="card-title">Rapprochement AD / Microsoft 365</h2></div>{upn}</div>"#),
     };
     layout_at("/m365", "Microsoft 365", csrf, &format!("{conn}{data}"))
 }
