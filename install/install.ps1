@@ -105,7 +105,7 @@ if ($startName -and $startName -notmatch 'LocalSystem|SYST(E|è)ME') { $aclArgs 
 & icacls @aclArgs | Out-Null
 
 # 7. Secret de session (à enregistrer ensuite dans Vaultwarden par le technicien)
-$bytes = [Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+$bytes = New-Object byte[] 32; $rng = [Security.Cryptography.RandomNumberGenerator]::Create(); $rng.GetBytes($bytes); $rng.Dispose()
 $secret = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
 
 # 8. Configuration WinSW
@@ -185,16 +185,17 @@ try {
 
 # 9. Pare-feu
 $rule = Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue
-if ($rule) { Set-NetFirewallRule -DisplayName $FirewallRuleName -LocalPort "$HttpPort,$HttpsPort" -Protocol TCP }
-else { New-NetFirewallRule -DisplayName $FirewallRuleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort "$HttpPort,$HttpsPort" | Out-Null }
+if ($rule) { Set-NetFirewallRule -DisplayName $FirewallRuleName -LocalPort @($HttpPort, $HttpsPort) -Protocol TCP }
+else { New-NetFirewallRule -DisplayName $FirewallRuleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort @($HttpPort, $HttpsPort) | Out-Null }
 
 # 10. Service et contrôle de santé
 if ($existing) { Restart-Service -Name $ServiceName -Force } else { & $WinSwPath install $WinSwXml; Start-Service -Name $ServiceName }
 for ($i = 0; $i -lt 30; $i++) { if ((Get-Service $ServiceName).Status -eq 'Running') { break }; Start-Sleep -Seconds 1 }
-[Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
-$h = Invoke-WebRequest "http://127.0.0.1:$HttpPort/api/health" -UseBasicParsing -TimeoutSec 15
-$s = Invoke-WebRequest "https://127.0.0.1:$HttpsPort/api/health" -UseBasicParsing -TimeoutSec 15
-Assert-Ok ($h.Content -match '"status":"healthy"' -and $s.Content -match '"status":"healthy"') "Santé invalide HTTP=$($h.Content) HTTPS=$($s.Content)"
+# Sondes via curl.exe : Invoke-WebRequest de PowerShell 5.1 échoue sur ce TLS (rustls) même avec un certificat valide.
+$hc = (& curl.exe -s -m 15 "http://127.0.0.1:$HttpPort/api/health") -join ''
+$sc = (& curl.exe -sk -m 15 "https://127.0.0.1:$HttpsPort/api/health") -join ''
+Assert-Ok ($hc -match '"status":"healthy"' -and $sc -match '"status":"healthy"') "Santé invalide HTTP=$hc HTTPS=$sc"
+$s = [pscustomobject]@{ Content = $sc }
 Remove-Item -LiteralPath $submitOut, $submitErr, $cer -Force -ErrorAction SilentlyContinue
 Write-Output "INSTALL_OK url=https://$Fqdn`:$HttpsPort health=$($s.Content)"
 Write-Output 'ACTION_REQUISE: enregistrer le secret de session AD_SECRET_KEY dans Vaultwarden (voir notes du coffre).'
