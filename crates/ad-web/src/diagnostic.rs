@@ -179,12 +179,12 @@ mod tests {
 
     #[test]
     fn certificate_expiry_is_read_and_graded() {
-        let mut params = rcgen::CertificateParams::new(vec!["srvdc2022.selest.local".to_string()]).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["dc01.example.local".to_string()]).unwrap();
         params.not_after = rcgen::date_time_ymd(2099, 1, 1);
         let key = rcgen::KeyPair::generate().unwrap();
         let pem = params.self_signed(&key).unwrap().pem();
         let (_, sans, days) = cert_summary(pem.as_bytes()).unwrap();
-        assert_eq!(sans, vec!["srvdc2022.selest.local".to_string()]);
+        assert_eq!(sans, vec!["dc01.example.local".to_string()]);
         assert!(days > 365 * 50);
         assert_eq!((cert_level(-1), cert_level(10), cert_level(90)), (Level::Bad, Level::Warn, Level::Good));
         assert!(cert_summary(b"pas un certificat").is_err());

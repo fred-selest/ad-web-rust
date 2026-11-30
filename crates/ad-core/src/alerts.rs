@@ -49,7 +49,7 @@ mod tests {
     #[test]
     fn logs_once_per_change_with_system_actor_and_no_directory_write() {
         let dir = MockDirectory::default();
-        let ctx = dir.authenticate("localhost", 389, false, false, "DC=selest,DC=local", "admin", "x").unwrap();
+        let ctx = dir.authenticate("localhost", 389, false, false, "DC=example,DC=local", "admin", "x").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let audit = AuditLog::new(tmp.path(), 1_000_000).unwrap();
         let mut last = HashMap::new();
@@ -62,14 +62,14 @@ mod tests {
         assert_eq!(rows[0]["actor"], "system");
         assert!(rows[0]["detail"].as_str().unwrap().contains("verrouillés=1"));
         // L'état de l'annuaire a changé : nouvelle ligne.
-        dir.unlock_user(&ctx, "CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local").unwrap();
+        dir.unlock_user(&ctx, "CN=Marie Martin,OU=Utilisateurs,DC=example,DC=local").unwrap();
         assert_eq!(run_once(&dir, &audit, std::slice::from_ref(&ctx), 14, &mut last), 1);
     }
 
     #[test]
     fn unreadable_domain_is_skipped_without_logging() {
         let dir = MockDirectory::default();
-        let mut ghost = dir.authenticate("localhost", 389, false, false, "DC=selest,DC=local", "admin", "x").unwrap();
+        let mut ghost = dir.authenticate("localhost", 389, false, false, "DC=example,DC=local", "admin", "x").unwrap();
         ghost.domain = "inconnu.local".into();
         let tmp = tempfile::tempdir().unwrap();
         let audit = AuditLog::new(tmp.path(), 1_000_000).unwrap();

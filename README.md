@@ -44,7 +44,7 @@ AD_DATA_DIR=/tmp/adweb-rust \
 cargo run -p ad-web
 ```
 
-Connexion : serveur `localhost`, base `DC=selest,DC=local`, utilisateur `admin`, mot de passe
+Connexion : serveur `localhost`, base `DC=example,DC=local`, utilisateur `admin`, mot de passe
 n'importe quel secret non vide (`mauvais` est refusé). Les données de démonstration sont en mémoire.
 
 ## Démarrage contre un vrai Active Directory

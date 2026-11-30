@@ -100,7 +100,7 @@ pub fn status_label(flags: i32) -> &'static str {
 mod tests {
     use super::*;
 
-    const BASE: &str = "DC=selest,DC=local";
+    const BASE: &str = "DC=example,DC=local";
     const A: &str = "{31B2F340-016D-11D2-945F-00C04FB984F9}";
     const B: &str = "{6AC1786C-016F-11D2-945F-00C04FB984F9}";
 

@@ -2097,7 +2097,7 @@ pub fn certs_page(csrf: &str, list: &[crate::certs::CertStatus], age_secs: u64, 
     let banner = if sum.problems() == 0 { String::new() } else { format!("<div class=\"alert\">{}</div>", e(&cert_problem_text(&sum))) };
     let add = if can_edit { format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Ajouter des services</h2></div>
 <form method="post" action="/certificats/add"><input type="hidden" name="csrf_token" value="{c}">
-<label>Un service par ligne : <code>nom[:port] libellé</code> (port 443 par défaut)<textarea name="targets" rows="5" required placeholder="truenas.selest.local:444 Interface TrueNAS&#10;www.exemple.fr Site public"></textarea></label>
+<label>Un service par ligne : <code>nom[:port] libellé</code> (port 443 par défaut)<textarea name="targets" rows="5" required placeholder="truenas.example.local:444 Interface TrueNAS&#10;www.exemple.fr Site public"></textarea></label>
 <button type="submit">Ajouter</button></form>
 <p class="hint">AD Web se connecte au service et lit le certificat présenté, sans l'approuver ni envoyer de données. Le certificat du contrôleur (LDAPS) et celui d'AD Web sont suivis d'office.</p>
 <form method="post" action="/certificats/discover"><input type="hidden" name="csrf_token" value="{c}"><button type="submit" class="btn secondary">Détecter les services</button></form>
@@ -2130,7 +2130,7 @@ pub struct SitesView {
     pub holders: Vec<String>,
     /// Ports libérés (ou rendus) par AD Web.
     pub released: Option<crate::ports::Released>,
-    /// Compte d'ordinateur de ce serveur (`SRVDC2022$`).
+    /// Compte d'ordinateur de ce serveur (`DC01$`).
     pub computer: String,
     /// Dernières requêtes relayées.
     pub recent: Vec<crate::sites::Access>,
@@ -2493,8 +2493,8 @@ mod tests {
 
     #[test]
     fn directory_paths_are_readable_without_dn_jargon() {
-        assert_eq!(container_path("OU=Paris,OU=Compta,DC=selest,DC=local"), "Compta › Paris");
-        assert_eq!(container_path("DC=selest,DC=local"), "");
+        assert_eq!(container_path("OU=Paris,OU=Compta,DC=example,DC=local"), "Compta › Paris");
+        assert_eq!(container_path("DC=example,DC=local"), "");
         assert_eq!(location_of("CN=Dupont\\, Jean,OU=Compta,DC=x"), "Compta");
         assert_eq!(location_of("CN=Users,DC=x"), "Racine du domaine");
         assert_eq!(ou_depth("OU=Paris,OU=Compta,DC=x"), 1);
@@ -2573,9 +2573,9 @@ mod tests {
         assert_eq!(html.matches("action=\"/domains/switch\"").count(), 1, "pas de bouton Utiliser sur le domaine actif");
         assert!(!html.contains("b<x>") && html.contains("b&lt;x&gt;.local") && html.contains("LDAPS"));
         // Une lecture en échec n'empêche pas les autres cartes.
-        let details: DomainDetails = (Err("refus <x>".into()), Ok(vec![ad_core::models::FsmoRole { role: "Émulateur PDC".into(), server: "SRVDC2022".into(), site: "Site".into(), error: None }]), Ok(vec![]));
+        let details: DomainDetails = (Err("refus <x>".into()), Ok(vec![ad_core::models::FsmoRole { role: "Émulateur PDC".into(), server: "DC01".into(), site: "Site".into(), error: None }]), Ok(vec![]));
         let full = domains_page("tok", &[ctx("a.local")], "a.local", Some(&details));
-        assert!(full.contains("Lecture impossible : refus &lt;x&gt;") && full.contains("SRVDC2022") && full.contains("Aucun contrôleur"));
+        assert!(full.contains("Lecture impossible : refus &lt;x&gt;") && full.contains("DC01") && full.contains("Aucun contrôleur"));
     }
 
     #[test]
@@ -2641,6 +2641,6 @@ mod tests {
 
     #[test]
     fn urlencode_encodes_dn_separators() {
-        assert_eq!(urlencode("CN=Dupont,DC=selest"), "CN%3DDupont%2CDC%3Dselest");
+        assert_eq!(urlencode("CN=Dupont,DC=example"), "CN%3DDupont%2CDC%3Dexample");
     }
 }

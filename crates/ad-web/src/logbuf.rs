@@ -109,10 +109,10 @@ mod tests {
         let sub = tracing_subscriber::registry().with(CaptureLayer);
         tracing::subscriber::with_default(sub, || {
             tracing::debug!("ignoré-logbuf-test");
-            tracing::warn!(domain = "selest.local", "lecture impossible logbuf-test");
+            tracing::warn!(domain = "example.local", "lecture impossible logbuf-test");
         });
         let got = global().recent(Level::TRACE, CAPACITY);
-        assert!(got.iter().any(|l| l.level == Level::WARN && l.message == "lecture impossible logbuf-test domain=selest.local"), "{got:?}");
+        assert!(got.iter().any(|l| l.level == Level::WARN && l.message == "lecture impossible logbuf-test domain=example.local"), "{got:?}");
         assert!(!got.iter().any(|l| l.message.contains("ignoré-logbuf-test")));
     }
 }

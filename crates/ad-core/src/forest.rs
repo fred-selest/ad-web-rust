@@ -157,7 +157,7 @@ mod tests {
 
     fn ctx() -> AuthContext {
         AuthContext { id: "c".into(), server: "s".into(), port: 389, ssl: false, start_tls: false,
-            base_dn: "DC=selest,DC=local".into(), bind_dn: "SELEST\\jean".into(), domain: "selest.local".into(),
+            base_dn: "DC=example,DC=local".into(), bind_dn: "EXAMPLE\\jean".into(), domain: "example.local".into(),
             username: "jean".into(), role: Role::Operator, groups: vec![] }
     }
 
@@ -170,8 +170,8 @@ mod tests {
 
     #[test]
     fn fsmo_owner_is_read_from_ntds_settings_dn() {
-        let dn = "CN=NTDS Settings,CN=SRVDC2022,CN=Servers,CN=Default-First-Site-Name,CN=Sites,CN=Configuration,DC=selest,DC=local";
-        assert_eq!(fsmo_server(dn), "SRVDC2022");
+        let dn = "CN=NTDS Settings,CN=DC01,CN=Servers,CN=Default-First-Site-Name,CN=Sites,CN=Configuration,DC=example,DC=local";
+        assert_eq!(fsmo_server(dn), "DC01");
         assert_eq!(fsmo_site(dn), "Default-First-Site-Name");
         assert_eq!(fsmo_server("CN=autre"), "CN=autre");
         assert_eq!(fsmo_objects("DC=x")[3].1, "CN=RID Manager$,CN=System,DC=x");
@@ -198,14 +198,14 @@ mod tests {
     #[test]
     fn domain_name_keeps_only_domain_partitions() {
         // Valeurs standard AD : partitions DNS systemFlags=5, Configuration/Schéma=1, domaine=3.
-        let dns = attrs(&[("dnsRoot", "DomainDnsZones.SELEST.local"), ("nCName", "DC=DomainDnsZones,DC=selest,DC=local"), ("systemFlags", "5")]);
-        let forest_dns = attrs(&[("dnsRoot", "ForestDnsZones.SELEST.local"), ("nCName", "DC=ForestDnsZones,DC=selest,DC=local"), ("systemFlags", "5")]);
-        let conf = attrs(&[("cn", "Enterprise Configuration"), ("nCName", "CN=Configuration,DC=selest,DC=local"), ("systemFlags", "1")]);
-        let dom = attrs(&[("dnsRoot", "SELEST.local"), ("nETBIOSName", "SELEST"), ("nCName", "DC=selest,DC=local"), ("systemFlags", "3")]);
+        let dns = attrs(&[("dnsRoot", "DomainDnsZones.EXAMPLE.local"), ("nCName", "DC=DomainDnsZones,DC=example,DC=local"), ("systemFlags", "5")]);
+        let forest_dns = attrs(&[("dnsRoot", "ForestDnsZones.EXAMPLE.local"), ("nCName", "DC=ForestDnsZones,DC=example,DC=local"), ("systemFlags", "5")]);
+        let conf = attrs(&[("cn", "Enterprise Configuration"), ("nCName", "CN=Configuration,DC=example,DC=local"), ("systemFlags", "1")]);
+        let dom = attrs(&[("dnsRoot", "EXAMPLE.local"), ("nETBIOSName", "EXAMPLE"), ("nCName", "DC=example,DC=local"), ("systemFlags", "3")]);
         assert_eq!(domain_name(&dns), None);
         assert_eq!(domain_name(&forest_dns), None);
         assert_eq!(domain_name(&conf), None);
-        assert_eq!(domain_name(&dom).as_deref(), Some("SELEST.local"));
+        assert_eq!(domain_name(&dom).as_deref(), Some("EXAMPLE.local"));
     }
 
     #[test]

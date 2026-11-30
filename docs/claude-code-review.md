@@ -35,7 +35,7 @@ Revue statique uniquement. Aucun build, test ni exécution. Les numéros de lign
 
 **Correction.** Liste blanche côté serveur, TLS obligatoire, base DN dérivée.
 ```rust
-// config: AD_ALLOWED_SERVERS="dc1.selest.local:636,dc2..."
+// config: AD_ALLOWED_SERVERS="dc1.example.local:636,dc2..."
 fn allowed(cfg: &Config, host: &str, port: u16) -> bool {
     cfg.allowed_servers.iter().any(|s| s == &format!("{host}:{port}"))
 }
@@ -213,7 +213,7 @@ pub fn save(&self, s: Session) -> Result<()> { // ne réinsère que si l'id exis
 ### M5 — `user_detail` : DN non confiné
 `app.rs:308-318`, `ldap_dir.rs:183-187`
 
-Contrairement aux POST, `/users/detail` ne passe pas par `dn_within` : `dn` va tel quel comme base d'un search `Scope::Base`. Un utilisateur lit tout objet `user` visible par son compte hors du domaine actif (`CN=Configuration`, autre partition). L'aperçu d'offboarding utilise aussi un OU codé en dur `OU=Anciens,DC=selest,DC=local` (`app.rs:319`), faux pour un autre domaine.
+Contrairement aux POST, `/users/detail` ne passe pas par `dn_within` : `dn` va tel quel comme base d'un search `Scope::Base`. Un utilisateur lit tout objet `user` visible par son compte hors du domaine actif (`CN=Configuration`, autre partition). L'aperçu d'offboarding utilise aussi un OU codé en dur `OU=Anciens,DC=example,DC=local` (`app.rs:319`), faux pour un autre domaine.
 ```rust
 if !dn_within(&q.dn, &ctx.base_dn) { return page(StatusCode::FORBIDDEN, .., "DN hors du domaine actif."); }
 ```
@@ -339,7 +339,7 @@ Valider aussi l'existence de l'OU cible (`valid_ou` ne teste que la syntaxe, et 
 
 ### F7 — Détails d'hygiène
 - `ldap_dir.rs:134` : identifiant vide remplacé silencieusement par `"admin"`. Rejeter à la place.
-- `security.rs:83-89` : `dn_within` refuse les DN avec espace après la virgule (`CN=a, DC=x`) et accepte un sous-domaine enfant (`…,DC=enfant,DC=selest,DC=local`). Normaliser les RDN avant comparaison, via un parseur.
+- `security.rs:83-89` : `dn_within` refuse les DN avec espace après la virgule (`CN=a, DC=x`) et accepte un sous-domaine enfant (`…,DC=enfant,DC=example,DC=local`). Normaliser les RDN avant comparaison, via un parseur.
 - `escape_ldap_filter` échappe aussi `/` (inoffensif mais non requis par la RFC 4515).
 - `quick_search` avec requête vide produit `(cn=**)` : les erreurs sont ignorées (`if let Ok`), donc résultat vide muet. Rejeter les requêtes vides ou plus longues que 64 caractères.
 - `app.rs:725-726` : fonction `_unused` de silence de warnings à supprimer. Imports inutiles à nettoyer.

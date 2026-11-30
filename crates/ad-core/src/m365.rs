@@ -644,7 +644,7 @@ mod tests {
         let body = json!({"value": [
             {"userPrincipalName":"Jean@exemple.fr","accountEnabled":false,"assignedLicenses":[{"skuId":"a"},{"skuId":"b"}]},
             {"userPrincipalName":"marie@exemple.fr","accountEnabled":true,"assignedLicenses":[{"skuId":"a"}]},
-            {"userPrincipalName":"ext_x#EXT#@selest.onmicrosoft.com","accountEnabled":true,"assignedLicenses":[]}
+            {"userPrincipalName":"ext_x#EXT#@example.onmicrosoft.com","accountEnabled":true,"assignedLicenses":[]}
         ]});
         let o = parse_graph_users(&body);
         assert_eq!((o.wasted, o.upns.len(), o.truncated, o.guests), (2, 2, false, 1));
@@ -683,10 +683,10 @@ mod tests {
     #[test]
     fn parses_organization_payload() {
         let body = serde_json::json!({"value": [{
-            "displayName":"Selest","onPremisesSyncEnabled":true,"onPremisesLastSyncDateTime":"2026-11-26T07:00:00Z"
+            "displayName":"Exemple","onPremisesSyncEnabled":true,"onPremisesLastSyncDateTime":"2026-11-26T07:00:00Z"
         }]});
         let o = parse_organization(&body);
-        assert_eq!(o.display_name, "Selest");
+        assert_eq!(o.display_name, "Exemple");
         assert!(o.on_premises_sync_enabled);
         assert_eq!(o.on_premises_last_sync.as_deref(), Some("2026-11-26T07:00:00Z"));
         assert_eq!(parse_organization(&serde_json::json!({"value": []})), OrganizationInfo::default());
@@ -748,7 +748,7 @@ mod tests {
         let u = parse_cloud_user(&serde_json::json!({"id":"11111111-2222-3333-4444-555555555555","userPrincipalName":"j@x.fr",
             "accountEnabled":true,"usageLocation":"FR","assignedLicenses":[{"skuId":"a-1","disabledPlans":[]}]})).unwrap();
         assert_eq!((u.licenses.as_slice(), u.usage_location.as_str()), (["a-1".to_string()].as_slice(), "FR"));
-        assert!(valid_upn("jean.dupont@selest.fr") && valid_upn("o'neil@x.fr"));
+        assert!(valid_upn("jean.dupont@example.fr") && valid_upn("o'neil@x.fr"));
         for bad in ["", "sans-arobase", "a@b/../me", "a@b?x=1", "a@b#x", "a b@c"] { assert!(!valid_upn(bad), "{bad}"); }
         assert_eq!(assign_body(Some("a-1"), None).to_string(), r#"{"addLicenses":[{"disabledPlans":[],"skuId":"a-1"}],"removeLicenses":[]}"#);
         assert_eq!(assign_body(None, Some("a-1")).to_string(), r#"{"addLicenses":[],"removeLicenses":["a-1"]}"#);

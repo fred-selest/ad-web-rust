@@ -112,13 +112,13 @@ impl TemplateStore {
 mod tests {
     use super::*;
 
-    const BASE: &str = "DC=selest,DC=local";
+    const BASE: &str = "DC=example,DC=local";
 
     #[test]
     fn validation_bounds_groups_and_domain() {
         let t = UserTemplate { name: "Compta".into(), ou: format!("OU=Compta,{BASE}"), ..Default::default() };
-        let ok = validate_template(t.clone(), "Compta\n\n CN=Direction,CN=Users,DC=selest,DC=local \ncompta", BASE).unwrap();
-        assert_eq!(ok.groups, vec!["Compta".to_string(), "CN=Direction,CN=Users,DC=selest,DC=local".into()]);
+        let ok = validate_template(t.clone(), "Compta\n\n CN=Direction,CN=Users,DC=example,DC=local \ncompta", BASE).unwrap();
+        assert_eq!(ok.groups, vec!["Compta".to_string(), "CN=Direction,CN=Users,DC=example,DC=local".into()]);
         assert!(validate_template(t.clone(), "CN=X,DC=autre,DC=local", BASE).is_err());
         let bad_ou = UserTemplate { ou: "OU=X,DC=autre,DC=local".into(), ..t.clone() };
         assert!(validate_template(bad_ou, "", BASE).is_err());

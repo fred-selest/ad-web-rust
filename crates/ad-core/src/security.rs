@@ -43,7 +43,7 @@ pub fn escape_dn_value(value: &str) -> String {
     out
 }
 
-/// « DC=laprovidence,DC=local » -> « laprovidence.local »
+/// « DC=example,DC=local » -> « example.local »
 pub fn domain_key(base_dn: &str) -> String {
     base_dn
         .split(',')
@@ -60,7 +60,7 @@ pub fn domain_key(base_dn: &str) -> String {
         .join(".")
 }
 
-/// « laprovidence.local » -> « DC=laprovidence,DC=local »
+/// « example.local » -> « DC=example,DC=local »
 pub fn base_dn_of(dns_name: &str) -> String {
     dns_name
         .trim()
@@ -133,11 +133,11 @@ mod dn_tests {
 
     #[test]
     fn dn_must_stay_inside_base() {
-        assert!(dn_within("CN=Jean,OU=Users,DC=selest,DC=local", "DC=selest,DC=local"));
-        assert!(dn_within("DC=selest,DC=local", "DC=selest,DC=local"));
-        assert!(!dn_within("CN=Admin,DC=autre,DC=local", "DC=selest,DC=local"));
-        assert!(!dn_within("CN=Jean,DC=selest,DC=local,DC=evil", "DC=selest,DC=local"));
-        assert!(!dn_within("CN=*(objectClass=*),DC=selest,DC=local", "DC=selest,DC=local"));
+        assert!(dn_within("CN=Jean,OU=Users,DC=example,DC=local", "DC=example,DC=local"));
+        assert!(dn_within("DC=example,DC=local", "DC=example,DC=local"));
+        assert!(!dn_within("CN=Admin,DC=autre,DC=local", "DC=example,DC=local"));
+        assert!(!dn_within("CN=Jean,DC=example,DC=local,DC=evil", "DC=example,DC=local"));
+        assert!(!dn_within("CN=*(objectClass=*),DC=example,DC=local", "DC=example,DC=local"));
     }
 }
 
@@ -260,9 +260,9 @@ mod tests {
 
     #[test]
     fn domain_conversions_roundtrip() {
-        assert_eq!(domain_key("DC=laprovidence,DC=local"), "laprovidence.local");
-        assert_eq!(base_dn_of("laprovidence.local"), "DC=laprovidence,DC=local");
-        assert_eq!(netbios_of("LAPROVIDENCE\\admin"), "LAPROVIDENCE");
+        assert_eq!(domain_key("DC=example,DC=local"), "example.local");
+        assert_eq!(base_dn_of("example.local"), "DC=example,DC=local");
+        assert_eq!(netbios_of("EXAMPLE\\admin"), "EXAMPLE");
     }
 
     #[test]

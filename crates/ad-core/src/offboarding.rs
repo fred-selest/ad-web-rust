@@ -279,7 +279,7 @@ mod tests {
 
     fn user() -> User {
         User {
-            dn: "CN=Jean,OU=Users,DC=selest,DC=local".into(),
+            dn: "CN=Jean,OU=Users,DC=example,DC=local".into(),
             sam_account_name: "jdupont".into(), display_name: "Jean Dupont".into(),
             email: "jean@exemple.fr".into(), enabled: true, locked: false,
             password_never_expires: false, last_logon: None,
@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn plan_has_four_real_non_destructive_steps() {
-        let plan = build_offboard_plan(&user(), "OU=Anciens,DC=selest,DC=local");
+        let plan = build_offboard_plan(&user(), "OU=Anciens,DC=example,DC=local");
         assert_eq!(plan.len(), 4);
         assert!(plan.iter().all(|s| !s.action.contains("delete") && s.action != "convert_mailbox"));
     }
@@ -312,7 +312,7 @@ mod tests {
     }
 
     fn report() -> OffboardReport {
-        let mut r = OffboardReport::new("admin", "selest.local", &user(), "OU=Anciens,DC=selest,DC=local");
+        let mut r = OffboardReport::new("admin", "example.local", &user(), "OU=Anciens,DC=example,DC=local");
         r.steps = vec![
             StepRecord { action: "disable".into(), ok: true, detail: "d".into() },
             StepRecord { action: "reset_password".into(), ok: true, detail: "p".into() },
@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn report_captures_origin_and_computes_undo_from_completed_steps_only() {
         let r = report();
-        assert_eq!(r.original_ou, "OU=Users,DC=selest,DC=local");
+        assert_eq!(r.original_ou, "OU=Users,DC=example,DC=local");
         assert_eq!(r.original_groups.len(), 2);
         let undo: Vec<String> = r.pending_undo().into_iter().map(|s| s.action).collect();
         // « move » a échoué : pas de restore_ou ; ordre inverse de l'exécution.
@@ -356,12 +356,12 @@ mod tests {
         store.save(&r).unwrap();
         let path = dir.path().join("offboard").join(format!("{}.json", r.id));
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("original_groups") && raw.contains("OU=Users,DC=selest,DC=local"));
+        assert!(raw.contains("original_groups") && raw.contains("OU=Users,DC=example,DC=local"));
         assert!(!raw.to_ascii_lowercase().contains("new_password"));
         assert!(!raw.to_ascii_lowercase().contains("mot_de_passe"));
         assert_eq!(store.load(&r.id).unwrap(), r);
         assert!(!dir.path().join("offboard").join(format!("{}.json.tmp", r.id)).exists());
-        assert_eq!(store.list("SELEST.local", 10).unwrap().len(), 1);
+        assert_eq!(store.list("EXAMPLE.local", 10).unwrap().len(), 1);
         assert!(store.list("autre.local", 10).unwrap().is_empty());
     }
 
@@ -382,17 +382,17 @@ mod tests {
         r.status = ReportStatus::Partial;
         store.save(&r).unwrap();
         assert!(store.begin_undo(&r.id, "autre.local").is_err());
-        let claimed = store.begin_undo(&r.id, "selest.local").unwrap();
+        let claimed = store.begin_undo(&r.id, "example.local").unwrap();
         assert_eq!(claimed.status, ReportStatus::Undoing);
         // Second envoi : refusé tant que l'annulation n'est pas terminée.
-        assert!(store.begin_undo(&r.id, "selest.local").is_err());
+        assert!(store.begin_undo(&r.id, "example.local").is_err());
         let mut done = claimed;
         done.status = ReportStatus::Undone;
         store.save(&done).unwrap();
-        assert!(store.begin_undo(&r.id, "selest.local").is_err());
+        assert!(store.begin_undo(&r.id, "example.local").is_err());
         // Un départ encore « en cours » n'est pas annulable.
-        let fresh = OffboardReport::new("a", "selest.local", &user(), "OU=X,DC=selest,DC=local");
+        let fresh = OffboardReport::new("a", "example.local", &user(), "OU=X,DC=example,DC=local");
         store.save(&fresh).unwrap();
-        assert!(store.begin_undo(&fresh.id, "selest.local").is_err());
+        assert!(store.begin_undo(&fresh.id, "example.local").is_err());
     }
 }

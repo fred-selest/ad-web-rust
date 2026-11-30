@@ -2466,7 +2466,7 @@ async fn sites_add(State(st): State<AppState>, headers: header::HeaderMap, Form(
     if let Err(r) = require_write_perm(&st, &w, "sites_add", Permission::ManageUpdates) { return r; }
     let name = f.name.trim().trim_end_matches('.').to_ascii_lowercase();
     if !sites::valid_name(&name) {
-        note_action("warn", "Nom invalide : indiquer le nom complet, par exemple os.selest.local.");
+        note_action("warn", "Nom invalide : indiquer le nom complet, par exemple os.example.local.");
         return redirect("/sites");
     }
     let up = match sites::parse_upstream(&f.upstream) { Ok(u) => u, Err(e) => { note_action("warn", &format!("Adresse interne refusée : {e}")); return redirect("/sites"); } };
@@ -2582,7 +2582,7 @@ async fn sites_renew(State(st): State<AppState>, headers: header::HeaderMap, For
     redirect("/sites")
 }
 
-/// Compte d'ordinateur de ce serveur (`SRVDC2022$`), sous lequel tourne le service et donc `certreq`.
+/// Compte d'ordinateur de ce serveur (`DC01$`), sous lequel tourne le service et donc `certreq`.
 fn this_computer() -> String {
     std::env::var("COMPUTERNAME").ok()
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
@@ -2780,7 +2780,7 @@ async fn setup_https_post(State(st): State<AppState>, headers: header::HeaderMap
             if !crate::valid_fqdn(&fqdn) {
                 audit_result(&st, "setup_https_request_denied_fqdn", &user, &domain, &fqdn);
                 return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Nom invalide",
-                    "Indiquer le nom complet du serveur, par exemple srvdc2022.selest.local.");
+                    "Indiquer le nom complet du serveur, par exemple dc01.example.local.");
             }
             let template = match f.template.trim() { "" => hs::DEFAULT_TEMPLATE.to_string(), t => t.to_string() };
             if !template.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || template.len() > 64 {
@@ -5320,7 +5320,7 @@ mod tests {
             bind_addr: String::new(), tls_bind_addr: None, tls_cert_file: None, tls_key_file: None,
             redirect_http: false, data_dir: dir.into(), secret_key: "k".repeat(32), mock: true,
             ldap_host: "ldap".into(), ldap_port: 389, ldap_ssl: false, ldap_starttls: false,
-            require_tls: false, ldap_ca_file: None, ldap_base_dn: "DC=selest,DC=local".into(),
+            require_tls: false, ldap_ca_file: None, ldap_base_dn: "DC=example,DC=local".into(),
             ldap_bind_dn: String::new(), ldap_timeout: Duration::from_secs(1),
             session_ttl: Duration::from_secs(1800), session_max_age: Duration::from_secs(28800),
             trusted_proxies: TrustedProxies::parse(proxies).unwrap(), secure_cookie: false,
@@ -5376,7 +5376,7 @@ mod tests {
     /// Cookie d'une session ouverte avec le rôle demandé.
     fn session_cookie(st: &AppState, role: Role) -> String {
         let mut ctx = st.directory
-            .authenticate("ldap", 389, false, false, "DC=selest,DC=local", "utilisateur", "mdp").unwrap();
+            .authenticate("ldap", 389, false, false, "DC=example,DC=local", "utilisateur", "mdp").unwrap();
         ctx.role = role;
         let (id, _) = st.sessions.create(&st.config.secret_key, ctx).unwrap();
         format!("adweb_session={id}")
@@ -5422,8 +5422,8 @@ mod tests {
 
     // ---- Lot P1 + S5 : helpers ----
 
-    const JEAN: &str = "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local";
-    const MARIE: &str = "CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local";
+    const JEAN: &str = "CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local";
+    const MARIE: &str = "CN=Marie Martin,OU=Utilisateurs,DC=example,DC=local";
     const PEER: &str = "203.0.113.9:5555";
     /// Nonce de formulaire de connexion valide (32 alphanumériques).
     const NONCE: &str = "abcdefghijklmnopqrstuvwxyz012345";
@@ -5527,8 +5527,8 @@ mod tests {
         let st = test_state(dir.path(), "");
         let app = router(st.clone());
         let admin = session_cookie(&st, Role::Admin);
-        st.audit.record_full("login", "jean", "selest.local", "connexion", Some("198.51.100.4"), Some(true)).unwrap();
-        st.audit.record("logout", "jean", "selest.local", "déconnexion").unwrap();
+        st.audit.record_full("login", "jean", "example.local", "connexion", Some("198.51.100.4"), Some(true)).unwrap();
+        st.audit.record("logout", "jean", "example.local", "déconnexion").unwrap();
         // JSON par défaut.
         let (s, body) = get_body(&app, "/api/v1/audit", &admin).await;
         assert_eq!(s, StatusCode::OK);
@@ -5596,7 +5596,7 @@ mod tests {
         // Écriture : le jeton seul ne suffit pas, le csrf_token est exigé.
         let write = |csrf: &str| HttpRequest::builder().method("POST").uri("/users/disable")
             .header(header::AUTHORIZATION, format!("Bearer {token}")).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(format!("csrf_token={}&dn={}", h::urlencode(csrf), h::urlencode("CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local")))).unwrap();
+            .body(Body::from(format!("csrf_token={}&dn={}", h::urlencode(csrf), h::urlencode("CN=Marie Martin,OU=Utilisateurs,DC=example,DC=local")))).unwrap();
         assert_eq!(app.clone().oneshot(write("faux")).await.unwrap().status(), StatusCode::FORBIDDEN);
         assert_eq!(app.clone().oneshot(write(&csrf)).await.unwrap().status(), StatusCode::SEE_OTHER);
         // Documentation : HTML pour un navigateur, JSON sinon.
@@ -5695,7 +5695,7 @@ mod tests {
         let st = test_state(dir.path(), "");
         let app = router(st.clone());
         let operator = session_cookie(&st, Role::Operator);
-        let target = "OU=Anciens,DC=selest,DC=local";
+        let target = "OU=Anciens,DC=example,DC=local";
         let resp = post(&app, &st, "/users/offboard", &operator, &[("dn", JEAN), ("target_ou", target)], None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let moved_dn = format!("CN=Jean Dupont,{target}");
@@ -5705,7 +5705,7 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(dir.path().join("offboard")).unwrap().filter_map(|e| e.ok()).collect();
         assert_eq!(files.len(), 1);
         let raw = std::fs::read_to_string(files[0].path()).unwrap();
-        assert!(raw.contains("Domain Admins") && raw.contains("OU=Utilisateurs,DC=selest,DC=local") && raw.contains("\"applied\""));
+        assert!(raw.contains("Domain Admins") && raw.contains("OU=Utilisateurs,DC=example,DC=local") && raw.contains("\"applied\""));
         let id = files[0].path().file_stem().unwrap().to_string_lossy().to_string();
         assert!(has_event(&st, "offboard_attempt") && has_event(&st, "offboard"));
         // Lecteur : ne peut pas annuler.
@@ -5741,7 +5741,7 @@ mod tests {
         }
         let ctx = ctx_of(&st, &operator);
         let user = user_of(&st, &operator, JEAN);
-        let mut r = OffboardReport::new("x", "autre.local", &user, "OU=Anciens,DC=selest,DC=local");
+        let mut r = OffboardReport::new("x", "autre.local", &user, "OU=Anciens,DC=example,DC=local");
         r.status = ReportStatus::Applied;
         st.offboard.save(&r).unwrap();
         assert_ne!(ctx.domain, "autre.local");
@@ -5755,7 +5755,7 @@ mod tests {
         let st = test_state(dir.path(), "");
         let app = router(st.clone());
         let operator = session_cookie(&st, Role::Operator);
-        for target in ["OU=Inexistante,DC=selest,DC=local", "OU=Domain Controllers,DC=selest,DC=local"] {
+        for target in ["OU=Inexistante,DC=example,DC=local", "OU=Domain Controllers,DC=example,DC=local"] {
             let resp = post(&app, &st, "/users/offboard", &operator, &[("dn", JEAN), ("target_ou", target)], None).await;
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{target}");
         }
@@ -5763,7 +5763,7 @@ mod tests {
         assert!(after.enabled && !after.groups.is_empty(), "aucune écriture avant le refus");
         assert!(!dir.path().join("offboard").exists() || std::fs::read_dir(dir.path().join("offboard")).unwrap().next().is_none());
         // Sans OU « Anciens », la fiche n'invente pas de cible : il faut choisir.
-        let (_, body) = get_body(&app, "/users/detail?dn=CN%3DJean%20Dupont%2COU%3DUtilisateurs%2CDC%3Dselest%2CDC%3Dlocal", &operator).await;
+        let (_, body) = get_body(&app, "/users/detail?dn=CN%3DJean%20Dupont%2COU%3DUtilisateurs%2CDC%3Dexample%2CDC%3Dlocal", &operator).await;
         assert!(body.contains("l&#39;emplacement choisi ci-dessous") || body.contains("l'emplacement choisi ci-dessous"));
     }
 
@@ -5853,7 +5853,7 @@ mod tests {
         let st = test_state(dir.path(), "");
         let (s, body) = get_body(&router(st), "/login", "").await;
         assert_eq!(s, StatusCode::OK);
-        assert!(body.contains("selest.local") && body.contains("joignable"), "{body}");
+        assert!(body.contains("example.local") && body.contains("joignable"), "{body}");
         // Champs que le serveur ignorait : retirés (la cible vient de la configuration).
         for f in ["name=\"server\"", "name=\"port\"", "name=\"base_dn\"", "name=\"ssl\"", "name=\"starttls\""] {
             assert!(!body.contains(f), "{f} encore présent");
@@ -5910,7 +5910,7 @@ mod tests {
         let mut st = test_state(dir.path(), "");
         let mut c = (*st.config).clone(); c.ldap_base_dn = String::new(); st.config = Arc::new(c);
         let t = login_target(&st).await.unwrap();
-        assert_eq!(t.base_dn, "DC=selest,DC=local");
+        assert_eq!(t.base_dn, "DC=example,DC=local");
         // Le résultat est mis en cache : pas de nouvelle connexion à chaque affichage.
         assert!(st.domain_info.lock().unwrap().as_ref().is_some_and(|(_, r)| r.is_ok()));
         let app = router(st.clone());
@@ -6083,7 +6083,7 @@ mod tests {
         let (s, p) = get_body(&app, "/users?state=locked", &operator).await;
         assert_eq!(s, StatusCode::OK);
         assert!(p.contains("1 compte(s)") && p.contains("mmartin"), "{p}");
-        let (_, p) = get_body(&app, "/users?ou=OU%3DUtilisateurs%2CDC%3Dselest%2CDC%3Dlocal&page=1", &operator).await;
+        let (_, p) = get_body(&app, "/users?ou=OU%3DUtilisateurs%2CDC%3Dexample%2CDC%3Dlocal&page=1", &operator).await;
         assert!(p.contains("2 compte(s)"), "{p}");
         // Critères conservés dans le formulaire.
         assert!(p.contains("OU=Utilisateurs"), "{p}");
@@ -6228,14 +6228,14 @@ mod tests {
         let st = test_state(dir.path(), "");
         let app = router(st.clone());
         let reader = session_cookie(&st, Role::ReadOnly);
-        let srv = h::urlencode("CN=SRV-AD01,OU=Serveurs,DC=selest,DC=local");
+        let srv = h::urlencode("CN=SRV-AD01,OU=Serveurs,DC=example,DC=local");
         let (code, body) = get_body(&app, &format!("/gpo/resultant?kind=computer&dn={srv}"), &reader).await;
         assert_eq!(code, StatusCode::OK, "lecture ouverte à tout compte connecté");
         assert!(body.contains("Configuration ordinateur") && !body.contains("Configuration utilisateur"), "{body}");
         assert!(body.contains("Politique mot de passe") && body.contains("imposée") && body.contains("filtrage de sécurité"));
         assert!(body.contains("1 lien(s) écarté(s)") && body.contains("lien désactivé"), "lien désactivé de l'OU Serveurs expliqué");
         // OU : les deux parties ; utilisateur : partie utilisateur seule, lien depuis la fiche.
-        let (_, ou) = get_body(&app, &format!("/gpo/resultant?kind=ou&dn={}", h::urlencode("OU=Serveurs,DC=selest,DC=local")), &reader).await;
+        let (_, ou) = get_body(&app, &format!("/gpo/resultant?kind=ou&dn={}", h::urlencode("OU=Serveurs,DC=example,DC=local")), &reader).await;
         assert!(ou.contains("Configuration ordinateur") && ou.contains("Configuration utilisateur"));
         let (_, ous) = get_body(&app, "/ous", &reader).await;
         assert!(ous.contains("/gpo/resultant?kind=ou&amp;dn="));
@@ -6340,12 +6340,12 @@ mod tests {
         for c in [&reader, &operator] { assert_ne!(get_body(&app, "/sites", c).await.0, StatusCode::OK); }
         let (code, body) = get_body(&app, "/sites", &admin).await;
         assert!(code == StatusCode::OK && body.contains("Publier un service") && body.contains("Aucun site publié"));
-        let form = [("name", "OS.selest.local"), ("upstream", "http://192.0.2.7:8770/"), ("dns", "1"), ("ip", "192.0.2.252")];
+        let form = [("name", "OS.example.local"), ("upstream", "http://192.0.2.7:8770/"), ("dns", "1"), ("ip", "192.0.2.252")];
         let r = post(&app, &st, "/sites/add", &operator, &form, None).await;
         assert_ne!(r.status(), StatusCode::SEE_OTHER);
         assert!(crate::sites::load(&st.config.data_dir).is_empty());
-        for bad in [[("name", "os"), ("upstream", "http://x/"), ("dns", ""), ("ip", "")], [("name", "os.selest.local"), ("upstream", "ftp://x/"), ("dns", ""), ("ip", "")],
-                    [("name", "os.selest.local"), ("upstream", "http://x/"), ("dns", "1"), ("ip", "pas-une-ip")]] {
+        for bad in [[("name", "os"), ("upstream", "http://x/"), ("dns", ""), ("ip", "")], [("name", "os.example.local"), ("upstream", "ftp://x/"), ("dns", ""), ("ip", "")],
+                    [("name", "os.example.local"), ("upstream", "http://x/"), ("dns", "1"), ("ip", "pas-une-ip")]] {
             assert_eq!(post(&app, &st, "/sites/add", &admin, &bad, None).await.status(), StatusCode::SEE_OTHER);
         }
         assert!(crate::sites::load(&st.config.data_dir).is_empty());
@@ -6354,26 +6354,26 @@ mod tests {
         let saved = crate::sites::load(&st.config.data_dir);
         assert_eq!(saved.len(), 1);
         assert_eq!((saved[0].name.as_str(), saved[0].upstream.as_str(), saved[0].dns_ip.as_str(), saved[0].ca.as_str()),
-            ("os.selest.local", "http://192.0.2.7:8770/", "192.0.2.252", "dc-demo.selest.local\\SELEST-DEMO-CA"));
+            ("os.example.local", "http://192.0.2.7:8770/", "192.0.2.252", "dc-demo.example.local\\EXAMPLE-DEMO-CA"));
         assert!(!saved[0].error.is_empty());
-        assert_eq!(mock.dns_a("os.selest.local"), vec![std::net::Ipv4Addr::new(192, 0, 2, 252)]);
+        assert_eq!(mock.dns_a("os.example.local"), vec![std::net::Ipv4Addr::new(192, 0, 2, 252)]);
         assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_add")));
         let (_, body) = get_body(&app, "/sites", &admin).await;
-        assert!(body.contains("os.selest.local") && body.contains("non obtenu") && body.contains("Obtenir le certificat") && body.contains("créé par AD Web"));
+        assert!(body.contains("os.example.local") && body.contains("non obtenu") && body.contains("Obtenir le certificat") && body.contains("créé par AD Web"));
         // Doublon refusé ; nom déjà utilisé dans le DNS : rien n'est écrasé.
         assert_eq!(post(&app, &st, "/sites/add", &admin, &form, None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(crate::sites::load(&st.config.data_dir).len(), 1);
-        let clash = [("name", "intranet.selest.local"), ("upstream", "http://10.0.0.5/"), ("dns", "1"), ("ip", "192.0.2.252")];
+        let clash = [("name", "intranet.example.local"), ("upstream", "http://10.0.0.5/"), ("dns", "1"), ("ip", "192.0.2.252")];
         assert_eq!(post(&app, &st, "/sites/add", &admin, &clash, None).await.status(), StatusCode::SEE_OTHER);
-        assert_eq!(mock.dns_a("intranet.selest.local"), vec![std::net::Ipv4Addr::new(192, 0, 2, 20)]);
-        assert!(crate::sites::load(&st.config.data_dir).iter().any(|s| s.name == "intranet.selest.local" && s.dns_ip.is_empty()));
-        assert_eq!(post(&app, &st, "/sites/renew", &admin, &[("name", "os.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(mock.dns_a("intranet.example.local"), vec![std::net::Ipv4Addr::new(192, 0, 2, 20)]);
+        assert!(crate::sites::load(&st.config.data_dir).iter().any(|s| s.name == "intranet.example.local" && s.dns_ip.is_empty()));
+        assert_eq!(post(&app, &st, "/sites/renew", &admin, &[("name", "os.example.local")], None).await.status(), StatusCode::SEE_OTHER);
         // Retrait : site, fichiers et enregistrement DNS créé par AD Web.
-        assert_eq!(post(&app, &st, "/sites/remove", &admin, &[("name", "os.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
-        assert!(mock.dns_a("os.selest.local").is_empty());
+        assert_eq!(post(&app, &st, "/sites/remove", &admin, &[("name", "os.example.local")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(mock.dns_a("os.example.local").is_empty());
         assert_eq!(crate::sites::load(&st.config.data_dir).len(), 1);
-        assert_eq!(post(&app, &st, "/sites/remove", &admin, &[("name", "intranet.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
-        assert_eq!(mock.dns_a("intranet.selest.local"), vec![std::net::Ipv4Addr::new(192, 0, 2, 20)]);
+        assert_eq!(post(&app, &st, "/sites/remove", &admin, &[("name", "intranet.example.local")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(mock.dns_a("intranet.example.local"), vec![std::net::Ipv4Addr::new(192, 0, 2, 20)]);
     }
 
     #[tokio::test]
@@ -6382,20 +6382,20 @@ mod tests {
         let (st, mock) = build_state(dir.path(), "", 1000, 1000);
         let app = router(st.clone());
         let (operator, admin) = (session_cookie(&st, Role::Operator), session_cookie(&st, Role::Admin));
-        let site = crate::sites::Site { name: "os.selest.local".into(), upstream: "http://192.0.2.7:8770/".into(),
-            ca: "dc-demo.selest.local\\SELEST-DEMO-CA".into(),
+        let site = crate::sites::Site { name: "os.example.local".into(), upstream: "http://192.0.2.7:8770/".into(),
+            ca: "dc-demo.example.local\\EXAMPLE-DEMO-CA".into(),
             error: "le compte du service n'a pas le droit « Inscrire » sur ce modèle de certificat (code 0x80094012)".into(), ..Default::default() };
         crate::sites::save(&st.config.data_dir, &[site]).unwrap();
         let (_, body) = get_body(&app, "/sites", &admin).await;
         assert!(body.contains("Accorder le droit et réessayer") && body.contains("/sites/grant"));
-        assert_ne!(post(&app, &st, "/sites/grant", &operator, &[("name", "os.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_ne!(post(&app, &st, "/sites/grant", &operator, &[("name", "os.example.local")], None).await.status(), StatusCode::SEE_OTHER);
         assert!(mock.enroll_grants.lock().unwrap().is_empty());
-        assert_eq!(post(&app, &st, "/sites/grant", &admin, &[("name", "os.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/sites/grant", &admin, &[("name", "os.example.local")], None).await.status(), StatusCode::SEE_OTHER);
         let grants = mock.enroll_grants.lock().unwrap().clone();
         assert_eq!(grants, vec![("WebServer".to_string(), this_computer())]);
         assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_grant_enroll")));
         // Sans changement d'état : nouvel essai, droit déjà présent, rien d'ajouté.
-        assert_eq!(post(&app, &st, "/sites/grant", &admin, &[("name", "os.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/sites/grant", &admin, &[("name", "os.example.local")], None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(mock.enroll_grants.lock().unwrap().len(), 1);
         // Ports : rien à rendre tant qu'AD Web n'a rien libéré ; libération confirmée seulement par la case.
         assert_eq!(post(&app, &st, "/sites/ports/restore", &admin, &[], None).await.status(), StatusCode::SEE_OTHER);
@@ -6413,15 +6413,15 @@ mod tests {
         assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_ports_restore")));
         // Adresse interne modifiable (opérateur refusé, adresse invalide refusée).
         assert!(body.contains("/sites/edit") && body.contains("aucune requête depuis le démarrage") && body.contains("joignable"), "{body}");
-        assert_ne!(post(&app, &st, "/sites/edit", &operator, &[("name", "os.selest.local"), ("upstream", "http://10.0.0.9:81/")], None).await.status(), StatusCode::SEE_OTHER);
-        assert_eq!(post(&app, &st, "/sites/edit", &admin, &[("name", "os.selest.local"), ("upstream", "ftp://x/")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_ne!(post(&app, &st, "/sites/edit", &operator, &[("name", "os.example.local"), ("upstream", "http://10.0.0.9:81/")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/sites/edit", &admin, &[("name", "os.example.local"), ("upstream", "ftp://x/")], None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(crate::sites::load(&st.config.data_dir)[0].upstream, "http://192.0.2.7:8770/");
-        assert_eq!(post(&app, &st, "/sites/edit", &admin, &[("name", "os.selest.local"), ("upstream", "127.0.0.1:9/app")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/sites/edit", &admin, &[("name", "os.example.local"), ("upstream", "127.0.0.1:9/app")], None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(crate::sites::load(&st.config.data_dir)[0].upstream, "http://127.0.0.1:9/app/");
         assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_edit")));
         // Alertes : relais arrêté et certificat manquant signalés aux administrateurs seulement.
         let (_, body) = get_body(&app, "/alerts", &admin).await;
-        assert!(body.contains("Sites locaux à traiter") && body.contains("relais HTTPS arrêté") && body.contains("os.selest.local : certificat non obtenu"), "{body}");
+        assert!(body.contains("Sites locaux à traiter") && body.contains("relais HTTPS arrêté") && body.contains("os.example.local : certificat non obtenu"), "{body}");
         let (_, body) = get_body(&app, "/alerts", &operator).await;
         assert!(!body.contains("Sites locaux à traiter"));
         let (_, body) = get_body(&app, "/dashboard", &admin).await;
@@ -6438,28 +6438,28 @@ mod tests {
         assert!(code == StatusCode::OK && js.contains("data-naming"));
         // Règle par défaut : mdupont, « Prénom Nom », domaine de l'annuaire.
         let (_, users) = get_body(&app, "/users", &operator).await;
-        assert!(users.contains(r#"data-login="initial_surname""#) && users.contains("/static/naming.js") && users.contains("@selest-demo.fr"));
+        assert!(users.contains(r#"data-login="initial_surname""#) && users.contains("/static/naming.js") && users.contains("@demo.example.com"));
         // Un opérateur voit la règle sans pouvoir la changer.
         let (_, tpl) = get_body(&app, "/templates", &operator).await;
         assert!(tpl.contains("Règle de nommage") && !tpl.contains(r#"action="/naming/save""#));
-        let rule = [("login", "first_dot_surname"), ("display", "first_upper_surname"), ("upn_suffix", "selest-demo.fr")];
+        let rule = [("login", "first_dot_surname"), ("display", "first_upper_surname"), ("upn_suffix", "demo.example.com")];
         assert_ne!(post(&app, &st, "/naming/save", &operator, &rule, None).await.status(), StatusCode::SEE_OTHER);
-        assert_eq!(ad_core::naming::load(&st.config.data_dir, "selest.local"), Default::default());
+        assert_eq!(ad_core::naming::load(&st.config.data_dir, "example.local"), Default::default());
         // Domaine non déclaré ou format inconnu : refusés.
         assert_eq!(post(&app, &st, "/naming/save", &admin, &[("login", "first_dot_surname"), ("display", "first_surname"), ("upn_suffix", "pirate.com")], None).await.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(post(&app, &st, "/naming/save", &admin, &[("login", "x"), ("display", "first_surname"), ("upn_suffix", "selest.local")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/naming/save", &admin, &[("login", "x"), ("display", "first_surname"), ("upn_suffix", "example.local")], None).await.status(), StatusCode::BAD_REQUEST);
         assert_eq!(post(&app, &st, "/naming/save", &admin, &rule, None).await.status(), StatusCode::SEE_OTHER);
         assert!(get_body(&app, "/templates", &admin).await.1.contains(r#"value="first_dot_surname" selected"#));
         // Champs laissés vides : le serveur applique la règle (navigateur sans script).
         let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Élodie"), ("surname", "Le Gall"), ("password", "Initial-Secret-123")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER, "{}", body_of(r).await);
-        let u = user_of(&st, &operator, "CN=Élodie LE GALL,OU=Utilisateurs,DC=selest,DC=local");
+        let u = user_of(&st, &operator, "CN=Élodie LE GALL,OU=Utilisateurs,DC=example,DC=local");
         assert_eq!((u.sam_account_name.as_str(), u.display_name.as_str()), ("elodie.legall", "Élodie LE GALL"));
-        assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("elodie.legall@selest-demo.fr")));
+        assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("elodie.legall@demo.example.com")));
         // Valeurs saisies à la main conservées ; domaine inventé refusé.
-        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Marc"), ("surname", "Dupont"), ("sam", "fd"), ("display_name", "Marc D."), ("upn_suffix", "selest.local"), ("password", "Initial-Secret-123")], None).await;
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Marc"), ("surname", "Dupont"), ("sam", "fd"), ("display_name", "Marc D."), ("upn_suffix", "example.local"), ("password", "Initial-Secret-123")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
-        assert_eq!(user_of(&st, &operator, "CN=Marc D.,OU=Utilisateurs,DC=selest,DC=local").sam_account_name, "fd");
+        assert_eq!(user_of(&st, &operator, "CN=Marc D.,OU=Utilisateurs,DC=example,DC=local").sam_account_name, "fd");
         let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Eve"), ("surname", "Pirate"), ("upn_suffix", "pirate.com"), ("password", "Initial-Secret-123")], None).await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
@@ -6494,15 +6494,15 @@ mod tests {
         let st = test_state(dir.path(), "");
         let app = router(st.clone());
         let operator = session_cookie(&st, Role::Operator);
-        let group = "CN=Direction,CN=Users,DC=selest,DC=local";
-        let resp = post(&app, &st, "/groups/add", &operator, &[("dn",group),("member","CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local")], None).await;
+        let group = "CN=Direction,CN=Users,DC=example,DC=local";
+        let resp = post(&app, &st, "/groups/add", &operator, &[("dn",group),("member","CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local")], None).await;
         let body1 = body_of(resp).await;
-        let resp2 = post(&app, &st, "/groups/remove", &operator, &[("dn",group),("member","CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local")], None).await;
+        let resp2 = post(&app, &st, "/groups/remove", &operator, &[("dn",group),("member","CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local")], None).await;
         let body2 = body_of(resp2).await;
         let resp3 = post(&app, &st, "/groups/add", &operator, &[("dn","CN=X,DC=autre,DC=local"),("member","CN=Y")], None).await;
         let (s1,s2,s3) = (
-            post(&app, &st, "/groups/add", &operator, &[("dn",group),("member","CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local")], None).await.status(),
-            post(&app, &st, "/groups/remove", &operator, &[("dn",group),("member","CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local")], None).await.status(),
+            post(&app, &st, "/groups/add", &operator, &[("dn",group),("member","CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local")], None).await.status(),
+            post(&app, &st, "/groups/remove", &operator, &[("dn",group),("member","CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local")], None).await.status(),
             resp3.status());
         eprintln!("DBG add={s1} remove={s2} hors={s3} body1={body1} body2={body2}");
         assert_eq!(s1, StatusCode::SEE_OTHER);
@@ -6515,12 +6515,12 @@ mod tests {
         let st = test_state(dir.path(), "");
         let app = router(st.clone());
         let operator = session_cookie(&st, Role::Operator);
-        let admins = "CN=Domain Admins,CN=Users,DC=selest,DC=local";
+        let admins = "CN=Domain Admins,CN=Users,DC=example,DC=local";
         let r = post(&app, &st, "/groups/add", &operator, &[("dn", admins), ("member", "mmartin")], None).await;
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         assert!(!user_of(&st, &operator, MARIE).groups.iter().any(|g| g == "Domain Admins"));
         // Ajout par identifiant sur un groupe ordinaire : retour sur la fiche du groupe, membre visible.
-        let direction = "CN=Direction,CN=Users,DC=selest,DC=local";
+        let direction = "CN=Direction,CN=Users,DC=example,DC=local";
         let r = post(&app, &st, "/groups/add", &operator, &[("dn", direction), ("member", "mmartin")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert!(r.headers()[header::LOCATION].to_str().unwrap().starts_with("/groups/detail?dn="));
@@ -6538,10 +6538,10 @@ mod tests {
         let app = router(st.clone());
         let operator = session_cookie(&st, Role::Operator);
         let admin = session_cookie(&st, Role::Admin);
-        let ou = "CN=Users,DC=selest,DC=local";
+        let ou = "CN=Users,DC=example,DC=local";
         let r = post(&app, &st, "/groups/create", &operator, &[("name", "Compta"), ("ou", ou), ("scope", "global"), ("kind", "security")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
-        let dn = "CN=Compta,CN=Users,DC=selest,DC=local";
+        let dn = "CN=Compta,CN=Users,DC=example,DC=local";
         assert!(st.directory.list_groups(&ctx_of(&st, &operator), 50).unwrap().iter().any(|g| g.dn == dn));
         for bad in [&[("name", "Domain Admins"), ("ou", ou)][..], &[("name", "a,b"), ("ou", ou)][..],
                     &[("name", "X"), ("ou", "OU=Ailleurs,DC=autre,DC=local")][..], &[("name", "Y"), ("ou", ou), ("scope", "bizarre")][..]] {
@@ -6551,7 +6551,7 @@ mod tests {
         assert_eq!(post(&app, &st, "/groups/delete", &operator, &[("dn", dn), ("confirm", "1")], None).await.status(), StatusCode::FORBIDDEN);
         assert_eq!(post(&app, &st, "/groups/delete", &admin, &[("dn", dn)], None).await.status(), StatusCode::BAD_REQUEST);
         assert_eq!(post(&app, &st, "/groups/delete", &admin, &[("dn", dn), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
-        let admins = "CN=Domain Admins,CN=Users,DC=selest,DC=local";
+        let admins = "CN=Domain Admins,CN=Users,DC=example,DC=local";
         assert_ne!(post(&app, &st, "/groups/delete", &admin, &[("dn", admins), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
         let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
         assert!(log.contains("group_create_ok") && log.contains("group_delete_ok") && log.contains("group_delete_denied_role"));
@@ -6565,17 +6565,17 @@ mod tests {
         let reader = session_cookie(&st, Role::ReadOnly);
         let operator = session_cookie(&st, Role::Operator);
         let admin = session_cookie(&st, Role::Admin);
-        let pc = "CN=POSTE-PC01,OU=Postes,DC=selest,DC=local";
+        let pc = "CN=POSTE-PC01,OU=Postes,DC=example,DC=local";
         assert_eq!(post(&app, &st, "/computers/toggle", &reader, &[("dn", pc), ("enable", "0")], None).await.status(), StatusCode::FORBIDDEN);
         assert_eq!(post(&app, &st, "/computers/toggle", &operator, &[("dn", pc), ("enable", "0")], None).await.status(), StatusCode::SEE_OTHER);
         let ctx = ctx_of(&st, &operator);
         assert!(!st.directory.list_computers(&ctx, 10).unwrap().iter().find(|c| c.dn == pc).unwrap().enabled);
         let (_, body) = get_body(&app, "/computers", &operator).await;
         assert!(body.contains("/computers/toggle") && !body.contains("/computers/delete"));
-        let target = "OU=Anciens,DC=selest,DC=local";
+        let target = "OU=Anciens,DC=example,DC=local";
         assert_eq!(post(&app, &st, "/computers/move", &operator, &[("dn", pc), ("target_ou", "OU=X,DC=autre,DC=local")], None).await.status(), StatusCode::BAD_REQUEST);
         assert_eq!(post(&app, &st, "/computers/move", &operator, &[("dn", pc), ("target_ou", target)], None).await.status(), StatusCode::SEE_OTHER);
-        let moved = "CN=POSTE-PC01,OU=Anciens,DC=selest,DC=local";
+        let moved = "CN=POSTE-PC01,OU=Anciens,DC=example,DC=local";
         assert_eq!(post(&app, &st, "/computers/delete", &operator, &[("dn", moved), ("confirm", "1")], None).await.status(), StatusCode::FORBIDDEN);
         assert_eq!(post(&app, &st, "/computers/delete", &admin, &[("dn", moved), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
         assert!(st.directory.list_computers(&ctx, 10).unwrap().iter().all(|c| c.name != "POSTE-PC01"));
@@ -6588,14 +6588,14 @@ mod tests {
         let app = router(st.clone());
         let operator = session_cookie(&st, Role::Operator);
         let admin = session_cookie(&st, Role::Admin);
-        let base = "DC=selest,DC=local";
+        let base = "DC=example,DC=local";
         assert_eq!(post(&app, &st, "/ous/create", &operator, &[("name", "Projets"), ("parent", base)], None).await.status(), StatusCode::FORBIDDEN);
         assert_eq!(post(&app, &st, "/ous/create", &admin, &[("name", "Projets"), ("parent", base)], None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(post(&app, &st, "/ous/create", &admin, &[("name", "Pro=jets"), ("parent", base)], None).await.status(), StatusCode::BAD_REQUEST);
-        let ou = "OU=Projets,DC=selest,DC=local";
+        let ou = "OU=Projets,DC=example,DC=local";
         assert_eq!(post(&app, &st, "/ous/delete", &admin, &[("dn", ou), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
         // OU contenant des comptes : refus, rien n'est supprimé.
-        let users_ou = "OU=Utilisateurs,DC=selest,DC=local";
+        let users_ou = "OU=Utilisateurs,DC=example,DC=local";
         assert_ne!(post(&app, &st, "/ous/delete", &admin, &[("dn", users_ou), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
         assert!(st.directory.list_ous(&ctx_of(&st, &admin), 50).unwrap().iter().any(|o| o.dn == users_ou));
     }
@@ -6607,9 +6607,9 @@ mod tests {
         let app = router(st.clone());
         let operator = session_cookie(&st, Role::Operator);
         let admin = session_cookie(&st, Role::Admin);
-        let r = post(&app, &st, "/users/move", &operator, &[("dn", JEAN), ("target_ou", "OU=Anciens,DC=selest,DC=local")], None).await;
+        let r = post(&app, &st, "/users/move", &operator, &[("dn", JEAN), ("target_ou", "OU=Anciens,DC=example,DC=local")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
-        let moved = "CN=Jean Dupont,OU=Anciens,DC=selest,DC=local";
+        let moved = "CN=Jean Dupont,OU=Anciens,DC=example,DC=local";
         assert!(st.directory.get_user(&ctx_of(&st, &operator), moved).unwrap().is_some());
         assert_eq!(post(&app, &st, "/users/delete", &operator, &[("dn", moved), ("confirm", "1")], None).await.status(), StatusCode::FORBIDDEN);
         assert_eq!(post(&app, &st, "/users/delete", &admin, &[("dn", moved), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
@@ -6663,7 +6663,7 @@ mod tests {
         let reader = session_cookie(&st, Role::ReadOnly);
         let operator = session_cookie(&st, Role::Operator);
         assert_eq!(status(&app, "/templates", &reader).await, StatusCode::FORBIDDEN);
-        let ou = "OU=Utilisateurs,DC=selest,DC=local";
+        let ou = "OU=Utilisateurs,DC=example,DC=local";
         let r = post(&app, &st, "/templates/save", &operator, &[("name", "Compta"), ("ou", ou), ("groups", "Direction"), ("title", "Comptable")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         let id = st.templates.list().unwrap()[0].id.clone();
@@ -6672,7 +6672,7 @@ mod tests {
         let r = post(&app, &st, "/users/create", &operator, &[("template", &id), ("sam", "pcompta"), ("given_name", "Paul"),
             ("surname", "Compta"), ("password", "Initial-Secret-123")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER, "{}", body_of(r).await);
-        let dn = "CN=Paul Compta,OU=Utilisateurs,DC=selest,DC=local";
+        let dn = "CN=Paul Compta,OU=Utilisateurs,DC=example,DC=local";
         assert!(user_of(&st, &operator, dn).groups.iter().any(|g| g.contains("Direction")));
         // Modèle contenant un groupe privilégié : un Operator ne crée rien.
         post(&app, &st, "/templates/save", &operator, &[("name", "Piège"), ("groups", "Domain Admins")], None).await;
@@ -6701,7 +6701,7 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
         assert!(body.contains("svc_backup") && body.contains("Premier audit"));
         // Correction entre deux audits : svc_backup désactivé disparaît des constats.
-        st.directory.disable_user(&ctx_of(&st, &admin), "CN=Service Sauvegarde,OU=Comptes de service,DC=selest,DC=local").unwrap();
+        st.directory.disable_user(&ctx_of(&st, &admin), "CN=Service Sauvegarde,OU=Comptes de service,DC=example,DC=local").unwrap();
         let r2 = post(&app, &st, "/password-audit/run", &admin, &[], None).await;
         let loc2 = r2.headers()[header::LOCATION].to_str().unwrap().to_string();
         let (_, body2) = get_body(&app, &loc2, &admin).await;
@@ -6720,13 +6720,13 @@ mod tests {
         let app = router(st.clone());
         let operator = session_cookie(&st, Role::Operator);
         let admin = session_cookie(&st, Role::Admin);
-        let direction = "CN=Direction,CN=Users,DC=selest,DC=local";
+        let direction = "CN=Direction,CN=Users,DC=example,DC=local";
         assert_eq!(post(&app, &st, "/groups/edit", &operator, &[("dn", direction), ("description", "Comité")], None).await.status(), StatusCode::SEE_OTHER);
         let (_, body) = get_body(&app, &format!("/groups/detail?dn={}", h::urlencode(direction)), &operator).await;
         assert!(body.contains("Comité") && body.contains("Utilisateurs du Domaine"), "membre de");
-        let admins = "CN=Domain Admins,CN=Users,DC=selest,DC=local";
+        let admins = "CN=Domain Admins,CN=Users,DC=example,DC=local";
         assert_ne!(post(&app, &st, "/groups/edit", &operator, &[("dn", admins), ("description", "x")], None).await.status(), StatusCode::SEE_OTHER);
-        let ou = "OU=Serveurs,DC=selest,DC=local";
+        let ou = "OU=Serveurs,DC=example,DC=local";
         assert_eq!(post(&app, &st, "/ous/edit", &operator, &[("dn", ou), ("description", "x")], None).await.status(), StatusCode::FORBIDDEN);
         assert_eq!(post(&app, &st, "/ous/edit", &admin, &[("dn", ou), ("description", "Serveurs de prod")], None).await.status(), StatusCode::SEE_OTHER);
         assert!(st.directory.list_ous(&ctx_of(&st, &admin), 10).unwrap().iter().any(|o| o.description == "Serveurs de prod"));
@@ -6737,11 +6737,11 @@ mod tests {
 
     /// Prend une photo via la route et attend son enregistrement (tâche de fond).
     async fn take_snapshot(app: &Router, st: &AppState, cookie: &str) -> String {
-        let before = st.history.names("selest.local").unwrap().len();
+        let before = st.history.names("example.local").unwrap().len();
         assert_eq!(post(app, st, "/history/snapshot", cookie, &[], None).await.status(), StatusCode::SEE_OTHER);
         for _ in 0..200 {
-            let names = st.history.names("selest.local").unwrap();
-            if names.len() > before && !snapshot_running(st, "selest.local") { return names[0].clone(); }
+            let names = st.history.names("example.local").unwrap();
+            if names.len() > before && !snapshot_running(st, "example.local") { return names[0].clone(); }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("photo non enregistrée");
@@ -6759,9 +6759,9 @@ mod tests {
         let first = take_snapshot(&app, &st, &admin).await;
         // Changements faits hors de l'interface (ADUC, PowerShell…) : seul le journal les révèle.
         let ctx = ctx_of(&st, &admin);
-        let admins = "CN=Domain Admins,CN=Users,DC=selest,DC=local";
+        let admins = "CN=Domain Admins,CN=Users,DC=example,DC=local";
         st.directory.add_to_groups(&ctx, MARIE, &[admins.to_string()]).unwrap();
-        st.directory.set_gpo_block(&ctx, "OU=Serveurs,DC=selest,DC=local", true).unwrap();
+        st.directory.set_gpo_block(&ctx, "OU=Serveurs,DC=example,DC=local", true).unwrap();
         let second = take_snapshot(&app, &st, &admin).await;
         assert!(second > first);
         let (code, body) = get_body(&app, "/history/diff", &admin).await;
@@ -6769,8 +6769,8 @@ mod tests {
         assert!(body.contains("mmartin ajouté à Domain Admins") && body.contains("critique"), "{body}");
         assert!(body.contains("Héritage des stratégies bloqué sur Serveurs"));
         let id = |title: &str| {
-            let old = st.history.load("selest.local", &first).unwrap();
-            let new = st.history.load("selest.local", &second).unwrap();
+            let old = st.history.load("example.local", &first).unwrap();
+            let new = st.history.load("example.local", &second).unwrap();
             ad_core::history::diff(&old.data, &new.data).into_iter().find(|e| e.title.starts_with(title)).unwrap().id
         };
         let ev = id("mmartin ajouté");
@@ -6800,15 +6800,15 @@ mod tests {
         let first = take_snapshot(&app, &st, &admin).await;
         let second = take_snapshot(&app, &st, &admin).await;
         // Photo modifiée sur disque : un membre ajouté hors du domaine ne doit jamais être touché.
-        let path = dir.path().join("snapshots/selest.local").join(format!("{second}.json"));
+        let path = dir.path().join("snapshots/example.local").join(format!("{second}.json"));
         let mut snap: ad_core::history::Snapshot = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         snap.data.groups.values_mut().next().unwrap().members.push("CN=Victime,DC=autre,DC=local".into());
         std::fs::write(&path, serde_json::to_string(&snap).unwrap()).unwrap();
-        let old = st.history.load("selest.local", &first).unwrap();
+        let old = st.history.load("example.local", &first).unwrap();
         let ev = ad_core::history::diff(&old.data, &snap.data).into_iter().find(|e| e.title.contains("Victime")).unwrap();
         let r = post(&app, &st, "/history/revert", &admin, &[("old", &first), ("new", &second), ("event", &ev.id)], None).await;
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
-        assert!(st.history.reverts("selest.local").unwrap().is_empty());
+        assert!(st.history.reverts("example.local").unwrap().is_empty());
     }
 
     // ---- Mise à jour : faux GitHub et faux système ----
@@ -7128,7 +7128,7 @@ mod tests {
         let (text, utf16) = pp::decode_inf(&std::fs::read(secedit.join("GptTmpl.inf")).unwrap());
         assert!(utf16 && text.contains("MinimumPasswordLength = 12") && text.contains("MaximumPasswordAge = -1") && text.contains("LSAAnonymousNameLookup = 0"), "{text}");
         assert!(std::fs::read_to_string(ddp.join("GPT.INI")).unwrap().contains("Version=4"));
-        assert_eq!(ad_core::gpo_backup::list(&dir.path().join("gpo-backups"), "selest.local").len(), 1, "sauvegarde avant modification");
+        assert_eq!(ad_core::gpo_backup::list(&dir.path().join("gpo-backups"), "example.local").len(), 1, "sauvegarde avant modification");
         // Domaine : la page affiche la nouvelle stratégie ; journal.
         let (_, after) = get_body(&app, "/password-policy", &admin).await;
         assert!(after.contains("12 caractères") && after.contains("10 tentatives"), "{after}");
@@ -7167,7 +7167,7 @@ mod tests {
         assert_eq!(post(&app, &st, "/gpo/backups/delete", &admin, &[("id", &id)], None).await.status(), StatusCode::BAD_REQUEST);
         assert_ne!(post(&app, &st, "/gpo/backups/delete", &admin, &[("id", "../.."), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(post(&app, &st, "/gpo/backups/delete", &admin, &[("id", &id), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
-        assert!(ad_core::gpo_backup::list(&dir.path().join("gpo-backups"), "selest.local").is_empty());
+        assert!(ad_core::gpo_backup::list(&dir.path().join("gpo-backups"), "example.local").is_empty());
         let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
         assert!(log.contains("gpo_backup_ok") && log.contains("gpo_backup_delete_ok") && log.contains("gpo_backup_denied_role"), "{log}");
         // Tout sauvegarder : la GPO sans dossier SYSVOL échoue sans bloquer l'autre.
@@ -7176,7 +7176,7 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         let body = String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
         assert!(body.contains("Sauvegarde incomplète") && body.contains("1 sauvegardée(s), 1 en échec") && body.contains("Ancienne stratégie"), "{body}");
-        assert_eq!(ad_core::gpo_backup::list(&dir.path().join("gpo-backups"), "selest.local").len(), 1);
+        assert_eq!(ad_core::gpo_backup::list(&dir.path().join("gpo-backups"), "example.local").len(), 1);
         let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
         assert!(log.contains("gpo_backup_all_fail") && log.contains("gpo_backup_fail"));
     }
@@ -7209,7 +7209,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = test_state(dir.path(), "");
         let app = router(st.clone());
-        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local";
+        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local";
         let reader = session_cookie(&st, Role::ReadOnly);
         let operator = session_cookie(&st, Role::Operator);
         assert!(!get_body(&app, &format!("/users/detail?dn={}", h::urlencode(dn)), &reader).await.1.contains("action=\"/users/rename\""));
@@ -7220,7 +7220,7 @@ mod tests {
         // Nom seul : identifiant inchangé, objet renommé, retour sur la nouvelle fiche.
         let r = post(&app, &st, "/users/rename", &operator, &[("dn", dn), ("given_name", "Jeanne"), ("surname", "Durand")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
-        let new_dn = "CN=Jeanne Durand,OU=Utilisateurs,DC=selest,DC=local";
+        let new_dn = "CN=Jeanne Durand,OU=Utilisateurs,DC=example,DC=local";
         assert_eq!(r.headers()[header::LOCATION], format!("/users/detail?dn={}", h::urlencode(new_dn)));
         let ctx = ctx_of(&st, &operator);
         let u = st.directory.get_user(&ctx, new_dn).unwrap().unwrap();
@@ -7241,13 +7241,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = test_state(dir.path(), "");
         let app = router(st.clone());
-        let dn = "CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local";
+        let dn = "CN=Marie Martin,OU=Utilisateurs,DC=example,DC=local";
         let operator = session_cookie(&st, Role::Operator);
         let (_, body) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode(dn)), &operator).await;
         assert!(body.contains("Ajouter à des groupes") && body.contains("name=\"group\""), "{body}");
-        let direction = "CN=Direction,CN=Users,DC=selest,DC=local";
-        let domain_users = "CN=Utilisateurs du Domaine,CN=Users,DC=selest,DC=local";
-        let admins = "CN=Domain Admins,CN=Users,DC=selest,DC=local";
+        let direction = "CN=Direction,CN=Users,DC=example,DC=local";
+        let domain_users = "CN=Utilisateurs du Domaine,CN=Users,DC=example,DC=local";
+        let admins = "CN=Domain Admins,CN=Users,DC=example,DC=local";
         // Un groupe privilégié dans la liste : tout est refusé pour un Operator.
         let r = post(&app, &st, "/users/groups", &operator, &[("dn", dn), ("group", direction), ("group", admins)], None).await;
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
@@ -7267,7 +7267,7 @@ mod tests {
         let app = router(st.clone());
         let operator = session_cookie(&st, Role::Operator);
         let ctx = ctx_of(&st, &operator);
-        let marie = "CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local";
+        let marie = "CN=Marie Martin,OU=Utilisateurs,DC=example,DC=local";
         let r = post(&app, &st, "/users/groups/copy", &operator, &[("dn", marie), ("from", "jdupont")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         let u = st.directory.get_user(&ctx, marie).unwrap().unwrap();
@@ -7278,7 +7278,7 @@ mod tests {
         // À la création.
         let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Paul"), ("surname", "Neuf"), ("password", "Initial-Secret-123"), ("copy_from", "jdupont")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
-        let created = st.directory.get_user(&ctx, "CN=Paul Neuf,OU=Utilisateurs,DC=selest,DC=local").unwrap().unwrap();
+        let created = st.directory.get_user(&ctx, "CN=Paul Neuf,OU=Utilisateurs,DC=example,DC=local").unwrap().unwrap();
         assert!(created.groups.iter().any(|g| g.contains("Direction")), "{:?}", created.groups);
     }
 
@@ -7287,7 +7287,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = test_state(dir.path(), "");
         let app = router(st.clone());
-        let dn = h::urlencode("CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local");
+        let dn = h::urlencode("CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local");
         let (code, body) = get_body(&app, &format!("/users/detail?dn={dn}"), &session_cookie(&st, Role::ReadOnly)).await;
         assert_eq!(code, StatusCode::OK);
         assert!(body.contains("Organisation") && body.contains("Comptabilité") && body.contains("Assistant comptable"), "{body}");
@@ -7302,7 +7302,7 @@ mod tests {
         let app = router(st.clone());
         let (code, body) = get_body(&app, "/domains", &session_cookie(&st, Role::ReadOnly)).await;
         assert_eq!(code, StatusCode::OK);
-        assert!(body.contains("Domaine actif : selest.local") && body.contains("Windows Server 2016") && body.contains("aucune approbation"), "{body}");
+        assert!(body.contains("Domaine actif : example.local") && body.contains("Windows Server 2016") && body.contains("aucune approbation"), "{body}");
         assert_eq!(body.matches("SRV-AD01").count(), 5, "les 5 rôles FSMO");
         assert!(body.contains("Tous les rôles sont sur le même contrôleur") && body.contains("Contrôleurs de domaine"));
     }
@@ -7333,7 +7333,7 @@ mod tests {
         let app = router(st.clone());
         let operator = session_cookie(&st, Role::Operator);
         let admin = session_cookie(&st, Role::Admin);
-        let ou = "OU=Utilisateurs,DC=selest,DC=local";
+        let ou = "OU=Utilisateurs,DC=example,DC=local";
         let detail = |g: &str| format!("/gpo/detail?guid={}", h::urlencode(g));
         let (_, body) = get_body(&app, &detail(MOCK_GPO2), &operator).await;
         assert!(!body.contains("/gpo/link"), "lecture seule pour un Operator");
@@ -7374,8 +7374,8 @@ mod tests {
     #[test]
     fn gplink_write_is_refused_when_changed_concurrently() {
         let dir = MockDirectory::default();
-        let ctx = dir.authenticate("ldap", 389, false, false, "DC=selest,DC=local", "admin", "x").unwrap();
-        let ou = "OU=Utilisateurs,DC=selest,DC=local";
+        let ctx = dir.authenticate("ldap", 389, false, false, "DC=example,DC=local", "admin", "x").unwrap();
+        let ou = "OU=Utilisateurs,DC=example,DC=local";
         let (before, _) = dir.gp_container(&ctx, ou).unwrap();
         let mine = ad_core::gplink::apply(&before, ad_core::mock_dir::MOCK_GPO1, ad_core::gplink::LinkAction::Add, &ctx.base_dn).unwrap();
         // Un autre administrateur (GPMC) lie une GPO entre notre lecture et notre écriture.
@@ -7383,7 +7383,7 @@ mod tests {
         dir.update_gplink(&ctx, ou, &before, &theirs).unwrap();
         assert!(dir.update_gplink(&ctx, ou, &before, &mine).is_err());
         assert_eq!(dir.gp_container(&ctx, ou).unwrap().0, theirs, "leur lien n'est pas écrasé");
-        assert!(dir.gp_container(&ctx, "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local").is_err(), "un compte n'est pas un conteneur de GPO");
+        assert!(dir.gp_container(&ctx, "CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local").is_err(), "un compte n'est pas un conteneur de GPO");
     }
 
     #[tokio::test]
@@ -7393,11 +7393,11 @@ mod tests {
         let st = test_state(dir.path(), "");
         let app = router(st.clone());
         let admin = session_cookie(&st, Role::Admin);
-        let ou = "OU=Utilisateurs,DC=selest,DC=local";
+        let ou = "OU=Utilisateurs,DC=example,DC=local";
         let first = take_snapshot(&app, &st, &admin).await;
         post(&app, &st, "/gpo/link", &admin, &[("guid", MOCK_GPO2), ("target", ou), ("action", "add")], None).await;
         let second = take_snapshot(&app, &st, &admin).await;
-        let (old, new) = (st.history.load("selest.local", &first).unwrap(), st.history.load("selest.local", &second).unwrap());
+        let (old, new) = (st.history.load("example.local", &first).unwrap(), st.history.load("example.local", &second).unwrap());
         let ev = ad_core::history::diff(&old.data, &new.data).into_iter().find(|e| e.title.starts_with("Stratégies liées modifiées sur Utilisateurs")).unwrap();
         assert!(ev.detail.contains("liée : Ancienne stratégie"), "{}", ev.detail);
         assert_eq!(post(&app, &st, "/history/revert", &admin, &[("old", &first), ("new", &second), ("event", &ev.id)], None).await.status(), StatusCode::SEE_OTHER);
@@ -7437,7 +7437,7 @@ mod tests {
         let (_, dash) = get_body(&app, "/dashboard", &reader).await;
         assert!(dash.contains("★ Favoris") && dash.contains(">👤 Jean Dupont</a>"));
         // Groupe, puis refus hors domaine, type inconnu et sans CSRF.
-        let direction = "CN=Direction,CN=Users,DC=selest,DC=local";
+        let direction = "CN=Direction,CN=Users,DC=example,DC=local";
         assert_eq!(post(&app, &st, "/favorites/toggle", &reader, &[("dn", direction), ("kind", "group"), ("label", "Direction")], None).await.status(), StatusCode::SEE_OTHER);
         assert!(get_body(&app, &format!("/groups/detail?dn={}", h::urlencode(direction)), &reader).await.1.contains("★ Favori"));
         assert_eq!(post(&app, &st, "/favorites/toggle", &reader, &[("dn", "CN=X,DC=autre,DC=local"), ("kind", "user")], None).await.status(), StatusCode::FORBIDDEN);
@@ -7495,7 +7495,7 @@ mod tests {
         let admin = session_cookie(&st, Role::Admin);
         let (_, r) = get_body(&app, "/users", &reader).await;
         assert!(r.contains(r#"href="/users""#) && !r.contains(r#"href="/security""#) && !r.contains(r#"href="/templates""#));
-        assert!(r.contains("Lecture seule") && r.contains("🌐 selest.local"));
+        assert!(r.contains("Lecture seule") && r.contains("🌐 example.local"));
         let (_, a) = get_body(&app, "/users", &admin).await;
         assert!(a.contains(r#"href="/security""#) && a.contains(r#"href="/diagnostic""#) && a.contains("role admin"));
         let (_, login) = get_body(&app, "/login", "").await;
@@ -7535,9 +7535,9 @@ mod tests {
         assert!(page.contains("Tout utilisateur peut joindre 10 machine(s)") && page.contains("Passer le quota à 0"));
         assert!(page.contains("Contrôles non vérifiés") && page.contains("LAPS"), "contrôle en échec jamais compté conforme");
         // Correction simple : l'objet doit figurer dans le constat recalculé.
-        let base = "DC=selest,DC=local";
+        let base = "DC=example,DC=local";
         assert_eq!(post(&app, &st, "/security/fix", &operator, &[("check", "machine_quota"), ("dn", base)], None).await.status(), StatusCode::FORBIDDEN);
-        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "machine_quota"), ("dn", "OU=Autre,DC=selest,DC=local")], None).await.status(), StatusCode::CONFLICT);
+        assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "machine_quota"), ("dn", "OU=Autre,DC=example,DC=local")], None).await.status(), StatusCode::CONFLICT);
         assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "inconnu"), ("dn", base)], None).await.status(), StatusCode::NOT_FOUND);
         let r = post(&app, &st, "/security/fix", &admin, &[("check", "machine_quota"), ("dn", base)], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
@@ -7546,9 +7546,9 @@ mod tests {
         assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "machine_quota"), ("dn", base)], None).await.status(), StatusCode::CONFLICT, "plus rien à corriger");
         // Correction destructive : confirmation exigée, puis correction de masse.
         for name in ["Vide-A", "Vide-B"] {
-            post(&app, &st, "/groups/create", &admin, &[("name", name), ("ou", "CN=Users,DC=selest,DC=local")], None).await;
+            post(&app, &st, "/groups/create", &admin, &[("name", name), ("ou", "CN=Users,DC=example,DC=local")], None).await;
         }
-        let ga = "CN=Vide-A,CN=Users,DC=selest,DC=local";
+        let ga = "CN=Vide-A,CN=Users,DC=example,DC=local";
         assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "empty_groups"), ("dn", ga)], None).await.status(), StatusCode::BAD_REQUEST);
         assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "empty_groups"), ("all", "1")], None).await.status(), StatusCode::BAD_REQUEST);
         assert_eq!(post(&app, &st, "/security/fix", &admin, &[("check", "empty_groups"), ("all", "1"), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
@@ -7557,9 +7557,9 @@ mod tests {
         let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
         assert!(log.contains("security_fix_attempt") && log.contains("security_fix_ok") && log.contains("security_fix_denied_target"));
         // Le tableau de bord reprend la note de cet audit.
-        let report = st.security_cache.lock().unwrap().get("selest.local").map(|x| x.1.score);
+        let report = st.security_cache.lock().unwrap().get("example.local").map(|x| x.1.score);
         let (_, dash) = get_body(&app, "/dashboard", &admin).await;
-        let score = st.security_cache.lock().unwrap().get("selest.local").map(|x| x.1.score).or(report).unwrap();
+        let score = st.security_cache.lock().unwrap().get("example.local").map(|x| x.1.score).or(report).unwrap();
         assert!(dash.contains(&format!("Note de sécurité {score} sur 100")));
     }
 
@@ -7570,9 +7570,9 @@ mod tests {
         let app = router(st.clone());
         let operator = session_cookie(&st, Role::Operator);
         // Le mock accepte sans TLS ; le même SAM deux fois -> erreur « existe déjà ».
-        let r1 = post(&app, &st, "/users", &operator, &[("dn","OU=Utilisateurs,DC=selest,DC=local"),("domain","pw1234567890"),("target_ou","OU=Utilisateurs,DC=selest,DC=local")], None).await;
+        let r1 = post(&app, &st, "/users", &operator, &[("dn","OU=Utilisateurs,DC=example,DC=local"),("domain","pw1234567890"),("target_ou","OU=Utilisateurs,DC=example,DC=local")], None).await;
         let _ = r1; // première création peut échouer si jdupont existe déjà dans le mock
-        let r2 = post(&app, &st, "/users", &operator, &[("dn","OU=Utilisateurs,DC=selest,DC=local"),("domain","pw1234567890"),("target_ou","OU=Utilisateurs,DC=selest,DC=local")], None).await;
+        let r2 = post(&app, &st, "/users", &operator, &[("dn","OU=Utilisateurs,DC=example,DC=local"),("domain","pw1234567890"),("target_ou","OU=Utilisateurs,DC=example,DC=local")], None).await;
         assert!(r2.status() == StatusCode::SEE_OTHER || r2.status() == StatusCode::OK || r2.status() == StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -7580,7 +7580,7 @@ mod tests {
 
     #[test]
     fn valid_fqdn_accepts_hostnames_and_rejects_junk() {
-        assert!(crate::valid_fqdn("srvdc2022.selest.local"));
+        assert!(crate::valid_fqdn("dc01.example.local"));
         assert!(crate::valid_fqdn("srv.example.local.")); // point final toléré
         assert!(!crate::valid_fqdn("srv"));               // un seul label
         assert!(!crate::valid_fqdn(""));
@@ -7598,14 +7598,14 @@ mod tests {
         // Page initiale : un seul bouton, autorité trouvée dans l'annuaire, aucun champ technique visible.
         let (code, body) = get_body(&app, "/setup/https", &admin).await;
         assert_eq!(code, StatusCode::OK);
-        assert!(body.contains("Activer HTTPS") && body.contains("dc-demo.selest.local\\SELEST-DEMO-CA"), "{body}");
+        assert!(body.contains("Activer HTTPS") && body.contains("dc-demo.example.local\\EXAMPLE-DEMO-CA"), "{body}");
         assert!(!body.contains("Demande en cours"));
         // Nom invalide refusé.
         let r = post(&app, &st, "/setup/https", &admin, &[("action","request"),("fqdn","srv")], None).await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         // Autorité fictive : hors Windows certreq est absent, sous Windows elle est injoignable.
         // Dans les deux cas la demande reste en cours avec la raison.
-        let r = post(&app, &st, "/setup/https", &admin, &[("action","request"),("fqdn","srvdc2022.selest.local")], None).await;
+        let r = post(&app, &st, "/setup/https", &admin, &[("action","request"),("fqdn","dc01.example.local")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert!(has_event(&st, "setup_https_request_fail"));
         let (_, body) = get_body(&app, "/setup/https", &admin).await;
@@ -7615,7 +7615,7 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
         assert!(csr.contains("BEGIN CERTIFICATE REQUEST"));
         // Certificat d'une autre clé : refusé, la demande reste.
-        let (other, _) = test_certificate_for("srvdc2022.selest.local");
+        let (other, _) = test_certificate_for("dc01.example.local");
         let r = post(&app, &st, "/setup/https", &admin, &[("action","install"),("cert", other.as_str())], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert!(has_event(&st, "setup_https_install_fail"));
@@ -7623,13 +7623,13 @@ mod tests {
         assert!(pending.join("key.pem").exists());
         // Certificat délivré pour la demande : installé, première activation -> redémarrage puis HTTPS.
         let key = std::fs::read_to_string(pending.join("key.pem")).unwrap();
-        let mut params = rcgen::CertificateParams::new(vec!["srvdc2022.selest.local".to_string()]).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["dc01.example.local".to_string()]).unwrap();
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         let cert = params.self_signed(&rcgen::KeyPair::from_pem(&key).unwrap()).unwrap().pem();
         let r = post(&app, &st, "/setup/https", &admin, &[("action","install"),("cert", cert.as_str())], None).await;
         assert_eq!(r.status(), StatusCode::OK);
         let body = body_of(r).await;
-        assert!(body.contains("https://srvdc2022.selest.local:5443/setup/https"), "{body}");
+        assert!(body.contains("https://dc01.example.local:5443/setup/https"), "{body}");
         assert!(dir.path().join("tls/cert.pem").exists() && !pending.exists());
         assert!(has_event(&st, "setup_https_install_ok"));
         // Au prochain démarrage, la configuration active HTTPS d'elle-même.
@@ -7637,7 +7637,7 @@ mod tests {
         cfg.apply_tls_defaults(false);
         assert_eq!(cfg.tls_bind_addr.as_deref(), Some("0.0.0.0:5443"));
         // Annulation d'une nouvelle demande.
-        let _ = post(&app, &st, "/setup/https", &admin, &[("action","request"),("fqdn","srvdc2022.selest.local")], None).await;
+        let _ = post(&app, &st, "/setup/https", &admin, &[("action","request"),("fqdn","dc01.example.local")], None).await;
         assert!(pending.exists());
         let r = post(&app, &st, "/setup/https", &admin, &[("action","cancel")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
@@ -7656,7 +7656,7 @@ mod tests {
         assert_eq!(status(&app, "/setup/https", &reader).await, StatusCode::FORBIDDEN);
         assert_eq!(status(&app, "/setup/https", &operator).await, StatusCode::FORBIDDEN);
         assert_eq!(status(&app, "/setup/https/csr", &operator).await, StatusCode::FORBIDDEN);
-        let r = post(&app, &st, "/setup/https", &operator, &[("action","request"),("fqdn","srvdc2022.selest.local")], None).await;
+        let r = post(&app, &st, "/setup/https", &operator, &[("action","request"),("fqdn","dc01.example.local")], None).await;
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         let admin = session_cookie(&st, Role::Admin);
         assert_eq!(status(&app, "/setup/https", &admin).await, StatusCode::OK);
@@ -7678,7 +7678,7 @@ mod tests {
                         "verification_uri":"https://microsoft.com/devicelogin","expires_in":900,"interval":2}),
                     ("POST", "/login/organizations/oauth2/v2.0/token") => json!({"access_token":"ADMIN"}),
                     ("POST", x) if x.ends_with("/oauth2/v2.0/token") => json!({"access_token":"APP"}),
-                    ("GET", "/graph/organization") => json!({"value":[{"id":TENANT,"displayName":"Selest Test","onPremisesSyncEnabled":true}]}),
+                    ("GET", "/graph/organization") => json!({"value":[{"id":TENANT,"displayName":"Exemple Test","onPremisesSyncEnabled":true}]}),
                     ("GET", x) if x.starts_with("/graph/servicePrincipals(appId=") => json!({"id":"GSP","appRoles":[
                         {"value":"Organization.Read.All","id":"498476ce-e0fe-48b0-b801-37ba7e2685c6"},
                         {"value":"User.Read.All","id":"df021288-bdef-4463-88db-98f22de89214"},
@@ -7705,7 +7705,7 @@ mod tests {
         (format!("http://{addr}/login"), format!("http://{addr}/graph"), granted)
     }
 
-    /// Faux Graph pour les licences : 2 licences, un compte `jdupont@selest.local` avec Business Basic.
+    /// Faux Graph pour les licences : 2 licences, un compte `jdupont@example.local` avec Business Basic.
     async fn fake_graph_licenses() -> (String, String, Arc<std::sync::Mutex<Vec<String>>>) {
         use axum::http::{Method, Uri};
         let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -7721,13 +7721,13 @@ mod tests {
                         {"skuId":"sku-prem","skuPartNumber":"SPB","capabilityStatus":"Enabled","consumedUnits":2,"prepaidUnits":{"enabled":2}},
                         {"skuId":"aaaaaaaa-0000-0000-0000-00000000b001","skuPartNumber":"EXCHANGESTANDARD","capabilityStatus":"Enabled","consumedUnits":1,"prepaidUnits":{"enabled":4}}]}),
                     ("GET", "/graph/users") if uri.query().unwrap_or("").contains("ProvisioningErrors") => json!({"value":[{"id":"11111111-2222-3333-4444-555555555555",
-                        "displayName":"Jean Dupont","userPrincipalName":"jdupont@selest.local","onPremisesSamAccountName":"jdupont",
+                        "displayName":"Jean Dupont","userPrincipalName":"jdupont@example.local","onPremisesSamAccountName":"jdupont",
                         "onPremisesProvisioningErrors":[{"category":"PropertyConflict","propertyCausingError":"ProxyAddresses","value":"SMTP:contact@exemple.fr","occurredDateTime":"2026-11-30T10:00:00Z"}]}]}),
                     ("GET", "/graph/users") if uri.query().unwrap_or("").contains("proxyAddresses") => json!({"value":[{"id":"99","displayName":"Accueil","userPrincipalName":"accueil@exemple.fr"}]}),
-                    ("GET", "/graph/users") if uri.query().unwrap_or("").contains("skuId") => json!({"value":[{"id":"11111111-2222-3333-4444-555555555555","userPrincipalName":"jdupont@selest.local",
+                    ("GET", "/graph/users") if uri.query().unwrap_or("").contains("skuId") => json!({"value":[{"id":"11111111-2222-3333-4444-555555555555","userPrincipalName":"jdupont@example.local",
                         "displayName":"Jean Dupont","accountEnabled":true,"assignedLicenses":[{"skuId":"aaaaaaaa-0000-0000-0000-00000000b001"}]}]}),
                     ("GET", "/graph/users") => json!({"value":[]}),
-                    ("GET", "/graph/users/jdupont@selest.local") => json!({"id":"11111111-2222-3333-4444-555555555555","userPrincipalName":"jdupont@selest.local",
+                    ("GET", "/graph/users/jdupont@example.local") => json!({"id":"11111111-2222-3333-4444-555555555555","userPrincipalName":"jdupont@example.local",
                         "displayName":"Jean Dupont","accountEnabled":true,"usageLocation":"FR","assignedLicenses":[{"skuId":"sku-basic"}]}),
                     ("GET", x) if x.starts_with("/graph/users/") => return (StatusCode::NOT_FOUND, axum::Json(json!({"error":{"code":"Request_ResourceNotFound"}}))).into_response(),
                     ("POST", "/graph/users/11111111-2222-3333-4444-555555555555/assignLicense") => { c.lock().unwrap().push(body); json!({}) }
@@ -7784,7 +7784,7 @@ mod tests {
         assert!(body.contains("accueil@exemple.fr") && body.contains("Comptes actifs sans licence") && body.contains("Paul Actif"));
         assert!(!body.contains("invite@gmail.com") && !body.contains("invite_gmail"), "invité jamais affiché");
         // Fiche : UPN différent dans Microsoft 365, compte retrouvé par l'identifiant AD synchronisé.
-        let (_, fiche) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode("CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local")), &admin).await;
+        let (_, fiche) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode("CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local")), &admin).await;
         assert!(fiche.contains("jdupont@t.onmicrosoft.com") && fiche.contains("Microsoft 365 Business Basic (sans Teams)"), "{fiche}");
     }
 
@@ -7851,7 +7851,7 @@ mod tests {
         let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Lea"), ("surname", "Petit"), ("password", "Initial-Secret-123"), ("license", "sku-basic")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert_eq!(st.pending.list().len(), 1);
-        assert_eq!(st.pending.list()[0].upn, "lpetit@selest.local");
+        assert_eq!(st.pending.list()[0].upn, "lpetit@example.local");
         for _ in 0..50 { if !fake_sync.calls.lock().unwrap().is_empty() { break; } tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
         assert_eq!(fake_sync.calls.lock().unwrap().as_slice(), ["Delta"]);
         let loc = r.headers()[header::LOCATION].to_str().unwrap().to_string();
@@ -7861,7 +7861,7 @@ mod tests {
         assert_eq!(st.pending.list().len(), 1);
         assert!(calls.lock().unwrap().is_empty());
         // Demande pour un compte déjà présent (jdupont) : attribuée puis retirée de la file.
-        st.pending.add("selest.local", "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local", "jdupont@selest.local", "jdupont", "sku-prem", "Business Premium", "operateur").unwrap();
+        st.pending.add("example.local", "CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local", "jdupont@example.local", "jdupont", "sku-prem", "Business Premium", "operateur").unwrap();
         process_pending_licenses(&st).await;
         assert_eq!(calls.lock().unwrap().as_slice(), [r#"{"addLicenses":[{"disabledPlans":[],"skuId":"sku-prem"}],"removeLicenses":[]}"#]);
         assert_eq!(st.pending.list().len(), 1, "seule la demande du compte absent reste");
@@ -7904,7 +7904,7 @@ mod tests {
         let r = post(&app, &st, "/m365/sync-errors/fix", &admin, &[("sam", "jdupont"), ("kind", "mail"), ("value", "jean.dupont2@exemple.fr")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         let ctx = ctx_of(&st, &admin);
-        let u = st.directory.get_user(&ctx, "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local").unwrap().unwrap();
+        let u = st.directory.get_user(&ctx, "CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local").unwrap().unwrap();
         assert_eq!(u.email, "jean.dupont2@exemple.fr");
         for _ in 0..50 { if !fake_sync.calls.lock().unwrap().is_empty() { break; } tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
         assert_eq!(fake_sync.calls.lock().unwrap().as_slice(), ["Delta"]);
@@ -7922,10 +7922,10 @@ mod tests {
         st.m365 = Arc::new(M365Client::with_endpoints(&login, &graph, creds));
         let app = router(st.clone());
         let operator = session_cookie(&st, Role::Operator);
-        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local";
+        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local";
         let (_, fiche) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode(dn)), &operator).await;
         assert!(fiche.contains("name=\"remove_licenses\" value=\"1\" checked"), "option proposée et cochée");
-        let r = post(&app, &st, "/users/offboard", &operator, &[("dn", dn), ("target_ou", "OU=Anciens,DC=selest,DC=local"), ("remove_licenses", "1")], None).await;
+        let r = post(&app, &st, "/users/offboard", &operator, &[("dn", dn), ("target_ou", "OU=Anciens,DC=example,DC=local"), ("remove_licenses", "1")], None).await;
         assert_eq!(r.status(), StatusCode::OK);
         let body = String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
         assert!(body.contains("Licences Microsoft 365 libérées : Microsoft 365 Business Basic"), "{body}");
@@ -7942,7 +7942,7 @@ mod tests {
             client_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(), client_secret: "s".into(), ..Default::default() };
         st.m365 = Arc::new(M365Client::with_endpoints(&login, &graph, creds));
         let app = router(st.clone());
-        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local";
+        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local";
         let url = format!("/users/detail?dn={}", h::urlencode(dn));
         let reader = session_cookie(&st, Role::ReadOnly);
         assert!(!get_body(&app, &url, &reader).await.1.contains("Licences Microsoft 365"), "masqué en lecture seule");
@@ -7965,7 +7965,7 @@ mod tests {
         assert_eq!(calls.lock().unwrap().as_slice(), [r#"{"addLicenses":[],"removeLicenses":["sku-basic"]}"#]);
         assert!(has_event(&st, "license_remove_ok") && has_event(&st, "license_add_denied_role"));
         // Compte absent de Microsoft 365 : message clair.
-        let (_, other) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode("CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local")), &operator).await;
+        let (_, other) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode("CN=Marie Martin,OU=Utilisateurs,DC=example,DC=local")), &operator).await;
         if other.contains("Licences Microsoft 365") { assert!(other.contains("Aucun compte Microsoft 365 pour"), "{other}"); }
     }
 
@@ -8008,8 +8008,8 @@ mod tests {
         assert!(stored.contains("N3W-S3CRET") && stored.contains("aaaaaaaa-bbbb"));
         assert!(has_event(&st, "m365_connect_ok"));
         let (_, body) = get_body(&app, "/m365", &admin).await;
-        assert!(body.contains("Connecté à Microsoft 365 (Selest Test)") && body.contains("Tester la connexion")
-            && body.contains("11111111-2222") && body.contains("Selest Test"), "{body}");
+        assert!(body.contains("Connecté à Microsoft 365 (Exemple Test)") && body.contains("Tester la connexion")
+            && body.contains("11111111-2222") && body.contains("Exemple Test"), "{body}");
         assert!(!body.contains("N3W-S3CRET"));
         assert!(st.m365_flow.lock().unwrap().is_none(), "réussite affichée une seule fois");
 
@@ -8031,7 +8031,7 @@ mod tests {
         post(&app, &st, "/m365/connect", &admin, &[("action","manual"),("tenant_id","x"),("client_id","y"),("client_secret","z")], None).await;
         assert!(!st.m365.configured());
         // Microsoft injoignable (port fermé) : rien n'est enregistré.
-        let ok = [("action","manual"),("tenant_id","selest.onmicrosoft.com"),("client_id","aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),("client_secret","s")];
+        let ok = [("action","manual"),("tenant_id","example.onmicrosoft.com"),("client_id","aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),("client_secret","s")];
         post(&app, &st, "/m365/connect", &admin, &ok, None).await;
         assert!(!st.m365.configured() && !crate::m365_setup::store_path(dir.path()).exists());
         assert!(has_event(&st, "m365_manual_fail"));
@@ -8047,7 +8047,7 @@ mod tests {
         assert!(st2.m365.configured());
         assert_eq!(crate::m365_setup::load(dir.path()).unwrap().source, "manuel");
         let (_, body) = get_body(&app2, "/m365", &admin2).await;
-        assert!(body.contains("saisie manuelle") && body.contains("Connecté à Microsoft 365 (Selest Test)"), "{body}");
+        assert!(body.contains("saisie manuelle") && body.contains("Connecté à Microsoft 365 (Exemple Test)"), "{body}");
     }
 
     fn test_certificate_for(fqdn: &str) -> (String, String) {
@@ -8066,14 +8066,14 @@ mod tests {
 
     #[test]
     fn validate_certificate_rejects_mismatch_and_missing_eku() {
-        let (pem, _) = test_certificate_for("srvdc2022.selest.local");
-        assert!(crate::validate_certificate_pem_or_der(&pem, "srvdc2022.selest.local").is_ok());
+        let (pem, _) = test_certificate_for("dc01.example.local");
+        assert!(crate::validate_certificate_pem_or_der(&pem, "dc01.example.local").is_ok());
         assert!(crate::validate_certificate_pem_or_der(&pem, "autre.local").is_err());
         assert!(crate::validate_certificate_pem_or_der("pas du pem", "a.b").is_err());
         // DER base64 (sans en-têtes PEM) accepté.
         let der = pem_to_der(&pem);
         let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &der);
-        assert!(crate::validate_certificate_pem_or_der(&b64, "srvdc2022.selest.local").is_ok());
+        assert!(crate::validate_certificate_pem_or_der(&b64, "dc01.example.local").is_ok());
     }
 
     fn pem_to_der(pem: &str) -> Vec<u8> {

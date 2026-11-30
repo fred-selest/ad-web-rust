@@ -1,6 +1,6 @@
-# Recette sur srvdc2022 — v1.19 à v1.22
+# Recette sur dc01 — v1.19 à v1.22
 
-Objectif : installer la dernière release signée sur **srvdc2022** et vérifier sur l'AD réel chaque fonction livrée
+Objectif : installer la dernière release signée sur **dc01** et vérifier sur l'AD réel chaque fonction livrée
 depuis la v1.19.0. Ces fonctions ont été testées uniquement sur l'annuaire de démonstration : cette recette est la
 première vérification réelle.
 
@@ -9,7 +9,7 @@ Durée : environ 45 min. Coupure du service : environ 30 s pendant l'installatio
 ```powershell
 $Svc  = 'ADWebInterface'
 $Dir  = 'C:\AD-WebInterface'
-$Url  = 'https://srvdc2022.selest.local'   # adresse habituelle d'AD Web
+$Url  = 'https://dc01.example.local'   # adresse habituelle d'AD Web
 ```
 
 Notation : ✅ = conforme, ❌ = écart (noter le message exact et la capture), ⏭️ = non testable (dire pourquoi).
@@ -101,7 +101,7 @@ affiche « SYSVOL … (détecté) »). `AD_SYSVOL_ROOT` ne sert plus qu'à force
 | # | Point | Résultat |
 |---|---|---|
 | 4.8 | `/tools/password?len=16` : 5 mots de passe générés | |
-| 4.9 | Test d'un mot de passe faible (ex. `Selest2024!`) : « faible », points faibles listés | |
+| 4.9 | Test d'un mot de passe faible (ex. `Exemple2024!`) : « faible », points faibles listés | |
 | 4.10 | La conformité affichée correspond à la stratégie du domaine | `Get-ADDefaultDomainPasswordPolicy` | |
 | 4.11 | Le mot de passe testé n'apparaît ni dans la page ni dans `/audit` | |
 

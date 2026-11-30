@@ -10,8 +10,8 @@ recherche multi-domaines, départ de collaborateur, sécurité et Microsoft 365 
 
 Durcissement complet : throttling avant bind LDAP, confinement des DN, RBAC par permission,
 CSRF lié au navigateur, audit fail-closed avec IP et résultat, sessions 30 min + plafond 8 h,
-LDAPS obligatoire avec certificat AC signé (`srvdc2022.selest.local:636`), cookie `Secure` par défaut.
-Mise en production sur `srvdc2022.selest.local:5000` le 27/11/2026 (service WinSW conservé, backups et
+LDAPS obligatoire avec certificat AC signé (`dc01.example.local:636`), cookie `Secure` par défaut.
+Mise en production sur `dc01.example.local:5000` le 27/11/2026 (service WinSW conservé, backups et
 rollback testés). Fonctions portées et validées en navigateur : OU, GPO (liste + détail), comptes
 verrouillés, LAPS, corbeille avec restauration, partages, rapports, création/édition/reset de compte,
 départ avec rapport et annulation, membres de groupes, M365, alertes et BitLocker en lecture seule.
@@ -305,7 +305,7 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 ## v1.15.0 — sites locaux : tout depuis AD Web
 
 1. **Accorder le droit et réessayer** (sur un site refusé en 0x80094012) : AD Web ajoute « Lire » + « Inscrire »
-   pour le compte de ce serveur (`SRVDC2022$`) dans la DACL du modèle WebServer (partition de configuration,
+   pour le compte de ce serveur (`DC01$`) dans la DACL du modèle WebServer (partition de configuration,
    contrôle LDAP SD_FLAGS = DACL seule, entrées ajoutées avant les entrées héritées), avec les identifiants de
    la session (Administrateurs de l'entreprise), puis redemande le certificat (3 essais). Audit `sites_grant_enroll`.
 2. **Libérer les ports 443 et 80** quand le relais ne peut pas écouter : AD Web affiche qui les tient (liaisons
@@ -317,7 +317,7 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 
 ## v1.14.0 — sites locaux (relais HTTPS)
 
-1. Page **Sites locaux** (Administration, administrateurs) : publier `os.selest.local` → `http://192.0.2.7:8770/`.
+1. Page **Sites locaux** (Administration, administrateurs) : publier `os.example.local` → `http://192.0.2.7:8770/`.
    AD Web crée l'enregistrement A dans la zone DNS intégrée à l'AD (vers l'IPv4 du serveur, jamais d'écrasement :
    un nom déjà occupé par d'autres enregistrements est signalé et laissé intact), demande un certificat à l'AC du
    domaine (modèle WebServer, `certreq`) et relaie les requêtes reçues sur 443 vers l'adresse interne.
@@ -379,7 +379,7 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Actions destructrices des lignes regroupées dans un menu « Gérer » avec explication ; contrôleurs de domaine
    affichés « protégé » ; ordinateurs inactifs > 90 jours signalés.
 5. Recherche texte sur Groupes et Ordinateurs ; héritage GPO expliqué sur la page OU ; dates GPO en français.
-6. Correctif : la cible « Départ » n'est plus figée sur `OU=Anciens,DC=selest,DC=local`.
+6. Correctif : la cible « Départ » n'est plus figée sur `OU=Anciens,DC=example,DC=local`.
 7. Favicon « AD » (SVG, ICO, icône Apple) servi sans authentification.
 
 ## v1.10.0 — assistant HTTPS en un bouton, connexion Microsoft 365
@@ -415,7 +415,7 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 2. Champs Serveur / Port / Base DN / LDAPS / StartTLS retirés de `/login` et de `/domains` : le serveur les ignorait
    depuis la v0.6 (cible figée par la configuration) et les cases envoyaient `on`, refusé par le formulaire.
 3. `AD_BASE_DN` facultatif : vide, la base est le `defaultNamingContext` détecté (installation chez un client sans
-   saisir le DN). L'ancien défaut codé en dur `DC=selest,DC=local` est supprimé.
+   saisir le DN). L'ancien défaut codé en dur `DC=example,DC=local` est supprimé.
 
 ## v1.8.1 — correctif vue forêt
 

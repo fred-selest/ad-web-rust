@@ -39,7 +39,7 @@ pub struct MockDirectory {
     state: Mutex<State>,
     /// Identifiants de contextes libérés via `disconnect` (vérifiable dans les tests).
     disconnected: Mutex<Vec<String>>,
-    /// Zone DNS de démonstration `selest.local` : nom → adresses A.
+    /// Zone DNS de démonstration `example.local` : nom → adresses A.
     dns: Mutex<HashMap<String, Vec<std::net::Ipv4Addr>>>,
     /// Droits d'inscription accordés (modèle, compte).
     pub enroll_grants: Mutex<Vec<(String, String)>>,
@@ -49,7 +49,7 @@ impl Default for MockDirectory {
     fn default() -> Self {
         Self {
             disconnected: Mutex::new(Vec::new()),
-            dns: Mutex::new(HashMap::from([("intranet.selest.local".to_string(), vec![std::net::Ipv4Addr::new(192, 0, 2, 20)])])),
+            dns: Mutex::new(HashMap::from([("intranet.example.local".to_string(), vec![std::net::Ipv4Addr::new(192, 0, 2, 20)])])),
             enroll_grants: Mutex::new(Vec::new()),
             state: Mutex::new(State {
                 contexts: HashMap::new(),
@@ -154,7 +154,7 @@ impl Directory for MockDirectory {
     fn dns_add_a(&self, ctx: &AuthContext, fqdn: &str, ip: std::net::Ipv4Addr) -> Result<crate::dns::Change> {
         self.context(&ctx.id)?;
         let f = fqdn.to_ascii_lowercase();
-        if crate::dns::split_zone(&f, &["selest.local".to_string()]).is_none() {
+        if crate::dns::split_zone(&f, &["example.local".to_string()]).is_none() {
             return Err(AdError::NotFound(format!("aucune zone DNS de l'annuaire ne contient {f}")));
         }
         let mut d = self.dns.lock().map_err(|_| AdError::Directory("verrou".into()))?;
@@ -180,15 +180,15 @@ impl Directory for MockDirectory {
         Ok(true)
     }
     fn upn_suffixes(&self, ctx: &AuthContext) -> Result<Vec<String>> {
-        Ok(vec![ctx.domain.to_ascii_lowercase(), "selest-demo.fr".into()])
+        Ok(vec![ctx.domain.to_ascii_lowercase(), "demo.example.com".into()])
     }
     fn enrollment_services(&self, _ctx: &AuthContext) -> Result<Vec<crate::models::CertAuthority>> {
-        Ok(vec![crate::models::CertAuthority { name: "SELEST-DEMO-CA".into(), host: "dc-demo.selest.local".into(),
+        Ok(vec![crate::models::CertAuthority { name: "EXAMPLE-DEMO-CA".into(), host: "dc-demo.example.local".into(),
             templates: vec!["WebServer".into(), "Machine".into()] }])
     }
     fn discover(&self, server: &str, _port: u16, _ssl: bool, _start_tls: bool) -> Result<crate::models::DomainInfo> {
-        Ok(crate::models::DomainInfo { dns_domain: "selest.local".into(), base_dn: "DC=selest,DC=local".into(),
-            dc_host: if server == "localhost" { "dc-demo.selest.local".into() } else { server.to_string() },
+        Ok(crate::models::DomainInfo { dns_domain: "example.local".into(), base_dn: "DC=example,DC=local".into(),
+            dc_host: if server == "localhost" { "dc-demo.example.local".into() } else { server.to_string() },
             functional_level: "Windows Server 2016".into() })
     }
     fn authenticate(
@@ -273,7 +273,7 @@ impl Directory for MockDirectory {
             dn: format!("CN=AncienPC\0DEL:1234,CN=Deleted Objects,{suffix}"),
             kind: "Ordinateur".into(),
             deleted_at: Some("2026-11-20T09:00:00Z".into()),
-            parent: format!("OU=PC selest,{suffix}"),
+            parent: format!("OU=PC exemple,{suffix}"),
         }].into_iter().take(limit).collect())
     }
 
@@ -289,8 +289,8 @@ impl Directory for MockDirectory {
     fn list_domain_shares(&self, _ctx: &AuthContext, limit: usize) -> Result<Vec<Share>> {
         // Mock cohérent avec l'annuaire de démonstration (mêmes hôtes que les partages locaux).
         Ok(vec![
-            Share { name: "PUBLIC".into(), path: r"\\srvdc2022\PUBLIC".into(), remark: "Documents partagés".into() },
-            Share { name: "SCAN".into(), path: r"\\srvdc2022\SCAN".into(), remark: "Scans du copieur".into() },
+            Share { name: "PUBLIC".into(), path: r"\\dc01\PUBLIC".into(), remark: "Documents partagés".into() },
+            Share { name: "SCAN".into(), path: r"\\dc01\SCAN".into(), remark: "Scans du copieur".into() },
         ].into_iter().take(limit).collect())
     }
 
@@ -850,7 +850,7 @@ impl Directory for MockDirectory {
             changed: Some("2026-11-20T09:00:00Z".into()), pwd_last_set: Some("2026-09-01T08:00:00Z".into()), must_change: false,
             pwd_expires: expires, account_expires: None, logon_count: 412, bad_pwd_count: u32::from(u.locked) * 5,
             last_bad_pwd: None, description: String::new(), department: "Comptabilité".into(), title: "Assistant comptable".into(),
-            company: "Selest".into(), manager: format!("CN=Direction,CN=Users,{}", ctx.base_dn), phone: "01 23 45 67 89".into(),
+            company: "Exemple".into(), manager: format!("CN=Direction,CN=Users,{}", ctx.base_dn), phone: "01 23 45 67 89".into(),
             mobile: String::new(), office: "Paris".into(), employee_id: String::new(),
             home_directory: format!("\\\\srv-fichiers\\perso$\\{}", u.sam_account_name), home_drive: "H:".into(),
             script_path: String::new(), profile_path: String::new(),
@@ -977,24 +977,24 @@ mod tests {
     use super::*;
 
     fn ctx(d: &MockDirectory) -> AuthContext {
-        d.authenticate("localhost", 389, false, false, "DC=selest,DC=local", "admin", "secret").unwrap()
+        d.authenticate("localhost", 389, false, false, "DC=example,DC=local", "admin", "secret").unwrap()
     }
 
     #[test]
     fn auth_and_role_are_domain_scoped() {
         let d = MockDirectory::default();
         let c = ctx(&d);
-        assert_eq!(c.domain, "selest.local");
+        assert_eq!(c.domain, "example.local");
         assert_eq!(c.role, Role::Admin);
-        assert!(d.authenticate("localhost", 389, false, false, "DC=selest,DC=local", "admin", "").is_err());
+        assert!(d.authenticate("localhost", 389, false, false, "DC=example,DC=local", "admin", "").is_err());
     }
 
     #[test]
     fn mutations_are_persisted_in_memory() {
         let d = MockDirectory::default();
         let c = ctx(&d);
-        d.disable_user(&c, "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local").unwrap();
-        let u = d.get_user(&c, "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local").unwrap().unwrap();
+        d.disable_user(&c, "CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local").unwrap();
+        let u = d.get_user(&c, "CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local").unwrap().unwrap();
         assert!(!u.enabled);
         d.remove_from_groups(&c, &u.dn, &["Direction".into()]).unwrap();
         let u = d.get_user(&c, &u.dn).unwrap().unwrap();
@@ -1005,20 +1005,20 @@ mod tests {
     fn enable_is_the_inverse_of_disable() {
         let d = MockDirectory::default();
         let c = ctx(&d);
-        let dn = "CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local";
+        let dn = "CN=Marie Martin,OU=Utilisateurs,DC=example,DC=local";
         assert!(!d.get_user(&c, dn).unwrap().unwrap().enabled);
         d.enable_user(&c, dn).unwrap();
         assert!(d.get_user(&c, dn).unwrap().unwrap().enabled);
         d.disable_user(&c, dn).unwrap();
         assert!(!d.get_user(&c, dn).unwrap().unwrap().enabled);
-        assert!(d.enable_user(&c, "CN=Absent,DC=selest,DC=local").is_err());
+        assert!(d.enable_user(&c, "CN=Absent,DC=example,DC=local").is_err());
     }
 
     #[test]
     fn add_to_groups_restores_membership_without_duplicates() {
         let d = MockDirectory::default();
         let c = ctx(&d);
-        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local";
+        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=example,DC=local";
         d.remove_from_groups(&c, dn, &["Direction".into()]).unwrap();
         d.add_to_groups(&c, dn, &["Direction".into()]).unwrap();
         d.add_to_groups(&c, dn, &["direction".into()]).unwrap();
@@ -1053,14 +1053,14 @@ mod tests {
         assert_eq!(locked.items.iter().map(|u| u.sam_account_name.as_str()).collect::<Vec<_>>(), ["mmartin"]);
         assert_eq!(run(s(UserState::Disabled, "", "")).total, 1);
         // OU : sous-arbre uniquement (le compte de service est dans une autre OU).
-        assert_eq!(run(s(UserState::Any, "OU=Utilisateurs,DC=selest,DC=local", "")).total, 2);
+        assert_eq!(run(s(UserState::Any, "OU=Utilisateurs,DC=example,DC=local", "")).total, 2);
         // Groupe par nom ou par DN, insensible à la casse.
         assert_eq!(run(s(UserState::Any, "", "backup operators")).total, 1);
-        assert_eq!(run(s(UserState::Any, "", "CN=Direction,CN=Users,DC=selest,DC=local")).total, 1);
+        assert_eq!(run(s(UserState::Any, "", "CN=Direction,CN=Users,DC=example,DC=local")).total, 1);
         // Combinaison : verrouillé ET dans le groupe Direction = aucun.
         assert_eq!(run(s(UserState::Locked, "", "Direction")).total, 0);
         // Texte + pagination conservée.
-        let p = d.search_users_page(&c, &s(UserState::Any, "OU=Utilisateurs,DC=selest,DC=local", ""), 2, 1).unwrap();
+        let p = d.search_users_page(&c, &s(UserState::Any, "OU=Utilisateurs,DC=example,DC=local", ""), 2, 1).unwrap();
         assert_eq!((p.items.len(), p.total, p.page, p.pages()), (1, 2, 2, 2));
         // OU hors domaine : refusée.
         assert!(d.search_users_page(&c, &s(UserState::Any, "OU=X,DC=autre,DC=org", ""), 1, 50).is_err());
@@ -1107,7 +1107,7 @@ mod tests {
         assert_eq!(gpos.len(), 2);
         assert!(gpos.iter().any(|g| g.flags == 3));
         assert_eq!(d.list_locked_users(&c, 10).unwrap().len(), 1);
-        d.unlock_user(&c, "CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local").unwrap();
+        d.unlock_user(&c, "CN=Marie Martin,OU=Utilisateurs,DC=example,DC=local").unwrap();
         assert!(d.list_locked_users(&c, 10).unwrap().is_empty());
     }
 
@@ -1154,9 +1154,9 @@ mod tests {
         let ad = d.list_upns(&c, 10).unwrap();
         assert!(ad.upns.iter().any(|u| u.starts_with("jdupont@")));
         assert!(!ad.truncated);
-        let graph = vec!["jdupont@selest.local".to_string(), "orphelin@selest.local".to_string()];
+        let graph = vec!["jdupont@example.local".to_string(), "orphelin@example.local".to_string()];
         let diff = crate::m365::compare_upns(&ad.upns, &graph);
-        assert!(diff.only_graph.iter().any(|u| u == "orphelin@selest.local"));
+        assert!(diff.only_graph.iter().any(|u| u == "orphelin@example.local"));
         assert!(diff.common >= 1);
     }
 

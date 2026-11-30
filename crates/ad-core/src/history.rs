@@ -475,7 +475,7 @@ pub fn revert_key(old: &str, new: &str, event: &str) -> String { format!("{old}:
 mod tests {
     use super::*;
 
-    const BASE: &str = "DC=selest,DC=local";
+    const BASE: &str = "DC=example,DC=local";
 
     fn base() -> SnapshotData {
         let mut d = SnapshotData { base_dn: BASE.into(), ..Default::default() };
@@ -484,7 +484,7 @@ mod tests {
         d.groups.insert("g1".into(), SnapGroup { dn: format!("CN=Domain Admins,CN=Users,{BASE}"), name: "Domain Admins".into(), privileged: true,
             members: vec![format!("CN=Jean,OU=Utilisateurs,{BASE}")] });
         d.ous.insert("o1".into(), SnapOu { dn: format!("OU=Utilisateurs,{BASE}"), name: "Utilisateurs".into(),
-            gplink: "[LDAP://cn={AAA},cn=policies,cn=system,DC=selest,DC=local;0]".into(), block: false });
+            gplink: "[LDAP://cn={AAA},cn=policies,cn=system,DC=example,DC=local;0]".into(), block: false });
         d.gpos.insert("{AAA}".into(), SnapGpo { name: "Mots de passe".into(), flags: 0, ..Default::default() });
         d
     }
@@ -547,20 +547,20 @@ mod tests {
     fn store_names_previous_purge_and_reverts() {
         let dir = tempfile::tempdir().unwrap();
         let s = HistoryStore::new(dir.path()).unwrap();
-        let a = s.save("selest.local", "admin", base()).unwrap();
-        let b = s.save("selest.local", "admin", base()).unwrap();
+        let a = s.save("example.local", "admin", base()).unwrap();
+        let b = s.save("example.local", "admin", base()).unwrap();
         assert_ne!(a.name, b.name);
-        assert_eq!(s.names("selest.local").unwrap(), vec![b.name.clone(), a.name.clone()]);
-        assert_eq!(s.previous("selest.local", &b.name).unwrap(), Some(a.name.clone()));
-        assert!(s.taken_today("selest.local").unwrap());
-        assert!(s.load("selest.local", "../../etc").is_err());
+        assert_eq!(s.names("example.local").unwrap(), vec![b.name.clone(), a.name.clone()]);
+        assert_eq!(s.previous("example.local", &b.name).unwrap(), Some(a.name.clone()));
+        assert!(s.taken_today("example.local").unwrap());
+        assert!(s.load("example.local", "../../etc").is_err());
         assert!(s.load("autre.local", &a.name).is_err(), "cloisonné par domaine");
         let k = revert_key(&a.name, &b.name, "abc");
-        s.mark_reverted("selest.local", &k, "admin").unwrap();
-        assert!(s.mark_reverted("selest.local", &k, "admin").is_err(), "pas de double annulation");
-        s.unmark_reverted("selest.local", &k).unwrap();
-        s.mark_reverted("selest.local", &k, "admin").unwrap();
-        assert_eq!(s.list("selest.local", 10).unwrap().len(), 2);
+        s.mark_reverted("example.local", &k, "admin").unwrap();
+        assert!(s.mark_reverted("example.local", &k, "admin").is_err(), "pas de double annulation");
+        s.unmark_reverted("example.local", &k).unwrap();
+        s.mark_reverted("example.local", &k, "admin").unwrap();
+        assert_eq!(s.list("example.local", 10).unwrap().len(), 2);
     }
 
     #[test]

@@ -135,7 +135,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ad-audit-test-{}", uuid::Uuid::new_v4()));
         let log = AuditLog::new(&dir, 1000).unwrap();
         for i in 0..50 {
-            log.record("login", "admin", "selest.local", &format!("essai {i}")).unwrap();
+            log.record("login", "admin", "example.local", &format!("essai {i}")).unwrap();
         }
         let tail = log.tail(3).unwrap();
         assert_eq!(tail.len(), 3);
@@ -152,9 +152,9 @@ mod tests {
     fn full_records_carry_ip_and_result_but_plain_ones_do_not() {
         let dir = tempfile::tempdir().unwrap();
         let log = AuditLog::new(dir.path(), 1_000_000).unwrap();
-        log.record_full("login", "alice", "selest.local", "ok", Some("203.0.113.9"), Some(true)).unwrap();
+        log.record_full("login", "alice", "example.local", "ok", Some("203.0.113.9"), Some(true)).unwrap();
         log.record_full("login_failed", "bob", "", "refus", Some("198.51.100.1"), Some(false)).unwrap();
-        log.record("user_disable_ok", "alice", "selest.local", "CN=X").unwrap();
+        log.record("user_disable_ok", "alice", "example.local", "CN=X").unwrap();
         // tail : du plus récent au plus ancien.
         let t = log.tail(3).unwrap();
         assert!(t[0].get("ip").is_none() && t[0].get("ok").is_none());

@@ -251,7 +251,7 @@ mod tests {
             bind_addr: String::new(), tls_bind_addr: None, tls_cert_file: None, tls_key_file: None,
             redirect_http: false, data_dir: PathBuf::new(), secret_key: "k".repeat(32), mock: false,
             ldap_host: "192.0.2.252".into(), ldap_port: 389, ldap_ssl: ssl, ldap_starttls: starttls,
-            require_tls, ldap_ca_file: None, ldap_base_dn: "DC=selest,DC=local".into(), ldap_bind_dn: String::new(),
+            require_tls, ldap_ca_file: None, ldap_base_dn: "DC=example,DC=local".into(), ldap_bind_dn: String::new(),
             ldap_timeout: Duration::from_secs(5), session_ttl: Duration::from_secs(60),
             session_max_age: Duration::from_secs(28800), trusted_proxies: TrustedProxies::default(), secure_cookie: true,
             m365_tenant_id: String::new(), m365_client_id: String::new(), m365_client_secret: String::new(),
@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn plain_ldap_allowed_only_when_tls_not_required() {
         let t = cfg(false, false, false).ldap_target().unwrap();
-        assert_eq!((t.server.as_str(), t.port, t.base_dn.as_str()), ("192.0.2.252", 389, "DC=selest,DC=local"));
+        assert_eq!((t.server.as_str(), t.port, t.base_dn.as_str()), ("192.0.2.252", 389, "DC=example,DC=local"));
     }
 
     #[test]
