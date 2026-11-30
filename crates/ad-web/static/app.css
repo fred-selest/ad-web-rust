@@ -299,3 +299,4 @@ ul{padding-left:20px}li{margin:4px 0}
 }
 h2.section{margin:24px 0 8px;font-size:1.1rem}
 ul.plain{list-style:none;padding:0;margin:8px 0}ul.plain li{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)}
+.checklist{max-height:320px;overflow:auto;border:1px solid var(--border);border-radius:var(--radius);padding:8px 12px;margin:8px 0}.checklist label.check{display:block;padding:4px 0;font-weight:normal}

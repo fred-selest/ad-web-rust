@@ -37,6 +37,9 @@ pub mod gpo_rsop;
 pub mod gpo_backup;
 pub mod password_strength;
 pub mod role_map;
+pub mod pwd_policy;
+pub mod pending_license;
+pub mod smb_scan;
 
 use thiserror::Error;
 

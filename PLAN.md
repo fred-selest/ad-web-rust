@@ -156,6 +156,36 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.27.0 — licences, synchronisation, stratégie de mot de passe, groupes, partages, API
+
+1. Stratégie de mot de passe modifiable (Admin) : « Default Domain Policy » sauvegardée puis modifiée (`GptTmpl.inf`
+   en UTF-16 conservé, version GPT.INI + AD incrémentée), attributs du domaine écrits pour un effet immédiat.
+2. Synchronisation Entra Connect à la demande (`Start-ADSyncSyncCycle` Delta ; complète réservée à l'Admin).
+3. Erreurs de synchronisation : conflits signalés par Microsoft 365 (`onPremisesProvisioningErrors`) avec le compte
+   qui détient déjà la valeur, correction directe dans l'AD (e-mail ou UPN) puis synchronisation relancée ;
+   historique des exécutions Entra Connect s'il est lisible sur ce serveur.
+4. Page d'une licence (clic sur la licence) : titulaires, comptes bloqués qui la gaspillent, retrait, attribution.
+5. Licence choisie à la création d'un compte : mise en attente, synchronisation lancée, attribution automatique dès
+   l'arrivée du compte dans Microsoft 365 (tâche de fond, 24 h au plus).
+6. Ajout d'un compte à plusieurs groupes depuis sa fiche (un groupe privilégié refuse l'ensemble pour un Opérateur).
+7. Partages du domaine : partages de chaque serveur (`net view`, en parallèle, 8 s par serveur), partages
+   d'administration masqués par défaut, en plus des partages publiés dans l'annuaire.
+8. API : `POST /api/v1/login` (compte AD, double authentification) → jeton `Authorization: Bearer` + jeton CSRF ;
+   toutes les pages et actions utilisables par script ; nouvelles routes JSON (licences, erreurs de synchronisation,
+   stratégie de mot de passe) ; documentation `/api-docs` (page et JSON) et `docs/api.md`.
+
+## v1.26.0 — page Microsoft 365 corrigée sur un tenant réel
+
+1. Licences : noms commerciaux (variantes européennes « sans Teams » comprises), référence technique en sous-titre,
+   stock épuisé signalé.
+2. Permission d'attribution des licences lue dans le jeton (revendication `roles`) : « autorisée » ou « non
+   autorisée » avec la marche à suivre, au lieu d'un rappel permanent.
+3. Comptes Microsoft 365 classés : boîtes partagées probables (sans licence, connexion bloquée, avec adresse),
+   comptes actifs sans licence (nouvelle carte), invités exclus de toutes les listes.
+4. Rapprochement AD / Microsoft 365 sur l'UPN AD enregistré par la synchronisation (`onPremisesUserPrincipalName`) :
+   un compte dont l'UPN diffère (suffixe `.local`, `.onmicrosoft.com`) n'apparaît plus des deux côtés ; listes
+   repliables. Fiche utilisateur : compte Microsoft 365 retrouvé aussi par UPN AD ou identifiant AD synchronisés.
+
 ## CI gratuite (v1.25.0)
 
 - CI des PR et publication compilées sous Linux, l'exécutable Windows par MinGW (`x86_64-pc-windows-gnu`) :

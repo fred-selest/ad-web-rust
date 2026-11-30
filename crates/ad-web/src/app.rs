@@ -58,6 +58,12 @@ pub struct AppState {
     pub started: std::time::Instant,
     pub fetcher: Arc<dyn crate::updater::Fetcher>,
     pub hooks: Arc<dyn crate::updater::SystemHooks>,
+    /// Synchronisation Microsoft Entra Connect à la demande.
+    pub adsync: Arc<dyn crate::adsync::AdSync>,
+    /// Licences en attente de l'arrivée du compte dans Microsoft 365.
+    pub pending: Arc<ad_core::pending_license::PendingStore>,
+    /// Énumération des partages d'un serveur (`net view`), remplaçable dans les tests.
+    pub share_scanner: Arc<dyn Fn(&str) -> std::result::Result<Vec<ad_core::smb_scan::ServerShare>, String> + Send + Sync>,
     /// Dernière lecture de la release GitHub (10 min) : la page ne sollicite pas GitHub à chaque affichage.
     pub release_cache: Arc<std::sync::Mutex<Option<(std::time::Instant, std::result::Result<Vec<ad_core::update::ReleaseInfo>, String>)>>>,
     /// Certificat servi en HTTPS, rechargeable à chaud par `/setup/https` (vide si HTTPS inactif).
@@ -220,6 +226,7 @@ pub struct ExportQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct UserCreateForm {
+    #[serde(default)] pub license: String,
     #[serde(default)] pub template: String,
     #[serde(default)] pub csrf_token: String,
     #[serde(default)] pub sam: String,
@@ -249,7 +256,7 @@ async fn naming_view(st: &AppState, ctx: &AuthContext) -> h::NamingView {
     });
     let own = ctx.domain.to_ascii_lowercase();
     if !suffixes.contains(&own) { suffixes.insert(0, own); }
-    h::NamingView { rule: ad_core::naming::load(&st.config.data_dir, &ctx.domain), suffixes }
+    h::NamingView { rule: ad_core::naming::load(&st.config.data_dir, &ctx.domain), suffixes, licenses: Vec::new() }
 }
 
 /// Enregistre la règle de nommage du domaine actif (administrateurs).
@@ -480,11 +487,22 @@ fn cookie_for(id: &str, secure: bool, delete: bool) -> String {
 
 /// Lit uniquement le cookie correspondant au mode courant : en mode sécurisé, l'ancien
 /// nom (forgeable depuis un sous-domaine ou en clair) n'est pas accepté.
+/// Identifiant de session : cookie du navigateur, sinon jeton d'API (`Authorization: Bearer <jeton>`).
+/// Le jeton ne dispense pas du jeton CSRF sur les écritures : `POST /api/v1/login` renvoie les deux.
 fn cookie_id(headers: &header::HeaderMap, secure: bool) -> Option<String> {
     let name = cookie_name(secure);
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    raw.split(';').filter_map(|p| p.trim().split_once('=')).find(|(k, _)| *k == name)
-        .map(|(_, v)| v.to_string())
+    let from_cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).and_then(|raw|
+        raw.split(';').filter_map(|p| p.trim().split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v.to_string()));
+    from_cookie.or_else(|| bearer_token(headers))
+}
+
+/// Jeton d'API : `Authorization: Bearer <jeton>` (caractères alphanumériques seulement).
+fn bearer_token(headers: &header::HeaderMap) -> Option<String> {
+    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = v.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && token.len() <= 128 && token.chars().all(|c| c.is_ascii_alphanumeric()))
+        .then(|| token.to_string())
 }
 
 fn cookie_value(headers: &header::HeaderMap, name: &str) -> Option<String> {
@@ -643,6 +661,10 @@ fn success_message(event: &str) -> Option<&'static str> {
         "roles_save" => "Groupes des rôles enregistrés : ils s'appliquent aux prochaines connexions.",
         "license_add" => "Licence Microsoft 365 attribuée.",
         "user_rename" => "Compte renommé.",
+        "user_add_groups" => "Compte ajouté aux groupes.",
+        "sync_fix" => "Correction enregistrée dans l'AD et synchronisation relancée : l'erreur disparaît de Microsoft 365 d'ici quelques minutes.",
+        "m365_sync" => "Synchronisation lancée : les changements arrivent dans Microsoft 365 d'ici une à deux minutes.",
+        "password_policy_save" => "Stratégie de mot de passe enregistrée (Default Domain Policy sauvegardée avant modification).",
         "license_remove" => "Licence Microsoft 365 retirée.",
         "history_revert" => "Changement annulé.",
         "restore_deleted" => "Objet restauré depuis la corbeille.",
@@ -930,7 +952,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ous/create", post(ou_create))
         .route("/ous/delete", post(ou_delete))
         .route("/verrouilles/unlock-all", post(locked_unlock_all))
-        .route("/password-policy", get(password_policy_page))
+        .route("/password-policy", get(password_policy_page).post(password_policy_save))
         .route("/groups/edit", post(group_edit))
         .route("/ous/edit", post(ou_edit))
         .route("/alerts/export", get(alerts_export))
@@ -954,6 +976,7 @@ pub fn router(state: AppState) -> Router {
         .route("/tools/password", get(password_tools).post(password_check))
         .route("/users/license", post(user_license))
         .route("/users/rename", post(user_rename))
+        .route("/users/groups", post(user_add_groups))
         .route("/security/fix", post(security_fix))
         .route("/theme", post(theme_set))
         .route("/reports/accounts", get(account_reports))
@@ -1007,10 +1030,19 @@ pub fn router(state: AppState) -> Router {
         .route("/sites/ports/restore", post(sites_ports_restore))
         .route("/m365", get(m365_page))
         .route("/m365/connect", post(m365_connect_post))
+        .route("/m365/sync", post(m365_sync))
+        .route("/m365/sync-errors", get(sync_errors_page))
+        .route("/m365/sync-errors/fix", post(sync_error_fix))
+        .route("/m365/license", get(m365_license_page).post(m365_license_action))
         .route("/audit", get(audit_page))
         .route("/api/forest", get(api_forest))
         .route("/api/summary", get(api_summary))
         .route("/api-docs", get(api_docs))
+        .route("/api/v1/login", post(api_login))
+        .route("/api/v1/logout", post(api_logout))
+        .route("/api/v1/m365/licenses", get(api_m365_licenses))
+        .route("/api/v1/m365/sync-errors", get(api_sync_errors))
+        .route("/api/v1/password-policy", get(api_password_policy))
         .route("/api/v1/m365/organization", get(api_m365_organization))
         .route("/api/v1/audit", get(api_audit))
         .route("/laps/configure", post(laps_configure))
@@ -1192,14 +1224,35 @@ async fn mfa_enroll_post(State(st): State<AppState>, headers: header::HeaderMap,
 }
 
 /// F9 : partages publiés dans l'annuaire, distincts des partages de l'hôte.
-async fn domain_shares_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+pub struct SharesQuery {
+    #[serde(default)] pub scan: String,
+    #[serde(default)] pub all: String,
+}
+
+/// Partages du domaine : ceux de chaque serveur (énumération à la demande, en parallèle, 8 s par serveur au plus)
+/// et ceux publiés dans l'annuaire.
+async fn domain_shares_page(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<SharesQuery>) -> Response {
     let session = match current_session(&st,&headers) { Ok(s)=>s, Err(r)=>return r };
     let ctx = match require_perm(&st,&session,Permission::DomainShares) { Ok(c)=>c, Err(r)=>return r };
-    let dir=st.directory.clone(); let c2=ctx.clone();
-    match run_blocking(move||dir.list_domain_shares(&c2,200)).await {
-        Ok(v)=>html(StatusCode::OK,h::domain_shares_page(&session.csrf,&v)),
-        Err(e)=>page(StatusCode::INTERNAL_SERVER_ERROR,&session.csrf,"Erreur",&e.to_string()),
-    }
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    let (published, computers) = match run_blocking(move || Ok((dir.list_domain_shares(&c2, 200), dir.list_computers(&c2, LIST_LIMIT)))).await {
+        Ok(v) => v, Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    };
+    let published = published.unwrap_or_default();
+    let mut servers: Vec<String> = computers.unwrap_or_default().into_iter()
+        .filter(|c| c.enabled && (c.is_dc || c.os.to_ascii_lowercase().contains("server")) && ad_core::smb_scan::valid_host(&c.name))
+        .map(|c| c.name).collect();
+    servers.sort(); servers.dedup(); servers.truncate(40);
+    let scanned = if q.scan == "1" {
+        let tasks: Vec<_> = servers.iter().cloned().map(|host| { let scanner = st.share_scanner.clone();
+            tokio::task::spawn_blocking(move || { let r = scanner(&host); (host, r) }) }).collect();
+        let mut out = Vec::new();
+        for t in tasks { if let Ok(r) = t.await { out.push(r); } }
+        audit_result(&st, "domain_shares_scan", &session.username, &ctx.domain, &format!("{} serveur(s)", out.len()));
+        Some(out)
+    } else { None };
+    html(StatusCode::OK, h::domain_shares_full(&session.csrf, &published, &servers, scanned.as_deref(), q.all == "1"))
 }
 
 async fn api_domain_shares(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
@@ -1376,7 +1429,10 @@ async fn users_list(State(st): State<AppState>, headers: header::HeaderMap, Quer
     // Modèles affichés au mieux : un fichier illisible ne doit pas bloquer la liste des comptes.
     let templates = if can_write { st.templates.list().unwrap_or_else(|e| { tracing::error!(error = %e, "modèles illisibles"); Vec::new() }) } else { Vec::new() };
     let ous = list_ous_quiet(&st, &ctx).await;
-    let naming = if can_write { naming_view(&st, &ctx).await } else { h::NamingView::default() };
+    let mut naming = if can_write { naming_view(&st, &ctx).await } else { h::NamingView::default() };
+    if can_write && ctx.role.allows(Permission::ManageLicenses) && st.m365.configured() {
+        naming.licenses = st.m365.skus().await.unwrap_or_default().into_iter().map(|s| { let (l, a) = (s.label(), s.available()); (s.id, l, a) }).collect();
+    }
     html(StatusCode::OK, h::users_page(&session.csrf, &users, &ctx.domain, &search, &ctx.base_dn, can_write, &templates, &ous, &naming))
 }
 
@@ -1397,6 +1453,8 @@ async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Que
     };
     let can_write = ctx.role.can_write();
     let ous = if can_write { list_ous_quiet(&st, &ctx).await } else { Vec::new() };
+    let all_groups = if can_write { let (dir, c2) = (st.directory.clone(), ctx.clone());
+        run_blocking(move || dir.list_groups(&c2, LIST_LIMIT)).await.unwrap_or_default() } else { Vec::new() };
     let plan: Vec<String> = offboarding::build_offboard_plan(&user, "l'emplacement choisi ci-dessous")
         .into_iter().map(|s| s.detail).collect();
     let fav = st.favorites.contains(&ctx.domain, &session.username, &user.dn);
@@ -1404,10 +1462,41 @@ async fn user_detail(State(st): State<AppState>, headers: header::HeaderMap, Que
     let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), user.dn.clone());
     let profile = run_blocking(move || dir.user_profile(&c2, &dn)).await.ok().flatten();
     let licenses = if ctx.role.allows(Permission::ManageLicenses) && st.m365.configured() {
-        Some(license_view(&st, profile.as_ref().map(|p| p.upn.as_str()).unwrap_or("")).await)
+        let view = license_view(&st, profile.as_ref().map(|p| p.upn.as_str()).unwrap_or(""), &user.sam_account_name).await;
+        let pending = st.pending.for_dn(&user.dn);
+        Some(if pending.is_empty() { view } else { h::LicenseView::WithPending(Box::new(view), pending) })
     } else { None };
     html(StatusCode::OK, h::user_detail_full(&session.csrf, &user, &plan, can_write, ctx.role.allows(Permission::DirectoryDelete), fav, &ous, &ctx.base_dn,
-        profile.as_ref(), licenses.as_ref()))
+        profile.as_ref(), licenses.as_ref(), &all_groups))
+}
+
+/// Ajoute un compte à plusieurs groupes cochés sur sa fiche (Operator). Corps lu à la main : les cases à cocher
+/// envoient plusieurs valeurs `group`. Chaque groupe est contrôlé (domaine, groupe privilégié réservé à l'Admin)
+/// avant toute écriture ; un refus annule l'ensemble.
+async fn user_add_groups(State(st): State<AppState>, headers: header::HeaderMap, body: axum::body::Bytes) -> Response {
+    let fields: Vec<(String, String)> = url::form_urlencoded::parse(&body).into_owned().collect();
+    let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let groups: Vec<String> = fields.iter().filter(|(n, _)| n == "group").map(|(_, v)| v.clone()).collect();
+    let w = match write_prelude(&st, &headers, &get("csrf_token"), "user_add_groups") { Ok(w) => w, Err(r) => return r };
+    let dn = get("dn");
+    if let Err(r) = require_dn(&st, &w, "user_add_groups", &dn) { return r; }
+    if groups.is_empty() { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Cochez au moins un groupe."); }
+    if groups.len() > 50 { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "50 groupes au plus à la fois."); }
+    let (dir, c2, g2, d2) = (st.directory.clone(), w.ctx.clone(), groups.clone(), dn.clone());
+    let check = run_blocking(move || {
+        for g in &g2 { dir.check_group_target(&c2, g)?; }
+        dir.check_write_target(&c2, &d2, true)
+    }).await;
+    if let Err(e) = check {
+        audit_result(&st, "user_add_groups_denied_group", &w.session.username, &w.ctx.domain, &format!("{dn} : {e}"));
+        return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string());
+    }
+    let detail = format!("{dn} -> {}", groups.join(" ; "));
+    let (dir, c2, d2) = (st.directory.clone(), w.ctx.clone(), dn.clone());
+    match audited(&st, &w, "user_add_groups", &detail, move || dir.add_to_groups(&c2, &d2, &groups)).await {
+        Ok(()) => redirect(&format!("/users/detail?dn={}#groupes", h::urlencode(&dn))),
+        Err(r) => r,
+    }
 }
 
 #[derive(Deserialize)]
@@ -1457,10 +1546,48 @@ async fn user_rename(State(st): State<AppState>, headers: header::HeaderMap, For
     }
 }
 
+/// Met une licence en attente pour un compte qui vient d'être créé et lance la synchronisation (au mieux).
+fn queue_license(st: &AppState, ctx: &AuthContext, actor: &str, dn: &str, upn: &str, sam: &str, sku: &ad_core::m365::Sku) {
+    let detail = format!("{upn} + {} ({}) : en attente de synchronisation", sku.label(), sku.part_number);
+    match st.pending.add(&ctx.domain, dn, upn, sam, &sku.id, &sku.label(), actor) {
+        Ok(_) => audit_result(st, "license_pending", actor, &ctx.domain, &detail),
+        Err(e) => audit_result(st, "license_pending_fail", actor, &ctx.domain, &format!("{detail} : {e}")),
+    }
+    let sync = st.adsync.clone();
+    tokio::task::spawn_blocking(move || { let _ = sync.start(crate::adsync::Cycle::Delta); });
+}
+
+/// Applique les licences en attente dont le compte est arrivé dans Microsoft 365 ; abandonne après 24 h.
+pub async fn process_pending_licenses(st: &AppState) {
+    let queue = st.pending.list();
+    if queue.is_empty() || !st.m365.configured() { return; }
+    let now = chrono::Utc::now();
+    let mut done: Vec<String> = Vec::new();
+    let mut errors: Vec<(String, String)> = Vec::new();
+    for p in &queue {
+        let detail = format!("{} + {} (demandée par {})", p.upn, p.sku_label, p.requested_by);
+        if p.expired(now) {
+            audit_result(st, "license_add_fail", "system", &p.domain, &format!("{detail} : compte jamais apparu dans Microsoft 365 en {} h", ad_core::pending_license::MAX_AGE_HOURS));
+            done.push(p.id.clone());
+            continue;
+        }
+        let user = match st.m365.cloud_user_for(&p.upn, &p.sam).await { Ok(Some(u)) => u, _ => continue };
+        if user.licenses.iter().any(|l| l.eq_ignore_ascii_case(&p.sku_id)) { done.push(p.id.clone()); continue; }
+        match st.m365.assign_license(&user.id, Some(&p.sku_id), None).await {
+            Ok(()) => { audit_result(st, "license_add_ok", "system", &p.domain, &detail); done.push(p.id.clone()); }
+            Err(e) => errors.push((p.id.clone(), e.to_string())),
+        }
+    }
+    let _ = st.pending.replace(|all| all.into_iter().filter(|p| !done.contains(&p.id)).map(|mut p| {
+        if let Some((_, e)) = errors.iter().find(|(id, _)| *id == p.id) { p.attempts += 1; p.last_error = e.clone(); }
+        p
+    }).collect());
+}
+
 /// Licences Microsoft 365 du compte AD d'UPN `upn` (rapprochement par l'identifiant de connexion).
-async fn license_view(st: &AppState, upn: &str) -> h::LicenseView {
+async fn license_view(st: &AppState, upn: &str, sam: &str) -> h::LicenseView {
     if upn.trim().is_empty() { return h::LicenseView::Error("identifiant de connexion (UPN) absent dans l'AD : impossible de retrouver le compte Microsoft 365".into()); }
-    let (skus, user) = tokio::join!(st.m365.skus(), st.m365.cloud_user(upn));
+    let (skus, user) = tokio::join!(st.m365.skus(), st.m365.cloud_user_for(upn, sam));
     match (skus, user) {
         (Err(e), _) | (_, Err(e)) => h::LicenseView::Error(e.to_string()),
         (Ok(_), Ok(None)) => h::LicenseView::NotFound(upn.to_string()),
@@ -1489,12 +1616,14 @@ async fn user_license(State(st): State<AppState>, headers: header::HeaderMap, Fo
     if event == "license_remove" && f.confirm != "1" { return refuse(StatusCode::BAD_REQUEST, "Cochez la case de confirmation pour retirer la licence."); }
     if !st.m365.configured() { return refuse(StatusCode::BAD_REQUEST, "Microsoft 365 n'est pas connecté (page Microsoft 365)."); }
     let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    let dn2 = f.dn.clone(); let dir2 = st.directory.clone(); let c3 = w.ctx.clone();
+    let sam = run_blocking(move || dir2.get_user(&c3, &dn2)).await.ok().flatten().map(|u| u.sam_account_name).unwrap_or_default();
     let upn = match run_blocking(move || dir.user_profile(&c2, &dn)).await {
         Ok(Some(p)) if !p.upn.trim().is_empty() => p.upn,
         Ok(_) => return refuse(StatusCode::BAD_REQUEST, "Compte sans identifiant de connexion (UPN) dans l'AD."),
         Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e.to_string()),
     };
-    let (skus, user) = tokio::join!(st.m365.skus(), st.m365.cloud_user(&upn));
+    let (skus, user) = tokio::join!(st.m365.skus(), st.m365.cloud_user_for(&upn, &sam));
     let (skus, user) = match (skus, user) {
         (Ok(s), Ok(Some(u))) => (s, u),
         (Ok(_), Ok(None)) => return refuse(StatusCode::NOT_FOUND, &format!("Aucun compte Microsoft 365 pour {upn}.")),
@@ -2743,43 +2872,52 @@ async fn m365_page(State(st): State<AppState>, headers: header::HeaderMap) -> Re
     if let Some(f) = flow.as_ref().filter(|f| f.active()) {
         return html(StatusCode::OK, h::m365_flow_page(&session.csrf, &f.stage, can_manage));
     }
+    let license_write = if st.m365.configured() {
+        st.m365.granted_roles().await.ok().map(|r| r.iter().any(|x| x == "LicenseAssignment.ReadWrite.All"))
+    } else { None };
     let view = h::M365View { creds: st.m365.credentials(), configured: st.m365.configured(), can_manage,
-        flow: flow.map(|f| f.stage), app_name: crate::m365_setup::app_name() };
+        flow: flow.map(|f| f.stage), app_name: crate::m365_setup::app_name(), license_write };
     let conn = h::m365_connection_card(&session.csrf, &view);
     if !view.configured {
         return html(StatusCode::OK, h::m365_page(&session.csrf, &conn, None));
     }
-    let licenses = match st.m365.license_usage().await {
-        Ok(v)=>format!("<table><thead><tr><th>SKU</th><th>Attribuées</th><th>Achetées</th><th>Libres</th></tr></thead><tbody>{}</tbody></table>",
-            v.iter().map(|l|format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                security::escape_html(&l.sku),l.assigned,l.purchased,l.available)).collect::<String>()),
+    let licenses = match st.m365.skus().await {
+        Ok(v)=>format!("<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">Licence</th><th scope=\"col\">Attribuées</th><th scope=\"col\">Achetées</th><th scope=\"col\">Libres</th></tr></thead><tbody>{}</tbody></table></div><p class=\"hint\">Cliquez sur une licence pour voir ses titulaires, la retirer ou l'attribuer.</p>",
+            v.iter().map(|l|format!("<tr><td data-label=\"Licence\"><a href=\"/m365/license?sku={}\"><strong>{}</strong></a><div class=\"sub\">{}</div></td><td data-label=\"Attribuées\">{}</td><td data-label=\"Achetées\">{}</td><td data-label=\"Libres\">{}</td></tr>",
+                h::urlencode(&l.id), security::escape_html(&l.label()), security::escape_html(&l.part_number), l.consumed, l.purchased,
+                if l.available() <= 0 && l.purchased > 0 { format!("<span class=\"badge warn\">{}</span>", l.available()) } else { l.available().to_string() })).collect::<String>()),
         Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
     };
-    let mailboxes = match st.m365.shared_mailboxes().await {
-        Ok(v)=>format!("<ul>{}</ul>",v.iter().map(|m|format!("<li>{}</li>",security::escape_html(&m.address))).collect::<String>()),
-        Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
-    };
-    // F7 : licences gaspillées (comptes désactivés qui consomment un SKU) + rapprochement UPN AD/Graph.
+    // Comptes Microsoft 365 : boîtes partagées, comptes actifs sans licence, rapprochement avec l'AD.
+    let mailboxes;
+    let mut unlicensed = String::new();
     let mut upn_block = String::from("<p class=\"muted\">Indisponible.</p>");
+    let li = |v:&[String]| v.iter().map(|u|format!("<li>{}</li>",security::escape_html(u))).collect::<String>();
     match (st.m365.users_overview().await, session.active_context()) {
-        (Ok(ov), Some(ctx)) => {
-            let dir=st.directory.clone(); let c2=ctx.clone();
-            match run_blocking(move||dir.list_upns(&c2,1000)).await {
-                Ok(ad)=>{
-                    let diff = ad_core::m365::compare_upns(&ad.upns, &ov.upns);
-                    let li = |v:&[String]| v.iter().map(|u|format!("<li>{}</li>",security::escape_html(u))).collect::<String>();
-                    upn_block = format!(
-                        "<p>Licences gaspillées (comptes désactivés avec licence) : <strong>{}</strong> · UPN communs : <strong>{}</strong>{}.</p>\
-<p>Uniquement dans l'AD : <ul>{}</ul></p><p>Uniquement dans Graph : <ul>{}</ul></p>",
-                        ov.wasted, diff.common,
-                        if ad.truncated || ov.truncated { " (liste tronquée)" } else { "" },
-                        li(&diff.only_ad), li(&diff.only_graph));
+        (Ok(ov), ctx) => {
+            mailboxes = if ov.shared.is_empty() { "<p class=\"muted\">Aucune.</p>".to_string() } else {
+                format!("<ul>{}</ul><p class=\"hint\">Comptes sans licence dont la connexion est bloquée et qui ont une adresse : c'est le profil d'une boîte partagée. Microsoft Graph ne permet pas de le confirmer sans Exchange.</p>", li(&ov.shared)) };
+            unlicensed = if ov.unlicensed.is_empty() { String::new() } else {
+                format!("<div class=\"card\"><div class=\"card-header\"><h2 class=\"card-title\">Comptes actifs sans licence</h2><span class=\"muted\">{n}</span></div><details><summary>Voir les {n} compte(s)</summary><ul>{items}</ul></details><p class=\"hint\">Connexion autorisée mais aucune licence : pas de messagerie ni d'Office. Attribuez une licence depuis la fiche de l'utilisateur, ou bloquez le compte s'il ne sert plus.</p></div>",
+                    n=ov.unlicensed.len(), items=ov.unlicensed.iter().map(|(n,u)| format!("<li>{} <span class=\"muted\">{}</span></li>", security::escape_html(n), security::escape_html(u))).collect::<String>()) };
+            if let Some(ctx) = ctx {
+                let dir=st.directory.clone(); let c2=ctx.clone();
+                match run_blocking(move||dir.list_upns(&c2,1000)).await {
+                    Ok(ad)=>{
+                        let diff = ad_core::m365::compare_upns(&ad.upns, &ov.upns);
+                        upn_block = format!(
+                            "<p>Licences gaspillées (comptes bloqués avec licence) : <strong>{}</strong> · comptes rapprochés : <strong>{}</strong>{} · invités : {}.</p>\
+<details><summary>Uniquement dans l'AD ({})</summary><ul>{}</ul><p class=\"hint\">Comptes non synchronisés (hors du périmètre d'Entra Connect, ou créés récemment).</p></details>\
+<details><summary>Uniquement dans Microsoft 365 ({})</summary><ul>{}</ul><p class=\"hint\">Comptes créés directement dans Microsoft 365.</p></details>\
+<p class=\"hint\">Rapprochement sur l'UPN AD enregistré par la synchronisation : un compte dont l'identifiant diffère dans Microsoft 365 (suffixe .local, .onmicrosoft.com) est bien reconnu.</p>",
+                            ov.wasted, diff.common, if ad.truncated || ov.truncated { " (liste tronquée)" } else { "" }, ov.guests,
+                            diff.only_ad.len(), li(&diff.only_ad), diff.only_graph.len(), li(&diff.only_graph));
+                    }
+                    Err(e)=>{ upn_block = format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())); }
                 }
-                Err(e)=>{ upn_block = format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())); }
             }
         }
-        (Err(e), _) => { upn_block = format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())); }
-        _ => {}
+        (Err(e), _) => { let m = format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())); mailboxes = m.clone(); upn_block = m; }
     }
     let org = match st.m365.organization().await {
         Ok(o)=>format!("<dl class=\"props\"><dt>Organisation</dt><dd>{}</dd><dt>Synchronisation locale</dt><dd>{}</dd><dt>Dernière synchronisation</dt><dd>{}</dd></dl>",
@@ -2788,7 +2926,160 @@ async fn m365_page(State(st): State<AppState>, headers: header::HeaderMap) -> Re
             security::escape_html(o.on_premises_last_sync.as_deref().unwrap_or("—"))),
         Err(e)=>format!("<p class=\"alert\">{}</p>",security::escape_html(&e.to_string())),
     };
-    html(StatusCode::OK, h::m365_page(&session.csrf, &conn, Some((&org, &licenses, &mailboxes, &upn_block))))
+    let can_sync = session.active_context().is_some_and(|c| c.role.can_write());
+    let can_full = session.active_context().is_some_and(|c| c.role.allows(Permission::ManageUpdates));
+    let org = if !can_sync { org } else {
+        let c = security::escape_html(&session.csrf);
+        format!("{org}<div class=\"btn-row\"><form method=\"post\" action=\"/m365/sync\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"{c}\"><input type=\"hidden\" name=\"cycle\" value=\"delta\"><button>Synchroniser maintenant</button></form>{full}</div>\
+<p><a href=\"/m365/sync-errors\">Voir les erreurs de synchronisation</a></p><p class=\"hint\">Envoie tout de suite vers Microsoft 365 les changements de l'AD (nouveau compte, mot de passe, nom…) au lieu d'attendre le cycle automatique de 30 minutes. Fonctionne sur le serveur où Microsoft Entra Connect est installé.</p>",
+            full = if can_full { format!("<details class=\"inline\"><summary>Synchronisation complète</summary><form method=\"post\" action=\"/m365/sync\"><input type=\"hidden\" name=\"csrf_token\" value=\"{c}\"><input type=\"hidden\" name=\"cycle\" value=\"initial\"><p class=\"hint\">Relit tout l'annuaire (plusieurs minutes). À réserver aux changements de règles de synchronisation ou d'OU synchronisées.</p><button class=\"btn secondary\">Lancer la synchronisation complète</button></form></details>") } else { String::new() })
+    };
+    html(StatusCode::OK, h::m365_page(&session.csrf, &conn, Some((&org, &licenses, &mailboxes, &upn_block, &unlicensed))))
+}
+
+#[derive(Deserialize)]
+pub struct SkuQuery { #[serde(default)] pub sku: String }
+
+/// Détail d'une licence : stock, titulaires (comptes bloqués signalés), retrait et attribution.
+async fn m365_license_page(State(st): State<AppState>, headers: header::HeaderMap, Query(q): Query<SkuQuery>) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewM365) { Ok(c)=>c, Err(r)=>return r };
+    if !st.m365.configured() { return redirect("/m365"); }
+    let (skus, holders, overview) = tokio::join!(st.m365.skus(), st.m365.license_holders(&q.sku), st.m365.users_overview());
+    let skus = match skus { Ok(v) => v, Err(e) => return page(StatusCode::BAD_GATEWAY, &session.csrf, "Erreur", &e.to_string()) };
+    let Some(sku) = skus.into_iter().find(|s| s.id.eq_ignore_ascii_case(q.sku.trim())) else {
+        return page(StatusCode::NOT_FOUND, &session.csrf, "Introuvable", "Licence inconnue pour ce tenant.");
+    };
+    let holders = holders.map_err(|e| e.to_string());
+    let candidates = overview.map(|o| o.unlicensed).unwrap_or_default();
+    html(StatusCode::OK, h::m365_license_page(&session.csrf, &sku, &holders, &candidates, ctx.role.allows(Permission::ManageLicenses)))
+}
+
+#[derive(Deserialize)]
+pub struct LicenseActionForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub sku: String,
+    #[serde(default)] pub action: String,
+    #[serde(default)] pub user_id: String,
+    #[serde(default)] pub upn: String,
+    #[serde(default)] pub confirm: String,
+}
+
+/// Retire la licence à un titulaire (relu dans Graph) ou l'attribue à un compte désigné par son UPN.
+async fn m365_license_action(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<LicenseActionForm>) -> Response {
+    let event = if f.action == "add" { "license_add" } else { "license_remove" };
+    let w = match write_prelude(&st, &headers, &f.csrf_token, event) { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, event, Permission::ManageLicenses) { return r; }
+    let back = format!("/m365/license?sku={}", h::urlencode(&f.sku));
+    let refuse = |code: StatusCode, msg: &str| page(code, &w.session.csrf, "Refusé", msg);
+    let skus = match st.m365.skus().await { Ok(v) => v, Err(e) => return page(StatusCode::BAD_GATEWAY, &w.session.csrf, "Erreur", &e.to_string()) };
+    let Some(sku) = skus.iter().find(|s| s.id.eq_ignore_ascii_case(f.sku.trim())) else { return refuse(StatusCode::BAD_REQUEST, "Licence inconnue pour ce tenant."); };
+    let (user, add, remove) = if f.action == "add" {
+        if sku.available() <= 0 { return refuse(StatusCode::BAD_REQUEST, "Plus aucune licence disponible de ce type."); }
+        let user = match st.m365.cloud_user(f.upn.trim()).await {
+            Ok(Some(u)) => u,
+            Ok(None) => return refuse(StatusCode::NOT_FOUND, "Aucun compte Microsoft 365 pour cet identifiant."),
+            Err(e) => return refuse(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        if user.licenses.iter().any(|l| l.eq_ignore_ascii_case(&sku.id)) { return refuse(StatusCode::BAD_REQUEST, "Ce compte a déjà cette licence."); }
+        (user, Some(sku.id.as_str()), None)
+    } else {
+        if f.confirm != "1" { return refuse(StatusCode::BAD_REQUEST, "Cochez la case de confirmation pour retirer la licence."); }
+        let holders = match st.m365.license_holders(&sku.id).await { Ok((h, _)) => h, Err(e) => return page(StatusCode::BAD_GATEWAY, &w.session.csrf, "Erreur", &e.to_string()) };
+        let Some(user) = holders.into_iter().find(|u| u.id.eq_ignore_ascii_case(f.user_id.trim())) else { return refuse(StatusCode::BAD_REQUEST, "Ce compte n'a pas (ou plus) cette licence."); };
+        (user, None, Some(sku.id.as_str()))
+    };
+    let detail = format!("{} {} {} ({})", user.upn, if add.is_some() { "+" } else { "-" }, sku.label(), sku.part_number);
+    let (actor, domain) = (w.session.username.clone(), w.ctx.domain.clone());
+    if let Err(r) = audit_required(&st, &w.session.csrf, &format!("{event}_attempt"), &actor, &domain, &detail) { return r; }
+    match st.m365.assign_license(&user.id, add, remove).await {
+        Ok(()) => { audit_result(&st, &format!("{event}_ok"), &actor, &domain, &detail); redirect(&back) }
+        Err(e) => { audit_result(&st, &format!("{event}_fail"), &actor, &domain, &format!("{detail} : {e}"));
+                    page(StatusCode::BAD_GATEWAY, &w.session.csrf, "Licence non modifiée", &e.to_string()) }
+    }
+}
+
+/// Erreurs de synchronisation : conflits signalés par Microsoft 365 (avec le compte qui détient déjà la valeur)
+/// et dernières exécutions d'Entra Connect si elles sont lisibles sur ce serveur.
+async fn sync_errors_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s)=>s, Err(r)=>return r };
+    let ctx = match require_perm(&st, &session, Permission::ViewM365) { Ok(c)=>c, Err(r)=>return r };
+    if !st.m365.configured() { return redirect("/m365"); }
+    let sync = st.adsync.clone();
+    let runs = tokio::task::spawn_blocking(move || sync.runs()).await.unwrap_or_else(|e| Err(e.to_string()));
+    let errors = match st.m365.sync_errors().await { Ok(v) => Ok(v), Err(e) => Err(e.to_string()) };
+    let mut owners = Vec::new();
+    if let Ok(list) = &errors {
+        for e in list.iter().take(30) { owners.push(st.m365.value_owner(&e.value, &e.user_id).await.ok().flatten()); }
+    }
+    html(StatusCode::OK, h::sync_errors_page(&session.csrf, &errors, &owners, &runs, ctx.role.can_write()))
+}
+
+#[derive(Deserialize)]
+pub struct SyncFixForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub sam: String,
+    #[serde(default)] pub kind: String,
+    #[serde(default)] pub value: String,
+}
+
+/// Corrige une erreur de synchronisation dans l'AD (nouvelle adresse ou nouvel UPN), puis relance la synchronisation.
+async fn sync_error_fix(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<SyncFixForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "sync_fix") { Ok(w) => w, Err(r) => return r };
+    let refuse = |code: StatusCode, msg: &str| page(code, &w.session.csrf, "Refusé", msg);
+    if ad_core::models::validate_sam(&f.sam).is_err() { return refuse(StatusCode::BAD_REQUEST, "Identifiant AD invalide."); }
+    let value = f.value.trim().to_string();
+    let (dir, c2, sam) = (st.directory.clone(), w.ctx.clone(), f.sam.trim().to_string());
+    let found = run_blocking(move || {
+        let q = ad_core::models::UserSearch { text: sam.clone(), ..Default::default() };
+        let page = dir.search_users_page(&c2, &q, 1, 50)?;
+        let user = page.items.into_iter().find(|u| u.sam_account_name.eq_ignore_ascii_case(&sam));
+        let profile = match &user { Some(u) => dir.user_profile(&c2, &u.dn).ok().flatten(), None => None };
+        Ok((user, profile))
+    }).await;
+    let (user, profile) = match found {
+        Ok((Some(u), p)) => (u, p.unwrap_or_default()),
+        Ok((None, _)) => return refuse(StatusCode::NOT_FOUND, "Compte introuvable dans l'AD (identifiant synchronisé)."),
+        Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &w.session.csrf, "Erreur", &e.to_string()),
+    };
+    let rename = match f.kind.as_str() {
+        "mail" => ad_core::models::UserRename { email: value.clone(), ..Default::default() },
+        "upn" => ad_core::models::UserRename { upn: value.clone(), ..Default::default() },
+        _ => return refuse(StatusCode::BAD_REQUEST, "Correction inconnue."),
+    };
+    // Noms inchangés : seul l'attribut en conflit est modifié.
+    let rename = ad_core::models::UserRename { given_name: profile.given_name.clone(), surname: profile.surname.clone(),
+        display_name: user.display_name.clone(), ..rename };
+    let r = match ad_core::models::validate_user_rename(rename) { Ok(r) => r, Err(m) => return refuse(StatusCode::BAD_REQUEST, &m) };
+    if r.email.is_empty() && r.upn.is_empty() { return refuse(StatusCode::BAD_REQUEST, "Nouvelle valeur requise."); }
+    let detail = format!("{} ({}) : {} -> {}", user.display_name, user.sam_account_name, if f.kind == "mail" { "e-mail" } else { "UPN" }, value);
+    let (dir, c2, dn) = (st.directory.clone(), w.ctx.clone(), user.dn.clone());
+    match audited(&st, &w, "sync_fix", &detail, move || dir.rename_user(&c2, &dn, &r)).await {
+        Ok(_) => {
+            let sync = st.adsync.clone();
+            tokio::task::spawn_blocking(move || { let _ = sync.start(crate::adsync::Cycle::Delta); });
+            redirect("/m365/sync-errors")
+        }
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SyncForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub cycle: String,
+}
+
+/// Lance un cycle Microsoft Entra Connect (Operator) ; la synchronisation complète demande le rôle Admin.
+async fn m365_sync(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<SyncForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "m365_sync") { Ok(w) => w, Err(r) => return r };
+    let cycle = crate::adsync::Cycle::parse(&f.cycle);
+    if cycle == crate::adsync::Cycle::Initial {
+        if let Err(r) = require_write_perm(&st, &w, "m365_sync", Permission::ManageUpdates) { return r; }
+    }
+    let sync = st.adsync.clone();
+    let res = audited(&st, &w, "m365_sync", cycle.label(), move || sync.start(cycle).map_err(AdError::Directory)).await;
+    match res { Ok(_) => redirect("/m365"), Err(r) => r }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -3415,11 +3706,27 @@ async fn user_create_form(State(st): State<AppState>, headers: header::HeaderMap
             return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", &m);
         }
     };
+    // Licence demandée : contrôlée AVANT la création (droit, licence du tenant, stock).
+    let license = if f.license.trim().is_empty() { None } else {
+        if !ctx.role.allows(Permission::ManageLicenses) || !st.m365.configured() {
+            return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", "Attribution de licence non autorisée.");
+        }
+        match st.m365.skus().await.map(|v| v.into_iter().find(|s| s.id.eq_ignore_ascii_case(f.license.trim()))) {
+            Ok(Some(s)) if s.available() > 0 => Some(s),
+            Ok(Some(_)) => return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "Plus aucune licence disponible de ce type."),
+            Ok(None) => return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", "Licence inconnue pour ce tenant."),
+            Err(e) => return page(StatusCode::BAD_GATEWAY, &session.csrf, "Erreur", &e.to_string()),
+        }
+    };
+    let (sam_created, upn_created) = (nw.sam.clone(), format!("{}@{suffix}", nw.sam));
     let detail = format!("{}@{suffix} -> {ou}{}", nw.sam, template.as_ref().map(|t| format!(" (modèle {})", t.name)).unwrap_or_default());
     let (dir, c2, pw, ou2) = (st.directory.clone(), ctx.clone(), f.password.clone(), ou.clone());
     let dn = match audited(&st, &w, "user_create_form", &detail, move || dir.create_user(&c2, &nw, &ou2, &pw)).await {
         Ok(dn) => dn, Err(r) => return r,
     };
+    if let Some(sku) = license {
+        queue_license(&st, ctx, &session.username, &dn, &upn_created, &sam_created, &sku);
+    }
     if group_dns.is_empty() { return redirect(&format!("/users/detail?dn={}", h::urlencode(&dn))); }
     let (dir, c2, d2, g2) = (st.directory.clone(), ctx.clone(), dn.clone(), group_dns.clone());
     match audited(&st, &w, "user_create_groups", &format!("{dn} -> {}", group_dns.join(";")), move || dir.add_to_groups(&c2, &d2, &g2)).await {
@@ -3819,8 +4126,62 @@ async fn password_policy_page(State(st): State<AppState>, headers: header::Heade
     let ctx = match require_perm(&st, &session, Permission::ViewSecurity) { Ok(c) => c, Err(r) => return r };
     let (dir, c2) = (st.directory.clone(), ctx.clone());
     match run_blocking(move || dir.password_policy(&c2)).await {
-        Ok(p) => html(StatusCode::OK, h::password_policy_page(&session.csrf, &p)),
+        Ok(p) => html(StatusCode::OK, h::password_policy_page_full(&session.csrf, &p, ctx.role.allows(Permission::ManageGpo))),
         Err(e) => page(StatusCode::INTERNAL_SERVER_ERROR, &session.csrf, "Erreur", &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PolicyForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub min_length: u32,
+    #[serde(default)] pub history: u32,
+    #[serde(default)] pub max_age_days: u32,
+    #[serde(default)] pub min_age_days: u32,
+    #[serde(default)] pub complexity: String,
+    #[serde(default)] pub lockout_threshold: u32,
+    #[serde(default)] pub lockout_duration_min: u32,
+    #[serde(default)] pub lockout_window_min: u32,
+    #[serde(default)] pub confirm: String,
+}
+
+/// Applique une stratégie de mot de passe : sauvegarde de la « Default Domain Policy », modification de son
+/// `GptTmpl.inf` et de sa version (SYSVOL + AD), puis attributs du domaine. Renvoie l'identifiant de la sauvegarde.
+fn apply_password_policy(dir: &dyn Directory, ctx: &AuthContext, edit: &ad_core::pwd_policy::PolicyEdit,
+                         sysvol: Option<&std::path::Path>, backups: &std::path::Path, actor: &str) -> Result<String> {
+    use ad_core::pwd_policy as pp;
+    edit.validate().map_err(AdError::Directory)?;
+    let detail = dir.get_gpo(ctx, pp::DEFAULT_DOMAIN_POLICY)?.ok_or_else(|| AdError::NotFound("Default Domain Policy".into()))?;
+    let src = ad_core::gpo_backup::source_dir(&detail, &ctx.domain, sysvol)?;
+    if !src.is_dir() { return Err(AdError::Directory(format!("dossier SYSVOL de la Default Domain Policy inaccessible ({}) : définir AD_SYSVOL_ROOT", src.display()))); }
+    std::fs::create_dir_all(backups)?;
+    let backup = ad_core::gpo_backup::backup(backups, &src, &detail, &ctx.domain, actor)?;
+    let inf = pp::INF_PATH.iter().fold(src.clone(), |p, part| p.join(part));
+    let (text, utf16) = match std::fs::read(&inf) { Ok(b) => pp::decode_inf(&b), Err(_) => (String::new(), true) };
+    if let Some(parent) = inf.parent() { std::fs::create_dir_all(parent)?; }
+    std::fs::write(&inf, pp::encode_inf(&pp::apply_to_inf(&text, &edit.inf_values()), utf16))?;
+    let ini = src.join("GPT.INI");
+    let (ini_text, version) = pp::bump_gpt_ini(&std::fs::read_to_string(&ini).unwrap_or_default());
+    std::fs::write(&ini, ini_text)?;
+    dir.set_gpo_version(ctx, pp::DEFAULT_DOMAIN_POLICY, version)?;
+    dir.set_domain_password_policy(ctx, edit)?;
+    Ok(backup.id)
+}
+
+async fn password_policy_save(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<PolicyForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "password_policy_save") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "password_policy_save", Permission::ManageGpo) { return r; }
+    if f.confirm != "1" { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", "Cochez la case de confirmation : la stratégie s'applique à tous les comptes du domaine."); }
+    let edit = ad_core::pwd_policy::PolicyEdit { min_length: f.min_length, history: f.history, max_age_days: f.max_age_days,
+        min_age_days: f.min_age_days, complexity: f.complexity == "1", lockout_threshold: f.lockout_threshold,
+        lockout_duration_min: f.lockout_duration_min, lockout_window_min: f.lockout_window_min };
+    if let Err(m) = edit.validate() { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &m); }
+    let (dir, c2, sysvol, root, actor, e2) = (st.directory.clone(), w.ctx.clone(), st.config.sysvol_root.clone(), gpo_backup_root(&st),
+        w.session.username.clone(), edit.clone());
+    match audited(&st, &w, "password_policy_save", &edit.summary(),
+        move || apply_password_policy(dir.as_ref(), &c2, &e2, sysvol.as_deref(), &root, &actor)).await {
+        Ok(_) => { if let Ok(mut c) = st.security_cache.lock() { c.clear(); } redirect("/password-policy") }
+        Err(r) => r,
     }
 }
 
@@ -4632,29 +4993,168 @@ async fn api_audit(State(st): State<AppState>, headers: header::HeaderMap, Query
 }
 
 /// GET /api-docs : liste des routes JSON utiles (lecture seule).
-async fn api_docs() -> Response {
-    let routes = json!([
-        {"method":"GET","path":"/api/health","permission":"public","description":"état du serveur"},
-        {"method":"GET","path":"/api/v1/health","permission":"session","description":"état de la session"},
-        {"method":"GET","path":"/api/v1/users","permission":"ApiRead","description":"liste des utilisateurs (format=csv possible)"},
-        {"method":"GET","path":"/api/v1/groups","permission":"ApiRead","description":"liste des groupes (format=csv possible)"},
-        {"method":"GET","path":"/api/v1/computers","permission":"ApiRead","description":"liste des ordinateurs (format=csv possible)"},
-        {"method":"GET","path":"/api/v1/ous","permission":"ApiRead","description":"liste des OUs"},
-        {"method":"GET","path":"/api/v1/gpos","permission":"ApiRead","description":"liste des GPO"},
-        {"method":"GET","path":"/api/v1/locked","permission":"ApiRead","description":"comptes verrouillés"},
-        {"method":"GET","path":"/api/v1/laps","permission":"ViewLaps","description":"mots de passe LAPS"},
-        {"method":"GET","path":"/api/v1/deleted","permission":"ApiDeleted","description":"corbeille"},
-        {"method":"GET","path":"/api/v1/shares","permission":"ApiShares","description":"partages"},
-        {"method":"GET","path":"/api/v1/shares/domain","permission":"DomainShares","description":"partages publiés dans l'annuaire"},
-        {"method":"GET","path":"/api/v1/search?q=","permission":"ApiRead","description":"recherche rapide"},
-        {"method":"GET","path":"/api/forest","permission":"ApiRead","description":"instantané de la forêt (domaines, niveaux fonctionnels, confiances)"},
-        {"method":"GET","path":"/api/summary","permission":"ApiRead","description":"compteurs consolidés (users, groups, computers, domains)"},
-        {"method":"GET","path":"/api/v1/m365/organization","permission":"ViewM365","description":"organisation Microsoft Graph"},
-        {"method":"GET","path":"/api/v1/audit","permission":"ViewAudit","description":"journal d'audit (format=csv pour l'export)"},
-        {"method":"POST","path":"/laps/configure","permission":"Admin","description":"Update-LapsADSchema via PowerShell"},
-        {"method":"POST","path":"/laps/refresh","permission":"Admin","description":"Invoke-LapsPolicyProcessing via PowerShell"}
-    ]);
-    (StatusCode::OK,[(header::CONTENT_TYPE,"application/json")],routes.to_string()).into_response()
+/// Routes documentées : (méthode, chemin, droit, description, paramètres). Source unique de `/api-docs`.
+pub const API_ROUTES: &[(&str, &str, &str, &str, &str)] = &[
+    ("POST", "/api/v1/login", "public", "Ouvre une session de script avec un compte AD ; renvoie token et csrf_token", "JSON : username, password, otp (si double authentification)"),
+    ("POST", "/api/v1/logout", "session", "Ferme la session du jeton", ""),
+    ("GET", "/api/health", "public", "État du serveur et version", ""),
+    ("GET", "/api/v1/health", "session", "Vérifie que le jeton est valide", ""),
+    ("GET", "/api/v1/users", "ApiRead (Opérateur)", "Utilisateurs", "q (texte), format=csv"),
+    ("GET", "/api/v1/groups", "ApiRead (Opérateur)", "Groupes", "format=csv"),
+    ("GET", "/api/v1/computers", "ApiRead (Opérateur)", "Ordinateurs", "format=csv"),
+    ("GET", "/api/v1/ous", "ApiRead (Opérateur)", "Unités d'organisation", ""),
+    ("GET", "/api/v1/gpos", "ApiRead (Opérateur)", "Stratégies de groupe", ""),
+    ("GET", "/api/v1/locked", "ApiRead (Opérateur)", "Comptes verrouillés", ""),
+    ("GET", "/api/v1/search", "ApiRead (Opérateur)", "Recherche rapide", "q"),
+    ("GET", "/api/forest", "ApiRead (Opérateur)", "Forêt : domaines, niveaux fonctionnels, approbations", ""),
+    ("GET", "/api/summary", "ApiRead (Opérateur)", "Compteurs consolidés", ""),
+    ("GET", "/api/v1/shares/domain", "DomainShares (Opérateur)", "Partages publiés dans l'annuaire", ""),
+    ("GET", "/api/v1/laps", "ViewLaps (Admin)", "Inventaire LAPS (sans mot de passe)", ""),
+    ("GET", "/api/v1/deleted", "ApiDeleted (Admin)", "Corbeille AD", ""),
+    ("GET", "/api/v1/shares", "ApiShares (Admin)", "Partages de ce serveur", ""),
+    ("GET", "/api/v1/audit", "ViewAudit (Admin)", "Journal d'audit", "event, actor, page, format=csv"),
+    ("GET", "/api/v1/password-policy", "ViewSecurity (Admin)", "Stratégie de mot de passe du domaine", ""),
+    ("GET", "/api/v1/m365/organization", "ViewM365 (Admin)", "Organisation Microsoft 365", ""),
+    ("GET", "/api/v1/m365/licenses", "ViewM365 (Admin)", "Licences : identifiant, nom, achetées, attribuées, disponibles", ""),
+    ("GET", "/api/v1/m365/sync-errors", "ViewM365 (Admin)", "Erreurs de synchronisation AD → Microsoft 365", ""),
+    ("POST", "/users/create", "Opérateur", "Crée un compte (licence Microsoft 365 en option)", "given_name, surname, password, sam, display_name, email, target_ou, upn_suffix, template, license (sku_id)"),
+    ("POST", "/users/edit", "Opérateur", "Modifie nom affiché, prénom, nom, e-mail", "dn, display_name, given_name, surname, email"),
+    ("POST", "/users/rename", "Opérateur", "Renomme un compte (CN, et en option identifiant et e-mail)", "dn, given_name, surname, display_name, change_login=1, sam, email"),
+    ("POST", "/users/reset", "Opérateur", "Réinitialise le mot de passe", "dn, password, confirm, must_change=1"),
+    ("POST", "/users/disable", "Opérateur", "Désactive un compte", "dn"),
+    ("POST", "/users/enable", "Opérateur", "Réactive un compte", "dn"),
+    ("POST", "/users/move", "Opérateur", "Déplace un compte", "dn, target_ou"),
+    ("POST", "/users/groups", "Opérateur", "Ajoute un compte à un ou plusieurs groupes", "dn, group (répétable)"),
+    ("POST", "/users/license", "Opérateur", "Ajoute ou retire une licence Microsoft 365", "dn, action=add|remove, sku, confirm=1 (retrait)"),
+    ("POST", "/users/offboard", "Opérateur", "Départ d'un collaborateur", "dn, target_ou"),
+    ("POST", "/verrouilles/unlock", "Opérateur", "Déverrouille un compte", "dn"),
+    ("POST", "/groups/add", "Opérateur", "Ajoute un membre à un groupe", "dn (groupe), member"),
+    ("POST", "/groups/remove", "Opérateur", "Retire un membre d'un groupe", "dn (groupe), member"),
+    ("POST", "/m365/sync", "Opérateur (complète : Admin)", "Lance la synchronisation Entra Connect", "cycle=delta|initial"),
+    ("POST", "/m365/license", "Opérateur", "Retire ou attribue une licence depuis la page de la licence", "sku, action=add|remove, upn (ajout), user_id + confirm=1 (retrait)"),
+    ("POST", "/m365/sync-errors/fix", "Opérateur", "Corrige un conflit de synchronisation dans l'AD", "sam, kind=mail|upn, value"),
+    ("POST", "/password-policy", "Admin", "Modifie la stratégie de mot de passe (Default Domain Policy)", "min_length, history, max_age_days, min_age_days, complexity=1, lockout_threshold, lockout_duration_min, lockout_window_min, confirm=1"),
+    ("POST", "/gpo/backup-all", "Admin", "Sauvegarde toutes les GPO", ""),
+    ("POST", "/laps/configure", "Admin", "Update-LapsADSchema", ""),
+    ("POST", "/laps/refresh", "Admin", "Invoke-LapsPolicyProcessing", ""),
+];
+
+/// GET /api-docs : documentation (page HTML dans un navigateur, JSON pour un script ou avec `?format=json`).
+async fn api_docs(headers: header::HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let wants_html = q.get("format").map(String::as_str) != Some("json")
+        && headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/html"));
+    if wants_html {
+        return html(StatusCode::OK, h::api_docs_page(API_ROUTES));
+    }
+    let routes: Vec<Value> = API_ROUTES.iter().map(|(m, p, perm, d, params)| json!({"method": m, "path": p, "permission": perm, "description": d, "params": params})).collect();
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], Value::Array(routes).to_string()).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ApiLogin {
+    #[serde(default)] pub username: String,
+    #[serde(default)] pub password: String,
+    /// Code TOTP ou code de secours, si la double authentification est active pour ce compte.
+    #[serde(default)] pub otp: String,
+}
+
+fn api_json(status: StatusCode, v: Value) -> Response {
+    (status, [(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response()
+}
+
+/// POST /api/v1/login (JSON) : connexion d'un script avec un compte AD. Mêmes protections que la page de
+/// connexion (limitation des tentatives, journal, double authentification). Renvoie le jeton de session (en-tête
+/// `Authorization: Bearer`) et le jeton CSRF à joindre aux écritures.
+async fn api_login(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: header::HeaderMap,
+                   axum::Json(f): axum::Json<ApiLogin>) -> Response {
+    let ip = client_ip(&st, &headers, peer);
+    if let Err(wait) = st.login_guard.check(&ip, &f.username) {
+        audit_net(&st, "login_throttled", &f.username, "", "tentatives limitées (API)", Some(&ip), Some(false));
+        return api_json(StatusCode::TOO_MANY_REQUESTS, json!({"error": format!("trop de tentatives, réessayer dans {} s", wait.as_secs())}));
+    }
+    if f.username.trim().is_empty() || f.password.is_empty() { return api_error(StatusCode::BAD_REQUEST, "username et password requis"); }
+    let target = match login_target(&st).await { Ok(t) => t, Err(m) => return api_error(StatusCode::SERVICE_UNAVAILABLE, m) };
+    let (dir, user, pwd) = (st.directory.clone(), f.username.clone(), f.password.clone());
+    let ctx = match run_blocking(move || dir.authenticate(&target.server, target.port, target.ssl, target.starttls, &target.base_dn, &user, &pwd)).await {
+        Ok(c) => apply_role_map(&st, c),
+        Err(_) => {
+            st.login_guard.record_failure(&ip, &f.username);
+            audit_net(&st, "login_failed", &f.username, "", "authentification refusée (API)", Some(&ip), Some(false));
+            return api_error(StatusCode::UNAUTHORIZED, "authentification refusée");
+        }
+    };
+    let (user, domain, ctx_id, role) = (ctx.username.clone(), ctx.domain.clone(), ctx.id.clone(), ctx.role);
+    // Double authentification : obligatoire si le compte est enrôlé ou si le service l'exige.
+    let record = st.mfa.load(&mfa::account_key(&user)).ok().flatten();
+    let mfa_ok = match &record {
+        Some(r) => matches!(mfa::verify_code(&r.secret, &f.otp), Ok(true)) || mfa::verify_recovery(r, &f.otp),
+        None => !st.config.mfa_required,
+    };
+    if !mfa_ok {
+        release_conns(&st, vec![ctx_id]).await;
+        st.login_guard.record_failure(&ip, &f.username);
+        audit_net(&st, "mfa_verify_fail", &user, &domain, "code refusé ou absent (API)", Some(&ip), Some(false));
+        let msg = if record.is_none() { "double authentification obligatoire : enrôlez ce compte depuis le navigateur" } else { "code de double authentification (otp) requis ou invalide" };
+        return api_error(StatusCode::UNAUTHORIZED, msg);
+    }
+    st.login_guard.record_success(&ip, &f.username);
+    if audit_required_net(&st, "", "login", &user, &domain, "connexion réussie (API)", Some(&ip), Some(true)).is_err() {
+        release_conns(&st, vec![ctx_id]).await;
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "journal d'audit indisponible : connexion refusée");
+    }
+    let (id, csrf) = match st.sessions.create(&st.config.secret_key, ctx) {
+        Ok(v) => v, Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "création de session impossible"),
+    };
+    let _ = st.sessions.mark_mfa(&id);
+    api_json(StatusCode::OK, json!({"token": id, "csrf_token": csrf, "domain": domain, "role": format!("{role:?}"),
+        "idle_timeout_s": st.config.session_ttl.as_secs(), "max_age_s": st.config.session_max_age.as_secs()}))
+}
+
+/// POST /api/v1/logout : ferme la session du jeton (et sa connexion à l'annuaire).
+async fn api_logout(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let Some(id) = bearer_token(&headers) else { return api_error(StatusCode::UNAUTHORIZED, "jeton requis") };
+    let session = match st.sessions.get(&id) { Ok(s) => s, Err(_) => return api_error(StatusCode::UNAUTHORIZED, "session inconnue ou expirée") };
+    let ids: Vec<String> = session.domains.values().map(|c| c.id.clone()).collect();
+    let _ = st.sessions.destroy(&id);
+    release_conns(&st, ids).await;
+    audit_result(&st, "logout", &session.username, "", "déconnexion (API)");
+    api_json(StatusCode::OK, json!({"status": "ok"}))
+}
+
+/// GET /api/v1/m365/licenses : licences du tenant (identifiant, nom, achetées, attribuées, disponibles).
+async fn api_m365_licenses(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match json_session(&st, &headers) { Ok(s)=>s, Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise") };
+    if let Err(r) = require_api_perm(&st, &session, Permission::ViewM365) { return r; }
+    match st.m365.skus().await {
+        Ok(v) => api_json(StatusCode::OK, Value::Array(v.iter().map(|s| json!({"sku_id": s.id, "part_number": s.part_number, "name": s.label(),
+            "purchased": s.purchased, "assigned": s.consumed, "available": s.available()})).collect())),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, &e.to_string()),
+    }
+}
+
+/// GET /api/v1/m365/sync-errors : conflits de synchronisation signalés par Microsoft 365.
+async fn api_sync_errors(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match json_session(&st, &headers) { Ok(s)=>s, Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise") };
+    if let Err(r) = require_api_perm(&st, &session, Permission::ViewM365) { return r; }
+    match st.m365.sync_errors().await {
+        Ok(v) => api_json(StatusCode::OK, Value::Array(v.iter().map(|x| json!({"account": x.display_name, "upn": x.upn, "sam": x.sam,
+            "category": x.category, "property": x.property, "value": x.value, "occurred": x.occurred, "explanation": x.explain().0})).collect())),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, &e.to_string()),
+    }
+}
+
+/// GET /api/v1/password-policy : stratégie de mot de passe du domaine.
+async fn api_password_policy(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match json_session(&st, &headers) { Ok(s)=>s, Err(_)=>return api_error(StatusCode::UNAUTHORIZED,"session requise") };
+    let ctx = match require_api_perm(&st, &session, Permission::ViewSecurity) { Ok(c)=>c, Err(r)=>return r };
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    match run_blocking(move || dir.password_policy(&c2)).await {
+        Ok(p) => api_json(StatusCode::OK, json!({"min_length": p.min_length, "history": p.history, "max_age_days": p.max_age_days,
+            "min_age_days": p.min_age_days, "complexity": p.complexity, "lockout_threshold": p.lockout_threshold,
+            "lockout_duration_min": p.lockout_duration_min, "lockout_window_min": p.lockout_window_min,
+            "fine_grained": p.fine_grained.iter().map(|(n, prec, len)| json!({"name": n, "precedence": prec, "min_length": len})).collect::<Vec<_>>()})),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 /// POST /laps/configure : `Update-LapsADSchema` (Admin uniquement).
@@ -4718,6 +5218,15 @@ mod tests {
     use std::time::Duration;
     use tower::ServiceExt;
 
+    /// Faux Entra Connect : enregistre les cycles demandés.
+    #[derive(Default)]
+    struct FakeAdSync { calls: std::sync::Mutex<Vec<String>> }
+    impl crate::adsync::AdSync for FakeAdSync {
+        fn start(&self, cycle: crate::adsync::Cycle) -> std::result::Result<String, String> {
+            self.calls.lock().unwrap().push(cycle.policy().to_string()); Ok("Success".into())
+        }
+    }
+
     fn test_state(dir: &std::path::Path, proxies: &str) -> AppState {
         build_state(dir, proxies, 1000, 1000).0
     }
@@ -4761,6 +5270,12 @@ mod tests {
             updates: Arc::new(ad_core::update::UpdateStore::new(dir).unwrap()),
             fetcher: Arc::new(FakeGitHub::default()),
             hooks: Arc::new(FakeHooks::new(dir)),
+            adsync: Arc::new(FakeAdSync::default()),
+            pending: Arc::new(ad_core::pending_license::PendingStore::new(dir)),
+            share_scanner: Arc::new(|host: &str| if host == "SRV-AD01" { Ok(vec![
+                ad_core::smb_scan::ServerShare { name: "Commun".into(), kind: "Disque".into(), comment: "Dossier commun".into() },
+                ad_core::smb_scan::ServerShare { name: "C$".into(), kind: "Disque".into(), comment: "Partage par défaut".into() }]) }
+                else { Err("serveur injoignable".into()) }),
             release_cache: Arc::new(std::sync::Mutex::new(None)),
             domain_info: Arc::new(std::sync::Mutex::new(None)),
             cert_cache: Default::default(),
@@ -4968,6 +5483,48 @@ mod tests {
         let has = |p: &str| arr.iter().any(|r| r["path"] == p);
         assert!(has("/api/forest") && has("/api/summary") && has("/api/v1/m365/organization")
             && has("/api/v1/audit") && has("/laps/configure") && has("/laps/refresh"));
+    }
+
+    #[tokio::test]
+    async fn api_login_gives_bearer_token_usable_for_reads_and_csrf_protected_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let login = |body: &str| {
+            let mut req = HttpRequest::builder().method("POST").uri("/api/v1/login")
+                .header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(ConnectInfo(PEER.parse::<SocketAddr>().unwrap()));
+            req
+        };
+        let bad = app.clone().oneshot(login(r#"{"username":"admin","password":""}"#)).await.unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let ok = app.clone().oneshot(login(r#"{"username":"admin","password":"x"}"#)).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(ok.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let (token, csrf) = (v["token"].as_str().unwrap().to_string(), v["csrf_token"].as_str().unwrap().to_string());
+        assert_eq!(v["role"], "Admin");
+        let get = |path: &str, auth: &str| HttpRequest::builder().uri(path).header(header::AUTHORIZATION, auth).body(Body::empty()).unwrap();
+        let r = app.clone().oneshot(get("/api/v1/password-policy", &format!("Bearer {token}"))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let p: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(p["min_length"], 8);
+        assert_eq!(app.clone().oneshot(get("/api/v1/password-policy", "Bearer inconnu")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(app.clone().oneshot(get("/api/v1/password-policy", "Bearer a;b")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        // Écriture : le jeton seul ne suffit pas, le csrf_token est exigé.
+        let write = |csrf: &str| HttpRequest::builder().method("POST").uri("/users/disable")
+            .header(header::AUTHORIZATION, format!("Bearer {token}")).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("csrf_token={}&dn={}", h::urlencode(csrf), h::urlencode("CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local")))).unwrap();
+        assert_eq!(app.clone().oneshot(write("faux")).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(app.clone().oneshot(write(&csrf)).await.unwrap().status(), StatusCode::SEE_OTHER);
+        // Documentation : HTML pour un navigateur, JSON sinon.
+        let docs = HttpRequest::builder().uri("/api-docs").header(header::ACCEPT, "text/html").body(Body::empty()).unwrap();
+        let html_doc = String::from_utf8(axum::body::to_bytes(app.clone().oneshot(docs).await.unwrap().into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        assert!(html_doc.contains("/api/v1/login") && html_doc.contains("Authorization: Bearer"));
+        // Déconnexion : le jeton n'est plus valable.
+        let out = HttpRequest::builder().method("POST").uri("/api/v1/logout").header(header::AUTHORIZATION, format!("Bearer {token}")).body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(out).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(app.clone().oneshot(get("/api/v1/password-policy", &format!("Bearer {token}"))).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert!(has_event(&st, "login"));
     }
 
     #[tokio::test]
@@ -6459,6 +7016,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn password_policy_is_written_to_default_domain_policy_and_domain() {
+        use ad_core::pwd_policy as pp;
+        let dir = tempfile::tempdir().unwrap();
+        let sysvol = tempfile::tempdir().unwrap();
+        let ddp = sysvol.path().join("Policies").join(pp::DEFAULT_DOMAIN_POLICY);
+        let secedit = pp::INF_PATH[..4].iter().fold(ddp.clone(), |p, s| p.join(s));
+        std::fs::create_dir_all(&secedit).unwrap();
+        let inf = "[Unicode]\r\nUnicode=yes\r\n[System Access]\r\nMinimumPasswordLength = 7\r\nLSAAnonymousNameLookup = 0\r\n[Version]\r\nsignature=\"$CHICAGO$\"\r\n";
+        std::fs::write(secedit.join("GptTmpl.inf"), pp::encode_inf(inf, true)).unwrap();
+        std::fs::write(ddp.join("GPT.INI"), "[General]\r\nVersion=3\r\n").unwrap();
+        let mut st = test_state(dir.path(), "");
+        let mut cfg = (*st.config).clone(); cfg.sysvol_root = Some(sysvol.path().into()); st.config = Arc::new(cfg);
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        assert!(!get_body(&app, "/password-policy", &session_cookie(&st, Role::Admin)).await.1.is_empty());
+        let (_, page_admin) = get_body(&app, "/password-policy", &admin).await;
+        assert!(page_admin.contains("Modifier la stratégie") && page_admin.contains("name=\"min_length\" value=\"8\""), "pré-rempli");
+        let form = [("min_length","12"),("history","24"),("max_age_days","0"),("min_age_days","1"),("complexity","1"),
+                    ("lockout_threshold","10"),("lockout_duration_min","15"),("lockout_window_min","15"),("confirm","1")];
+        assert_eq!(post(&app, &st, "/password-policy", &operator, &form, None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/password-policy", &admin, &form[..8], None).await.status(), StatusCode::BAD_REQUEST, "confirmation exigée");
+        let mut bad = form; bad[0] = ("min_length", "15");
+        assert_eq!(post(&app, &st, "/password-policy", &admin, &bad, None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/password-policy", &admin, &form, None).await.status(), StatusCode::SEE_OTHER);
+        // GPO : fichier mis à jour (UTF-16 conservé, autres réglages gardés), version incrémentée, sauvegarde faite.
+        let (text, utf16) = pp::decode_inf(&std::fs::read(secedit.join("GptTmpl.inf")).unwrap());
+        assert!(utf16 && text.contains("MinimumPasswordLength = 12") && text.contains("MaximumPasswordAge = -1") && text.contains("LSAAnonymousNameLookup = 0"), "{text}");
+        assert!(std::fs::read_to_string(ddp.join("GPT.INI")).unwrap().contains("Version=4"));
+        assert_eq!(ad_core::gpo_backup::list(&dir.path().join("gpo-backups"), "selest.local").len(), 1, "sauvegarde avant modification");
+        // Domaine : la page affiche la nouvelle stratégie ; journal.
+        let (_, after) = get_body(&app, "/password-policy", &admin).await;
+        assert!(after.contains("12 caractères") && after.contains("10 tentatives"), "{after}");
+        assert!(has_event(&st, "password_policy_save_ok") && has_event(&st, "password_policy_save_denied_role"));
+    }
+
+    #[tokio::test]
     async fn gpo_backups_copy_sysvol_and_are_admin_only() {
         use ad_core::mock_dir::MOCK_GPO1;
         let dir = tempfile::tempdir().unwrap();
@@ -6557,6 +7151,30 @@ mod tests {
         assert_ne!(taken.status(), StatusCode::SEE_OTHER);
         let log = std::fs::read_to_string(st.audit.path()).unwrap();
         assert!(log.contains("user_rename_ok") && log.contains("Jean Dupont (jdupont) -> Jeanne Durand (jdupont)") && log.contains("-> Jeanne Durand (jdurand)"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn user_is_added_to_several_groups_from_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let dn = "CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local";
+        let operator = session_cookie(&st, Role::Operator);
+        let (_, body) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode(dn)), &operator).await;
+        assert!(body.contains("Ajouter à des groupes") && body.contains("name=\"group\""), "{body}");
+        let direction = "CN=Direction,CN=Users,DC=selest,DC=local";
+        let domain_users = "CN=Utilisateurs du Domaine,CN=Users,DC=selest,DC=local";
+        let admins = "CN=Domain Admins,CN=Users,DC=selest,DC=local";
+        // Un groupe privilégié dans la liste : tout est refusé pour un Operator.
+        let r = post(&app, &st, "/users/groups", &operator, &[("dn", dn), ("group", direction), ("group", admins)], None).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let r = post(&app, &st, "/users/groups", &operator, &[("dn", dn), ("group", direction), ("group", domain_users)], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let ctx = ctx_of(&st, &operator);
+        let u = st.directory.get_user(&ctx, dn).unwrap().unwrap();
+        assert!(u.groups.iter().any(|g| g.contains("Direction")), "{:?}", u.groups);
+        assert_eq!(post(&app, &st, "/users/groups", &operator, &[("dn", dn)], None).await.status(), StatusCode::BAD_REQUEST);
+        assert!(has_event(&st, "user_add_groups_ok") && has_event(&st, "user_add_groups_denied_group"));
     }
 
     #[tokio::test]
@@ -6995,7 +7613,15 @@ mod tests {
                     ("POST", x) if x.ends_with("/oauth2/v2.0/token") => json!({"access_token":"APP"}),
                     ("GET", "/graph/subscribedSkus") => json!({"value":[
                         {"skuId":"sku-basic","skuPartNumber":"O365_BUSINESS_ESSENTIALS","capabilityStatus":"Enabled","consumedUnits":3,"prepaidUnits":{"enabled":5}},
-                        {"skuId":"sku-prem","skuPartNumber":"SPB","capabilityStatus":"Enabled","consumedUnits":2,"prepaidUnits":{"enabled":2}}]}),
+                        {"skuId":"sku-prem","skuPartNumber":"SPB","capabilityStatus":"Enabled","consumedUnits":2,"prepaidUnits":{"enabled":2}},
+                        {"skuId":"aaaaaaaa-0000-0000-0000-00000000b001","skuPartNumber":"EXCHANGESTANDARD","capabilityStatus":"Enabled","consumedUnits":1,"prepaidUnits":{"enabled":4}}]}),
+                    ("GET", "/graph/users") if uri.query().unwrap_or("").contains("ProvisioningErrors") => json!({"value":[{"id":"11111111-2222-3333-4444-555555555555",
+                        "displayName":"Jean Dupont","userPrincipalName":"jdupont@selest.local","onPremisesSamAccountName":"jdupont",
+                        "onPremisesProvisioningErrors":[{"category":"PropertyConflict","propertyCausingError":"ProxyAddresses","value":"SMTP:contact@exemple.fr","occurredDateTime":"2026-11-30T10:00:00Z"}]}]}),
+                    ("GET", "/graph/users") if uri.query().unwrap_or("").contains("proxyAddresses") => json!({"value":[{"id":"99","displayName":"Accueil","userPrincipalName":"accueil@exemple.fr"}]}),
+                    ("GET", "/graph/users") if uri.query().unwrap_or("").contains("skuId") => json!({"value":[{"id":"11111111-2222-3333-4444-555555555555","userPrincipalName":"jdupont@selest.local",
+                        "displayName":"Jean Dupont","accountEnabled":true,"assignedLicenses":[{"skuId":"aaaaaaaa-0000-0000-0000-00000000b001"}]}]}),
+                    ("GET", "/graph/users") => json!({"value":[]}),
                     ("GET", "/graph/users/jdupont@selest.local") => json!({"id":"11111111-2222-3333-4444-555555555555","userPrincipalName":"jdupont@selest.local",
                         "displayName":"Jean Dupont","accountEnabled":true,"usageLocation":"FR","assignedLicenses":[{"skuId":"sku-basic"}]}),
                     ("GET", x) if x.starts_with("/graph/users/") => return (StatusCode::NOT_FOUND, axum::Json(json!({"error":{"code":"Request_ResourceNotFound"}}))).into_response(),
@@ -7009,6 +7635,176 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
         (format!("http://{addr}/login"), format!("http://{addr}/graph"), calls)
+    }
+
+    #[tokio::test]
+    async fn m365_page_labels_licences_classifies_accounts_and_reads_granted_roles() {
+        use axum::http::{Method, Uri};
+        use base64::Engine;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"roles":["User.Read.All","LicenseAssignment.ReadWrite.All"]}"#);
+        let token = format!("h.{payload}.s");
+        let app_g = Router::new().fallback(move |method: Method, uri: Uri| {
+            let token = token.clone();
+            async move {
+                let (p, q) = (uri.path().to_string(), uri.query().unwrap_or("").to_string());
+                let r = match (method.as_str(), p.as_str()) {
+                    ("POST", x) if x.ends_with("/oauth2/v2.0/token") => json!({"access_token": token}),
+                    ("GET", "/graph/organization") => json!({"value":[{"displayName":"Test","onPremisesSyncEnabled":true}]}),
+                    ("GET", "/graph/subscribedSkus") => json!({"value":[{"skuId":"b","skuPartNumber":"Microsoft_365_Business_Basic_EEA_(no_Teams)","capabilityStatus":"Enabled","consumedUnits":3,"prepaidUnits":{"enabled":3}}]}),
+                    ("GET", "/graph/users") if q.contains("onPremisesSamAccountName") => json!({"value":[{"id":"11111111-2222-3333-4444-555555555555",
+                        "userPrincipalName":"jdupont@t.onmicrosoft.com","accountEnabled":true,"usageLocation":"FR","assignedLicenses":[{"skuId":"b"}]}]}),
+                    ("GET", "/graph/users") if q.contains("filter") => json!({"value":[]}),
+                    ("GET", "/graph/users") => json!({"value":[
+                        {"displayName":"Accueil","mail":"accueil@exemple.fr","userPrincipalName":"accueil@exemple.fr","accountEnabled":false,"assignedLicenses":[],"userType":"Member"},
+                        {"displayName":"Paul Actif","mail":"paul@exemple.fr","userPrincipalName":"paul@exemple.fr","accountEnabled":true,"assignedLicenses":[],"userType":"Member"},
+                        {"displayName":"Invité","mail":"invite@gmail.com","userPrincipalName":"invite_gmail.com#EXT#@t.onmicrosoft.com","accountEnabled":true,"assignedLicenses":[],"userType":"Guest"}]}),
+                    ("GET", x) if x.starts_with("/graph/users/") => return (StatusCode::NOT_FOUND, axum::Json(json!({}))).into_response(),
+                    _ => return (StatusCode::NOT_FOUND, axum::Json(json!({"error":{"message":format!("inattendu {method} {p}")}}))).into_response(),
+                };
+                axum::Json(r).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app_g).await.unwrap(); });
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path(), "");
+        let creds = ad_core::m365::M365Credentials { tenant_id: "11111111-2222-3333-4444-555555555555".into(),
+            client_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(), client_secret: "s".into(), ..Default::default() };
+        st.m365 = Arc::new(M365Client::with_endpoints(&format!("http://{addr}/login"), &format!("http://{addr}/graph"), creds));
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let (_, body) = get_body(&app, "/m365", &admin).await;
+        assert!(body.contains("Microsoft 365 Business Basic (sans Teams)") && body.contains("attribution des licences autorisée"), "{body}");
+        assert!(body.contains("accueil@exemple.fr") && body.contains("Comptes actifs sans licence") && body.contains("Paul Actif"));
+        assert!(!body.contains("invite@gmail.com") && !body.contains("invite_gmail"), "invité jamais affiché");
+        // Fiche : UPN différent dans Microsoft 365, compte retrouvé par l'identifiant AD synchronisé.
+        let (_, fiche) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode("CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local")), &admin).await;
+        assert!(fiche.contains("jdupont@t.onmicrosoft.com") && fiche.contains("Microsoft 365 Business Basic (sans Teams)"), "{fiche}");
+    }
+
+    #[tokio::test]
+    async fn ad_sync_is_started_on_demand_and_full_sync_is_admin_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path(), "");
+        let fake = Arc::new(FakeAdSync::default());
+        st.adsync = fake.clone();
+        let app = router(st.clone());
+        let reader = session_cookie(&st, Role::ReadOnly);
+        let operator = session_cookie(&st, Role::Operator);
+        assert_ne!(post(&app, &st, "/m365/sync", &reader, &[("cycle", "delta")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/m365/sync", &operator, &[("cycle", "delta")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post(&app, &st, "/m365/sync", &operator, &[("cycle", "initial")], None).await.status(), StatusCode::FORBIDDEN);
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(post(&app, &st, "/m365/sync", &admin, &[("cycle", "initial")], None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(fake.calls.lock().unwrap().as_slice(), ["Delta", "Initial"]);
+        assert!(has_event(&st, "m365_sync_ok") && has_event(&st, "m365_sync_denied_role"));
+    }
+
+    #[tokio::test]
+    async fn licence_page_lists_holders_and_removes_or_assigns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path(), "");
+        let (login, graph, calls) = fake_graph_licenses().await;
+        let creds = ad_core::m365::M365Credentials { tenant_id: "11111111-2222-3333-4444-555555555555".into(),
+            client_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(), client_secret: "s".into(), ..Default::default() };
+        st.m365 = Arc::new(M365Client::with_endpoints(&login, &graph, creds));
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let (_, m365) = get_body(&app, "/m365", &admin).await;
+        assert!(m365.contains("/m365/license?sku=aaaaaaaa-0000-0000-0000-00000000b001"), "licence cliquable : {m365}");
+        let (code, body) = get_body(&app, "/m365/license?sku=aaaaaaaa-0000-0000-0000-00000000b001", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Jean Dupont") && body.contains("Retirer") && body.contains("Attribuer la licence"), "{body}");
+        assert_eq!(get_body(&app, "/m365/license?sku=inconnue", &admin).await.0, StatusCode::NOT_FOUND);
+        // Retrait : titulaire relu dans Graph ; un identifiant étranger est refusé.
+        let sku = "aaaaaaaa-0000-0000-0000-00000000b001";
+        assert_eq!(post(&app, &st, "/m365/license", &admin, &[("sku", sku), ("action", "remove"), ("user_id", "99999999-2222-3333-4444-555555555555"), ("confirm", "1")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(&app, &st, "/m365/license", &admin, &[("sku", sku), ("action", "remove"), ("user_id", "11111111-2222-3333-4444-555555555555"), ("confirm", "1")], None).await.status(), StatusCode::SEE_OTHER);
+        assert!(calls.lock().unwrap().last().unwrap().contains("removeLicenses\":[\"aaaaaaaa-0000-0000-0000-00000000b001\"]"));
+        assert!(has_event(&st, "license_remove_ok"));
+    }
+
+    #[tokio::test]
+    async fn licence_chosen_at_creation_is_queued_synced_then_assigned() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path(), "");
+        let (login, graph, calls) = fake_graph_licenses().await;
+        let creds = ad_core::m365::M365Credentials { tenant_id: "11111111-2222-3333-4444-555555555555".into(),
+            client_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(), client_secret: "s".into(), ..Default::default() };
+        st.m365 = Arc::new(M365Client::with_endpoints(&login, &graph, creds));
+        let fake_sync = Arc::new(FakeAdSync::default());
+        st.adsync = fake_sync.clone();
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let (_, list) = get_body(&app, "/users", &operator).await;
+        assert!(list.contains("name=\"license\"") && list.contains("Microsoft 365 Business Basic — 2 disponible(s)"), "{list}");
+        // Licence épuisée : refusée avant toute création.
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Lea"), ("surname", "Petit"), ("password", "Initial-Secret-123"), ("license", "sku-prem")], None).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        // Création avec licence : en attente + synchronisation lancée.
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Lea"), ("surname", "Petit"), ("password", "Initial-Secret-123"), ("license", "sku-basic")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(st.pending.list().len(), 1);
+        assert_eq!(st.pending.list()[0].upn, "lpetit@selest.local");
+        for _ in 0..50 { if !fake_sync.calls.lock().unwrap().is_empty() { break; } tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+        assert_eq!(fake_sync.calls.lock().unwrap().as_slice(), ["Delta"]);
+        let loc = r.headers()[header::LOCATION].to_str().unwrap().to_string();
+        assert!(get_body(&app, &loc, &operator).await.1.contains("en attente"));
+        // Compte pas encore dans Microsoft 365 : la demande reste.
+        process_pending_licenses(&st).await;
+        assert_eq!(st.pending.list().len(), 1);
+        assert!(calls.lock().unwrap().is_empty());
+        // Demande pour un compte déjà présent (jdupont) : attribuée puis retirée de la file.
+        st.pending.add("selest.local", "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local", "jdupont@selest.local", "jdupont", "sku-prem", "Business Premium", "operateur").unwrap();
+        process_pending_licenses(&st).await;
+        assert_eq!(calls.lock().unwrap().as_slice(), [r#"{"addLicenses":[{"disabledPlans":[],"skuId":"sku-prem"}],"removeLicenses":[]}"#]);
+        assert_eq!(st.pending.list().len(), 1, "seule la demande du compte absent reste");
+        assert!(has_event(&st, "license_pending") && has_event(&st, "license_add_ok"));
+    }
+
+    #[tokio::test]
+    async fn domain_shares_lists_server_shares_on_demand() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let (code, body) = get_body(&app, "/partages/domaine", &operator).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Analyser les serveurs") && body.contains("SRV-AD01") && !body.contains("POSTE-PC01"), "serveurs seulement : {body}");
+        let (_, scanned) = get_body(&app, "/partages/domaine?scan=1", &operator).await;
+        assert!(scanned.contains("\\\\SRV-AD01\\Commun") && scanned.contains("Dossier commun"), "{scanned}");
+        assert!(!scanned.contains("SRV-AD01\\C$</code>"), "partages d'administration masqués par défaut");
+        let (_, all) = get_body(&app, "/partages/domaine?scan=1&all=1", &operator).await;
+        assert!(all.contains("SRV-AD01\\C$</code>") && all.contains("badge off\">administration"));
+        assert!(has_event(&st, "domain_shares_scan"));
+    }
+
+    #[tokio::test]
+    async fn sync_errors_are_explained_with_owner_and_fixed_in_ad() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path(), "");
+        let (login, graph, _calls) = fake_graph_licenses().await;
+        let creds = ad_core::m365::M365Credentials { tenant_id: "11111111-2222-3333-4444-555555555555".into(),
+            client_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(), client_secret: "s".into(), ..Default::default() };
+        st.m365 = Arc::new(M365Client::with_endpoints(&login, &graph, creds));
+        let fake_sync = Arc::new(FakeAdSync::default());
+        st.adsync = fake_sync.clone();
+        let app = router(st.clone());
+        let admin = session_cookie(&st, Role::Admin);
+        let (code, body) = get_body(&app, "/m365/sync-errors", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Adresse e-mail déjà utilisée") && body.contains("SMTP:contact@exemple.fr") && body.contains("déjà utilisée par <strong>Accueil</strong>"), "{body}");
+        assert!(body.contains("Corriger et synchroniser"));
+        let r = post(&app, &st, "/m365/sync-errors/fix", &admin, &[("sam", "jdupont"), ("kind", "mail"), ("value", "jean.dupont2@exemple.fr")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let ctx = ctx_of(&st, &admin);
+        let u = st.directory.get_user(&ctx, "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local").unwrap().unwrap();
+        assert_eq!(u.email, "jean.dupont2@exemple.fr");
+        for _ in 0..50 { if !fake_sync.calls.lock().unwrap().is_empty() { break; } tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+        assert_eq!(fake_sync.calls.lock().unwrap().as_slice(), ["Delta"]);
+        assert_eq!(post(&app, &st, "/m365/sync-errors/fix", &admin, &[("sam", "jdupont"), ("kind", "mail"), ("value", "pas-une-adresse")], None).await.status(), StatusCode::BAD_REQUEST);
+        assert!(has_event(&st, "sync_fix_ok"));
     }
 
     #[tokio::test]

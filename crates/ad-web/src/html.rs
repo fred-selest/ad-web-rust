@@ -52,7 +52,7 @@ const NAV_GROUPS: &[(&str, &[(&str, &str, &str, u8)])] = &[
         ("/tools/password", "Générateur de mots de passe", "🎲", 0),
     ]),
     ("Partages & M365", &[
-        ("/partages", "Partages du serveur", "🗂️", 0), ("/partages/domaine", "Partages publiés", "🗄️", 1), ("/m365", "Microsoft 365", "☁️", 2),
+        ("/partages", "Partages du serveur", "🗂️", 0), ("/partages/domaine", "Partages du domaine", "🗄️", 1), ("/m365", "Microsoft 365", "☁️", 2),
     ]),
     ("Sécurité", &[
         ("/security", "Sécurité", "🛡️", 2), ("/password-audit", "Audit des mots de passe", "🔍", 2),
@@ -62,7 +62,7 @@ const NAV_GROUPS: &[(&str, &[(&str, &str, &str, u8)])] = &[
     ("Administration", &[
         ("/domains", "Domaines", "🌐", 0), ("/diagnostic", "Diagnostic", "🩺", 2), ("/logs", "Journal du service", "🧾", 2), ("/settings/roles", "Rôles et droits", "🎚️", 2), ("/update", "Mise à jour", "⬆️", 2),
         ("/setup/https", "Configuration HTTPS", "🔏", 2), ("/certificats", "Certificats", "📜", 2),
-        ("/sites", "Sites locaux", "🔀", 2),
+        ("/sites", "Sites locaux", "🔀", 2), ("/api-docs", "API", "🔌", 1),
     ]),
 ];
 
@@ -353,6 +353,8 @@ fn users_base(q: &UserSearch) -> String {
 /// Règle de nommage du domaine et domaines disponibles pour l'UPN (formulaire de création, page Modèles).
 #[derive(Clone, Debug, Default)]
 pub struct NamingView {
+    /// Licences Microsoft 365 proposées à la création : (skuId, nom, disponibles). Vide = champ masqué.
+    pub licenses: Vec<(String, String, isize)>,
     pub rule: ad_core::naming::NamingRule,
     /// Domaine DNS de l'annuaire en premier, puis suffixes UPN de la forêt.
     pub suffixes: Vec<String>,
@@ -421,9 +423,13 @@ pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_
 {domain_field}<p class="hint" data-upn-preview aria-live="polite"></p>
 <label>Mot de passe initial<input name="password" type="password" minlength="12" required autocomplete="new-password"><span class="hint">12 caractères minimum, à communiquer à la personne.</span></label></fieldset>
 <fieldset><legend>Rattachement</legend>{tpl}
-<label>Emplacement (OU)<select name="target_ou">{where}</select></label></fieldset></div>
+<label>Emplacement (OU)<select name="target_ou">{where}</select></label>{lic}</fieldset></div>
 <button>Créer le compte</button></form></details><script src="/static/naming.js" defer></script>"#, c=e(csrf), tpl=tpl, where=ou_options(ous, &first, ""),
-            lp=rule.login.code(), dp=rule.display.code(), lex=rule.login.example(), dex=rule.display.example(), dom=e(&naming.default_suffix()))
+            lp=rule.login.code(), dp=rule.display.code(), lex=rule.login.example(), dex=rule.display.example(), dom=e(&naming.default_suffix()),
+            lic=if naming.licenses.is_empty() { String::new() } else {
+                format!(r#"<label>Licence Microsoft 365<select name="license"><option value="">Aucune</option>{}</select><span class="hint">Attribuée automatiquement dès que le compte arrive dans Microsoft 365 (synchronisation lancée à la création, 1 à 2 minutes).</span></label>"#,
+                    naming.licenses.iter().map(|(id, label, avail)| format!("<option value=\"{}\"{}>{} — {}</option>", e(id), if *avail <= 0 { " disabled" } else { "" }, e(label),
+                        if *avail <= 0 { "aucune disponible".to_string() } else { format!("{avail} disponible(s)") })).collect::<String>()) })
     };
     let body=format!(r#"{intro}{filters}{create}{trunc}<div class="card"><div class="card-header"><h2 class="card-title">{total} compte(s){plus}</h2><span class="muted">domaine {domain}</span></div>
 <div class="table-wrap"><table><thead><tr><th scope="col">Nom / identifiant</th><th scope="col">E-mail</th><th scope="col">Emplacement</th><th scope="col">État</th><th scope="col">Groupes</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>{pager}"#,
@@ -434,7 +440,23 @@ pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_
 }
 
 pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str) -> String {
-    user_detail_full(csrf, u, plan, can_write, can_delete, favorite, ous, base_dn, None, None)
+    user_detail_full(csrf, u, plan, can_write, can_delete, favorite, ous, base_dn, None, None, &[])
+}
+
+/// Carte « Ajouter à des groupes » : cases à cocher (groupes dont le compte n'est pas déjà membre).
+fn groups_card(csrf:&str, u:&User, all:&[Group]) -> String {
+    let member = |g: &Group| u.groups.iter().any(|m| m.eq_ignore_ascii_case(&g.name) || m.eq_ignore_ascii_case(&g.dn));
+    let mut available: Vec<&Group> = all.iter().filter(|g| !member(g)).collect();
+    available.sort_by_key(|g| g.name.to_lowercase());
+    if available.is_empty() { return String::new(); }
+    let items: String = available.iter().map(|g| format!(
+        r#"<label class="check"><input type="checkbox" name="group" value="{dn}"> <strong>{n}</strong>{d}</label>"#,
+        dn=e(&g.dn), n=e(&g.name), d=if g.description.is_empty() { String::new() } else { format!(" <span class=\"muted\">— {}</span>", e(&g.description)) })).collect();
+    format!(r#"<details class="card" id="groupes"><summary>Ajouter à des groupes</summary><form method="post" action="/users/groups">
+<input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
+<div class="checklist">{items}</div>
+<p class="hint">Cochez un ou plusieurs groupes. Les groupes d'administration (Admins du domaine…) sont réservés au rôle Admin : la demande entière est alors refusée.</p>
+<button>Ajouter aux groupes cochés</button></form></details>"#, c=e(csrf), dn=e(&u.dn))
 }
 
 /// Carte « Renommer » : prénom, nom, nom affiché ; identifiant et e-mail en option.
@@ -456,8 +478,44 @@ fn rename_card(csrf:&str, u:&User, p:Option<&ad_core::models::UserProfile>) -> S
         upn=e(if upn.is_empty() { "—" } else { upn }), mail=e(if u.email.is_empty() { "—" } else { &u.email }))
 }
 
+/// Détail d'une licence Microsoft 365 : stock, titulaires et actions.
+pub fn m365_license_page(csrf:&str, sku:&ad_core::m365::Sku, holders:&Result<(Vec<ad_core::m365::CloudUser>, bool), String>,
+                         candidates:&[(String, String)], can_act:bool) -> String {
+    let remove = |u: &ad_core::m365::CloudUser| if !can_act { String::new() } else { format!(
+        r#"<form method="post" action="/m365/license" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="sku" value="{s}"><input type="hidden" name="action" value="remove"><input type="hidden" name="user_id" value="{id}"><label><input type="checkbox" name="confirm" value="1" required> confirmer</label><button class="danger">Retirer</button></form>"#,
+        c=e(csrf), s=e(&sku.id), id=e(&u.id)) };
+    let list = match holders {
+        Err(m) => format!("<p class=\"alert\">{}</p>", e(m)),
+        Ok((users, _)) if users.is_empty() => "<div class=\"empty-state\"><p>Personne n'a cette licence.</p></div>".to_string(),
+        Ok((users, truncated)) => {
+            let blocked = users.iter().filter(|u| !u.account_enabled).count();
+            let rows: String = users.iter().map(|u| format!(
+                r#"<tr><td data-label="Compte"><strong>{n}</strong><div class="sub">{upn}</div></td><td data-label="État">{st}</td><td data-label="Actions"><a class="btn secondary" href="/search?q={q}">Fiche AD</a> {rm}</td></tr>"#,
+                n=e(if u.display_name.is_empty() { &u.upn } else { &u.display_name }), upn=e(&u.upn), q=urlencode(u.upn.split('@').next().unwrap_or("")),
+                st=if u.account_enabled { "<span class=\"badge ok\">actif</span>" } else { "<span class=\"badge warn\">connexion bloquée</span><div class=\"sub\">licence gaspillée ?</div>" },
+                rm=remove(u))).collect();
+            format!(r#"{warn}<div class="table-wrap"><table><thead><tr><th scope="col">Compte</th><th scope="col">État</th><th scope="col">Actions</th></tr></thead><tbody>{rows}</tbody></table></div>{t}"#,
+                warn=if blocked > 0 { format!("<p class=\"alert\" role=\"status\"><strong>{blocked}</strong> compte(s) à la connexion bloquée gardent cette licence : la retirer libère une place.</p>") } else { String::new() },
+                t=if *truncated { "<p class=\"hint\">Liste tronquée (plus de 999 comptes).</p>" } else { "" })
+        }
+    };
+    let add = if !can_act { String::new() } else if sku.available() <= 0 {
+        "<div class=\"card\"><h2>Attribuer</h2><p class=\"muted\">Aucune licence disponible : retirez-en une ou achetez-en.</p></div>".to_string()
+    } else {
+        let opts: String = candidates.iter().map(|(n, u)| format!("<option value=\"{}\">{} ({})</option>", e(u), e(n), e(u))).collect();
+        format!(r#"<div class="card"><h2>Attribuer</h2><form method="post" action="/m365/license"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="sku" value="{s}"><input type="hidden" name="action" value="add">
+<label>Compte<input name="upn" list="sans-licence" required maxlength="256" placeholder="prenom.nom@domaine.fr" autocomplete="off"><datalist id="sans-licence">{opts}</datalist><span class="hint">Identifiant Microsoft 365 ; la liste propose les comptes actifs sans licence.</span></label>
+<button>Attribuer la licence</button></form></div>"#, c=e(csrf), s=e(&sku.id)) };
+    layout_at("/m365", &sku.label(), csrf, &format!(r#"<div class="kpis auto"><div class="kpi"><span class="kpi-n">{p}</span><span class="kpi-l">Achetées</span></div><div class="kpi"><span class="kpi-n">{u}</span><span class="kpi-l">Attribuées</span></div><div class="kpi"><span class="kpi-n">{a}</span><span class="kpi-l">Disponibles</span></div></div>
+<div class="card"><div class="card-header"><h2 class="card-title">Titulaires</h2><span class="muted"><code>{part}</code></span></div>{list}</div>{add}
+<p class="muted">Chaque modification est journalisée. <a href="/m365">← Retour à Microsoft 365</a></p>"#,
+        p=sku.purchased, u=sku.consumed, a=sku.available(), part=e(&sku.part_number), list=list, add=add))
+}
+
 /// Licences Microsoft 365 d'un compte, pour la fiche utilisateur.
 pub enum LicenseView {
+    /// Licences demandées à la création, en attente de l'arrivée du compte dans Microsoft 365.
+    WithPending(Box<LicenseView>, Vec<ad_core::pending_license::PendingLicense>),
     Error(String),
     NotFound(String),
     Found { user: ad_core::m365::CloudUser, skus: Vec<ad_core::m365::Sku> },
@@ -465,7 +523,12 @@ pub enum LicenseView {
 
 /// Carte « Licences Microsoft 365 » : licences du compte (retrait avec confirmation) et ajout d'une licence disponible.
 fn license_card(csrf:&str, dn:&str, view:&LicenseView) -> String {
+    let (view, pending) = match view { LicenseView::WithPending(v, p) => (v.as_ref(), p.as_slice()), v => (v, &[][..]) };
+    let pending_html: String = pending.iter().map(|p| format!("<p class=\"alert\" role=\"status\">⏳ <strong>{}</strong> en attente : attribuée automatiquement dès que le compte arrive dans Microsoft 365 (demandée par {}).{}</p>",
+        e(&p.sku_label), e(&p.requested_by),
+        if p.last_error.is_empty() { String::new() } else { format!("<br><span class=\"muted\">Dernier essai : {}</span>", e(&p.last_error)) })).collect();
     let body = match view {
+        LicenseView::WithPending(..) => String::new(),
         LicenseView::Error(m) => format!("<p class=\"muted\">Lecture impossible : {}</p>", e(m)),
         LicenseView::NotFound(upn) => format!("<p>Aucun compte Microsoft 365 pour <strong>{}</strong>.</p><p class=\"hint\">Le compte n'est peut-être pas encore synchronisé (Entra Connect, jusqu'à 30 min), ou son identifiant diffère dans Microsoft 365.</p>", e(upn)),
         LicenseView::Found { user, skus } => {
@@ -488,7 +551,7 @@ fn license_card(csrf:&str, dn:&str, view:&LicenseView) -> String {
             format!("<p>Compte <strong>{}</strong>{state}</p>{current}{add}{warn}", e(&user.upn))
         }
     };
-    format!(r#"<div class="card" id="licences"><h2>Licences Microsoft 365</h2>{body}<p class="muted">Chaque modification est journalisée. L'effet dans Microsoft 365 (boîte mail, applications) peut prendre quelques minutes.</p></div>"#)
+    format!(r#"<div class="card" id="licences"><h2>Licences Microsoft 365</h2>{pending_html}{body}<p class="muted">Chaque modification est journalisée. L'effet dans Microsoft 365 (boîte mail, applications) peut prendre quelques minutes.</p></div>"#)
 }
 
 /// Jours avant une date RFC 3339 (négatif si passée).
@@ -539,7 +602,7 @@ fn profile_cards(p:&ad_core::models::UserProfile, password_never_expires:bool) -
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn user_detail_full(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str, profile:Option<&ad_core::models::UserProfile>, licenses:Option<&LicenseView>) -> String {
+pub fn user_detail_full(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str, profile:Option<&ad_core::models::UserProfile>, licenses:Option<&LicenseView>, all_groups:&[Group]) -> String {
     let steps: String = plan.iter().map(|s| format!("<li>{}</li>", e(s))).collect();
     let toggle = if u.enabled {
         format!(r#"<div class="card"><h2>Désactiver le compte</h2><p class="hint">La personne ne peut plus se connecter ; rien n'est supprimé et le compte se réactive à tout moment.</p><form method="post" action="/users/disable">
@@ -610,7 +673,7 @@ pub fn user_detail_full(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
         last=e(&u.last_logon.as_deref().map(fmt_date).unwrap_or_else(|| "jamais".into())),
         grp=group_tags(&u.groups, usize::MAX),
         actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite), dnu=urlencode(&u.dn), prof=format!("{}{}{}", profile.map(|p| profile_cards(p, u.password_never_expires)).unwrap_or_default(),
-            if can_write { rename_card(csrf, u, profile) } else { String::new() }, licenses.map(|l| license_card(csrf, &u.dn, l)).unwrap_or_default()));
+            if can_write { format!("{}{}", groups_card(csrf, u, all_groups), rename_card(csrf, u, profile)) } else { String::new() }, licenses.map(|l| license_card(csrf, &u.dn, l)).unwrap_or_default()));
     layout_at("/users", "Fiche utilisateur", csrf, &body)
 }
 
@@ -1102,6 +1165,8 @@ pub struct M365View {
     pub flow: Option<crate::m365_setup::Stage>,
     /// Nom de l'application qui sera créée dans Entra ID.
     pub app_name: String,
+    /// Permission `LicenseAssignment.ReadWrite.All` lue dans le jeton : `None` = non vérifiée.
+    pub license_write: Option<bool>,
 }
 
 fn m365_action(csrf: &str, action: &str, label: &str, class: &str) -> String {
@@ -1150,8 +1215,12 @@ pub fn m365_connection_card(csrf: &str, v: &M365View) -> String {
 <p class="hint">AD Web oublie les identifiants. L'application reste dans Entra ID : la supprimer là-bas pour révoquer l'accès.</p>
 <label><input type="checkbox" name="confirm" value="1" required> confirmer</label> <button type="submit" class="danger">Déconnecter Microsoft 365</button></form></details>"#, c = e(csrf)) };
         let replace = if c.source == "environnement" { format!("<p>{start}</p>{}", m365_manual_form(csrf)) } else { String::new() };
-        let lic = if c.source == "environnement" { "<p class=\"hint\">Attribution des licences depuis les fiches : ajoutez la permission d'application <code>LicenseAssignment.ReadWrite.All</code> (consentement administrateur) à l'application déclarée dans M365_CLIENT_ID.</p>" }
-            else { "<p class=\"hint\">Attribution des licences depuis les fiches utilisateur : si la connexion date d'avant la v1.24.0, cliquez « Renouveler le secret » pour ajouter la permission <code>LicenseAssignment.ReadWrite.All</code> (compte Administrateur général).</p>" };
+        let lic = match (v.license_write, c.source == "environnement") {
+            (Some(true), _) => "<p><span class=\"badge ok\">attribution des licences autorisée</span> <span class=\"muted\">depuis la fiche de chaque utilisateur</span></p>".to_string(),
+            (Some(false), true) => "<p><span class=\"badge warn\">attribution des licences non autorisée</span> Ajoutez la permission d'application <code>LicenseAssignment.ReadWrite.All</code> (consentement administrateur) à l'application déclarée dans M365_CLIENT_ID.</p>".to_string(),
+            (Some(false), false) => "<p><span class=\"badge warn\">attribution des licences non autorisée</span> Cliquez « Renouveler le secret » avec un compte Administrateur général pour ajouter la permission <code>LicenseAssignment.ReadWrite.All</code>.</p>".to_string(),
+            (None, _) => String::new(),
+        };
         format!("<p>{} {}</p>{lic}{}{}", m365_action(csrf, "test", "Tester la connexion", ""), renew, replace, disconnect)
     };
     format!(r#"{outcome}<div class="card"><div class="card-header"><h2 class="card-title">Connexion</h2><span class="badge ok">Connecté</span></div>
@@ -1162,7 +1231,7 @@ pub fn m365_connection_card(csrf: &str, v: &M365View) -> String {
 fn m365_manual_form(csrf: &str) -> String {
     format!(r#"<details id="manuel"><summary>Saisie manuelle (application déjà créée dans Entra ID)</summary>
 <ol class="hint"><li>Entra ID → Inscriptions d'applications → Nouvelle inscription (compte de cette organisation uniquement).</li>
-<li>Autorisations d'API → Microsoft Graph → <em>Autorisations d'application</em> : <code>Organization.Read.All</code> et <code>User.Read.All</code>, puis « Accorder un consentement d'administrateur ».</li>
+<li>Autorisations d'API → Microsoft Graph → <em>Autorisations d'application</em> : <code>Organization.Read.All</code>, <code>User.Read.All</code> et <code>LicenseAssignment.ReadWrite.All</code> (attribution des licences), puis « Accorder un consentement d'administrateur ».</li>
 <li>Certificats &amp; secrets → Nouveau secret client : copier sa <strong>valeur</strong>.</li></ol>
 <form method="post" action="/m365/connect" autocomplete="off"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="action" value="manual">
 <label>ID de l'annuaire (tenant)<input name="tenant_id" required maxlength="128" placeholder="00000000-0000-0000-0000-000000000000 ou contoso.onmicrosoft.com" spellcheck="false"></label>
@@ -1192,12 +1261,12 @@ pub fn m365_flow_page(csrf: &str, stage: &crate::m365_setup::Stage, can_manage: 
 }
 
 /// Page `/m365` : connexion puis, si connecté, données Graph (organisation, licences, boîtes, UPN).
-pub fn m365_page(csrf:&str, conn:&str, data: Option<(&str, &str, &str, &str)>)->String {
+pub fn m365_page(csrf:&str, conn:&str, data: Option<(&str, &str, &str, &str, &str)>)->String {
     let data = match data {
         None => String::new(),
-        Some((org, licenses, mailboxes, upn)) => format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Organisation & synchronisation</h2></div>{org}</div>
+        Some((org, licenses, mailboxes, upn, unlicensed)) => format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Organisation & synchronisation</h2></div>{org}</div>
 <div class="card"><div class="card-header"><h2 class="card-title">Licences</h2></div>{licenses}</div><div class="card"><div class="card-header"><h2 class="card-title">Boîtes partagées</h2></div>{mailboxes}</div>
-<div class="card"><div class="card-header"><h2 class="card-title">Rapprochement UPN AD / Graph</h2></div>{upn}</div>"#),
+{unlicensed}<div class="card"><div class="card-header"><h2 class="card-title">Rapprochement AD / Microsoft 365</h2></div>{upn}</div>"#),
     };
     layout_at("/m365", "Microsoft 365", csrf, &format!("{conn}{data}"))
 }
@@ -1307,7 +1376,32 @@ pub fn ous_page(csrf:&str, ous:&[OrganizationalUnit], can_manage:bool, base_dn:&
         n=ous.len(), rows=rows, empty=empty, create=create, ha=ha))
 }
 
-pub fn password_policy_page(csrf:&str, p:&ad_core::models::PasswordPolicy) -> String {
+pub fn password_policy_page(csrf:&str, p:&ad_core::models::PasswordPolicy) -> String { password_policy_page_full(csrf, p, false) }
+
+/// Formulaire de modification (Admin) pré-rempli avec la stratégie actuelle.
+fn password_policy_form(csrf:&str, p:&ad_core::models::PasswordPolicy) -> String {
+    let v = ad_core::pwd_policy::PolicyEdit::from_policy(p);
+    let num = |name: &str, label: &str, value: u32, min: u32, max: u32, hint: &str| format!(
+        r#"<label>{label}<input type="number" name="{name}" value="{value}" min="{min}" max="{max}" required><span class="hint">{hint}</span></label>"#);
+    format!(r#"<details class="card" id="modifier"><summary>Modifier la stratégie</summary><form method="post" action="/password-policy">
+<input type="hidden" name="csrf_token" value="{c}"><div class="form-grid"><fieldset><legend>Mots de passe</legend>{a}{b}{d}{f}
+<label><input type="checkbox" name="complexity" value="1"{cx}> Exiger la complexité (3 types de caractères parmi minuscules, majuscules, chiffres, symboles)</label></fieldset>
+<fieldset><legend>Verrouillage du compte</legend>{g}{h}{i}</fieldset></div>
+<p class="hint">Enregistré dans la GPO « Default Domain Policy » (sauvegardée automatiquement avant la modification, voir <a href="/gpo/backups">Sauvegardes des GPO</a>) et appliqué immédiatement au domaine. Les comptes gardent leur mot de passe actuel : la nouvelle stratégie s'applique au prochain changement.</p>
+<label><input type="checkbox" name="confirm" value="1" required> Je confirme : la stratégie s'applique à tous les comptes du domaine</label>
+<button class="danger">Enregistrer la stratégie</button></form></details>"#,
+        c=e(csrf),
+        a=num("min_length", "Longueur minimale", v.min_length, 0, 14, "0 à 14 caractères (12 recommandés). Au-delà, utilisez une stratégie affinée."),
+        b=num("history", "Historique", v.history, 0, 24, "Nombre d'anciens mots de passe interdits (24 recommandés)."),
+        d=num("max_age_days", "Durée de vie maximale (jours)", v.max_age_days, 0, 999, "0 = n'expire jamais (recommandé avec des mots de passe longs)."),
+        f=num("min_age_days", "Durée de vie minimale (jours)", v.min_age_days, 0, 998, "Empêche de revenir aussitôt à l'ancien (1 recommandé)."),
+        cx=if v.complexity { " checked" } else { "" },
+        g=num("lockout_threshold", "Seuil (tentatives)", v.lockout_threshold, 0, 999, "0 = jamais de verrouillage (déconseillé). 10 recommandé."),
+        h=num("lockout_duration_min", "Durée de verrouillage (minutes)", v.lockout_duration_min, 0, 99999, "0 = jusqu'au déverrouillage par un administrateur."),
+        i=num("lockout_window_min", "Fenêtre d'observation (minutes)", v.lockout_window_min, 0, 99999, "Durée après laquelle le compteur d'échecs repart à zéro."))
+}
+
+pub fn password_policy_page_full(csrf:&str, p:&ad_core::models::PasswordPolicy, can_edit:bool) -> String {
     let opt = |v: Option<u64>, unit: &str, none: &str| v.map(|n| format!("{n} {unit}")).unwrap_or_else(|| none.to_string());
     let findings: String = p.findings().iter().map(|f| format!("<li>{}</li>", e(f))).collect();
     let findings = if findings.is_empty() { "<p class=\"muted\">Aucun écart aux recommandations courantes.</p>".to_string() } else { format!("<ul>{findings}</ul>") };
@@ -1326,6 +1420,7 @@ pub fn password_policy_page(csrf:&str, p:&ad_core::models::PasswordPolicy) -> St
         thr=if p.lockout_threshold == 0 { "aucun".to_string() } else { format!("{} tentatives", p.lockout_threshold) },
         dur=opt(p.lockout_duration_min, "min", "jusqu'au déverrouillage manuel"), win=p.lockout_window_min,
         findings=findings, psos=psos);
+    let body = if can_edit { format!("{body}{}", password_policy_form(csrf, p)) } else { body };
     layout_at("/password-policy", "Stratégie de mot de passe", csrf, &body)
 }
 
@@ -2202,6 +2297,108 @@ pub fn domain_shares_page(csrf:&str, shares:&[ad_core::models::Share]) -> String
     layout_at("/partages", "Partages du domaine", csrf, &format!(r#"<div class="card"><p class="muted">Partages publiés dans l'annuaire (lecture seule), distincts des partages exposés par l'hôte.</p>
 <p><a href="/partages">Voir les partages de l'hôte</a></p>
 <div class="table-wrap"><table><thead><tr><th scope="col">Partage</th><th scope="col">Chemin UNC</th><th scope="col">Hôte / description</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>"#, rows=rows, empty=empty))
+}
+
+/// Erreurs de synchronisation AD → Microsoft 365, avec correction directe.
+pub fn sync_errors_page(csrf:&str, errors:&Result<Vec<ad_core::m365::SyncError>, String>, owners:&[Option<(String, String)>],
+                        runs:&Result<Vec<crate::adsync::SyncRun>, String>, can_fix:bool) -> String {
+    use ad_core::m365::FixKind;
+    let runs_card = match runs {
+        Ok(v) if !v.is_empty() => {
+            let bad = v.iter().filter(|r| !r.ok()).count();
+            let rows: String = v.iter().map(|r| format!("<tr><td data-label=\"Début\">{}</td><td data-label=\"Étape\">{}<div class=\"sub\">{}</div></td><td data-label=\"Résultat\"><span class=\"badge {}\">{}</span></td></tr>",
+                e(&r.start.replace('T', " ")), e(&r.profile), e(&r.connector), if r.ok() { "ok" } else { "warn" }, e(&r.label()))).collect();
+            format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Dernières exécutions d'Entra Connect</h2><span class="muted">{bad} en erreur</span></div><div class="table-wrap"><table><thead><tr><th scope="col">Début</th><th scope="col">Étape</th><th scope="col">Résultat</th></tr></thead><tbody>{rows}</tbody></table></div>
+<p class="hint">Le détail objet par objet d'une erreur d'export se lit dans « Synchronization Service Manager » sur ce serveur ; les conflits d'attributs apparaissent ci-dessous.</p></div>"#)
+        }
+        Ok(_) => String::new(),
+        Err(_) => "<div class=\"card\"><p class=\"muted\">Historique d'Entra Connect non lisible ici (Entra Connect est installé sur un autre serveur, ou le compte du service n'a pas les droits ADSync).</p></div>".to_string(),
+    };
+    let errors_card = match errors {
+        Err(m) => format!("<div class=\"card\"><p class=\"alert\">{}</p></div>", e(m)),
+        Ok(list) if list.is_empty() => "<div class=\"card\"><h2>Conflits signalés par Microsoft 365</h2><div class=\"empty-state\"><p>✅ Aucune erreur de synchronisation sur les comptes.</p></div></div>".to_string(),
+        Ok(list) => {
+            let rows: String = list.iter().enumerate().map(|(i, x)| {
+                let (why, fix) = x.explain();
+                let owner = owners.get(i).cloned().flatten().map(|(n, u)| format!("<div class=\"sub\">déjà utilisée par <strong>{}</strong> ({})</div>", e(&n), e(&u))).unwrap_or_default();
+                let action = match (can_fix, fix, x.sam.is_empty()) {
+                    (true, Some(k), false) => {
+                        let (kind, label, ph, ty) = match k { FixKind::Mail => ("mail", "Nouvelle adresse e-mail", "prenom.nom2@domaine.fr", "email"), FixKind::Upn => ("upn", "Nouvel identifiant (UPN)", "prenom.nom2@domaine.fr", "text") };
+                        format!(r#"<form method="post" action="/m365/sync-errors/fix"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="sam" value="{sam}"><input type="hidden" name="kind" value="{kind}"><label>{label}<input name="value" type="{ty}" required maxlength="254" placeholder="{ph}"></label><button>Corriger et synchroniser</button></form>"#,
+                            c=e(csrf), sam=e(&x.sam))
+                    }
+                    _ => String::new(),
+                };
+                let fiche = if x.sam.is_empty() { String::new() } else { format!("<a href=\"/search?q={}\">Fiche AD</a>", urlencode(&x.sam)) };
+                format!(r#"<tr><td data-label="Compte"><strong>{n}</strong><div class="sub">{upn}{sam}</div>{fiche}</td><td data-label="Problème">{why}<div class="sub">{prop} · {when}</div></td><td data-label="Valeur en conflit"><code>{val}</code>{owner}</td><td data-label="Correction">{action}</td></tr>"#,
+                    n=e(&x.display_name), upn=e(&x.upn), sam=if x.sam.is_empty() { String::new() } else { format!(" · AD : {}", e(&x.sam)) },
+                    why=e(why), prop=e(&x.property), when=e(&fmt_when(Some(&x.occurred))), val=e(&x.value), owner=owner, action=action, fiche=fiche)
+            }).collect();
+            format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Conflits signalés par Microsoft 365</h2><span class="muted">{n} erreur(s)</span></div><div class="table-wrap"><table><thead><tr><th scope="col">Compte</th><th scope="col">Problème</th><th scope="col">Valeur en conflit</th><th scope="col">Correction</th></tr></thead><tbody>{rows}</tbody></table></div>
+<p class="hint">La correction modifie le compte dans l'AD (source de la synchronisation), puis relance une synchronisation. Si l'adresse figure aussi dans l'attribut « proxyAddresses » du compte, corrigez-la aussi depuis « Utilisateurs et ordinateurs AD ».</p></div>"#, n=list.len())
+        }
+    };
+    layout_at("/m365", "Erreurs de synchronisation", csrf, &format!(r#"{intro}{errors_card}{runs_card}
+<form method="post" action="/m365/sync" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="cycle" value="delta"><button class="btn secondary">Synchroniser maintenant</button></form>
+<p class="muted"><a href="/m365">← Retour à Microsoft 365</a></p>"#,
+        intro=intro("Les comptes que la synchronisation AD → Microsoft 365 n'arrive pas à envoyer correctement, et comment les corriger."), c=e(csrf)))
+}
+
+/// Partages du domaine : par serveur (si analysés) puis publiés dans l'annuaire.
+pub fn domain_shares_full(csrf:&str, published:&[ad_core::models::Share], servers:&[String],
+                          scanned:Option<&[(String, Result<Vec<ad_core::smb_scan::ServerShare>, String>)]>, show_admin:bool) -> String {
+    let scan_link = |all: bool, label: &str| format!("<a class=\"btn{}\" href=\"/partages/domaine?scan=1{}\">{}</a>", if all { " secondary" } else { "" }, if all { "&amp;all=1" } else { "" }, e(label));
+    let servers_card = match scanned {
+        None => format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Partages des serveurs</h2><span class="muted">{n} serveur(s) dans l'annuaire</span></div>
+<p>Liste les dossiers et imprimantes partagés par chaque serveur du domaine ({names}).</p><p>{btn}</p><p class="hint">Quelques secondes par serveur ; un serveur éteint ou injoignable est signalé sans bloquer les autres.</p></div>"#,
+            n=servers.len(), names=e(&servers.iter().take(8).cloned().collect::<Vec<_>>().join(", ")) + if servers.len() > 8 { "…" } else { "" }, btn=scan_link(false, "Analyser les serveurs")),
+        Some(results) => {
+            let total: usize = results.iter().map(|(_, r)| r.as_ref().map(|v| v.iter().filter(|s| show_admin || !s.administrative()).count()).unwrap_or(0)).sum();
+            let blocks: String = results.iter().map(|(host, r)| match r {
+                Err(m) => format!("<tr><td data-label=\"Partage\"><strong>{}</strong></td><td data-label=\"Chemin\" colspan=\"3\"><span class=\"badge warn\">{}</span></td></tr>", e(host), e(m)),
+                Ok(list) => {
+                    let shown: Vec<_> = list.iter().filter(|s| show_admin || !s.administrative()).collect();
+                    if shown.is_empty() { return format!("<tr><td data-label=\"Partage\"><strong>{}</strong></td><td data-label=\"Chemin\" colspan=\"3\"><span class=\"muted\">aucun partage{}</span></td></tr>", e(host), if show_admin { "" } else { " (hors partages d'administration)" }); }
+                    shown.iter().map(|s| format!("<tr><td data-label=\"Partage\"><strong>{n}</strong>{adm}</td><td data-label=\"Chemin\"><code>\\\\{h}\\{n}</code></td><td data-label=\"Type\">{k}</td><td data-label=\"Commentaire\">{c}</td></tr>",
+                        n=e(&s.name), h=e(host), k=e(&s.kind), c=e(&s.comment), adm=if s.administrative() { " <span class=\"badge off\">administration</span>" } else { "" })).collect::<String>()
+                }
+            }).collect();
+            format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Partages des serveurs</h2><span class="muted">{total} partage(s) sur {n} serveur(s)</span></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">Partage</th><th scope="col">Chemin</th><th scope="col">Type</th><th scope="col">Commentaire</th></tr></thead><tbody>{blocks}</tbody></table></div>
+<p>{again} {toggle}</p></div>"#, n=results.len(), again=scan_link(false, "Relancer l'analyse"),
+                toggle=if show_admin { "<a href=\"/partages/domaine?scan=1\">Masquer les partages d'administration</a>".to_string() } else { "<a href=\"/partages/domaine?scan=1&amp;all=1\">Afficher aussi les partages d'administration (C$, ADMIN$…)</a>".to_string() })
+        }
+    };
+    let rows: String = published.iter().map(|s| format!("<tr><td data-label=\"Partage\">{}</td><td data-label=\"Chemin UNC\"><code>{}</code></td><td data-label=\"Hôte / description\">{}</td></tr>", e(&s.name), e(&s.path), e(&s.remark))).collect();
+    let published_card = if published.is_empty() {
+        "<div class=\"card\"><h2>Publiés dans l'annuaire</h2><p class=\"muted\">Aucun partage publié dans l'annuaire (rarement utilisé : publication manuelle depuis « Utilisateurs et ordinateurs AD »).</p></div>".to_string()
+    } else { format!(r#"<div class="card"><h2>Publiés dans l'annuaire</h2><div class="table-wrap"><table><thead><tr><th scope="col">Partage</th><th scope="col">Chemin UNC</th><th scope="col">Hôte / description</th></tr></thead><tbody>{rows}</tbody></table></div></div>"#) };
+    layout_at("/partages/domaine", "Partages du domaine", csrf, &format!(r#"{intro}{servers_card}{published_card}<p class="muted">Lecture seule, avec le compte du service AD Web. <a href="/partages">Partages de ce serveur</a></p>"#,
+        intro=intro("Les dossiers et imprimantes partagés sur les serveurs du domaine.")))
+}
+
+/// Documentation de l'API (lisible sans session).
+pub fn api_docs_page(routes:&[(&str, &str, &str, &str, &str)]) -> String {
+    let rows = |pred: &dyn Fn(&str, &str) -> bool| routes.iter().filter(|(m, p, ..)| pred(m, p)).map(|(m, p, perm, d, params)| format!(
+        "<tr><td data-label=\"Route\"><code>{} {}</code></td><td data-label=\"Rôle\">{}</td><td data-label=\"Description\">{}{}</td></tr>",
+        e(m), e(p), e(perm), e(d), if params.is_empty() { String::new() } else { format!("<div class=\"sub\">{}</div>", e(params)) })).collect::<String>();
+    let table = |r: String| format!("<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">Route</th><th scope=\"col\">Rôle minimal</th><th scope=\"col\">Description et paramètres</th></tr></thead><tbody>{r}</tbody></table></div>");
+    let read = table(rows(&|m, p| m == "GET" || p.starts_with("/api/v1/log")));
+    let write = table(rows(&|m, p| m == "POST" && !p.starts_with("/api/")));
+    layout_at("/api-docs", "API", "", &format!(r##"{intro}
+<div class="card"><h2>1. Se connecter</h2><p>Avec un compte de l'annuaire (mêmes droits que dans le navigateur ; limitation des tentatives et journal identiques) :</p>
+<pre><code>curl -s https://SERVEUR:5443/api/v1/login -H "Content-Type: application/json" \
+  -d '{{"username":"MONDOMAINE\\technicien","password":"…","otp":"123456"}}'</code></pre>
+<p>Réponse : <code>{{"token":"…","csrf_token":"…","domain":"…","role":"Operator","idle_timeout_s":1800,"max_age_s":28800}}</code>. Le champ <code>otp</code> n'est requis que si la double authentification est active pour le compte.</p></div>
+<div class="card"><h2>2. Lire</h2><p>Jeton dans l'en-tête <code>Authorization</code> ; réponses en JSON (<code>format=csv</code> quand c'est indiqué).</p>
+<pre><code>curl -s https://SERVEUR:5443/api/v1/users?q=dupont -H "Authorization: Bearer TOKEN"</code></pre>{read}</div>
+<div class="card"><h2>3. Agir</h2><p>Les actions de l'interface s'appellent avec un formulaire (<code>application/x-www-form-urlencoded</code>), le jeton <strong>et</strong> le <code>csrf_token</code> obtenu à la connexion. Succès : réponse <code>303</code> (redirection) ; refus : <code>400</code>, <code>403</code> ou <code>404</code> avec un message.</p>
+<pre><code>curl -s -o /dev/null -w "%{{http_code}}" https://SERVEUR:5443/users/disable -H "Authorization: Bearer TOKEN" \
+  --data-urlencode "csrf_token=CSRF" --data-urlencode "dn=CN=Jean Dupont,OU=Utilisateurs,DC=exemple,DC=local"</code></pre>{write}</div>
+<div class="card"><h2>4. Se déconnecter</h2><pre><code>curl -s -X POST https://SERVEUR:5443/api/v1/logout -H "Authorization: Bearer TOKEN"</code></pre>
+<p class="hint">La session expire aussi seule après la durée d'inactivité. Chaque action est journalisée au nom du compte connecté, comme dans l'interface. La liste des routes en JSON : <a href="/api-docs?format=json">/api-docs?format=json</a>.</p></div>"##,
+        intro=intro("Automatiser AD Web depuis un script (PowerShell, Bash, Python) : connexion avec un compte AD, lecture en JSON, actions avec les mêmes contrôles que l'interface."),
+        read=read, write=write))
 }
 
 /// Saisie du second facteur.

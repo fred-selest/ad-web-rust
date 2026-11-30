@@ -30,6 +30,9 @@ struct State {
     gp_links: HashMap<String, (String, bool)>,
     /// ms-DS-MachineAccountQuota de démonstration (valeur AD par défaut : 10).
     machine_quota: i64,
+    /// Stratégie de mot de passe modifiée (démonstration) et versions de GPO écrites.
+    pwd_policy: Option<crate::pwd_policy::PolicyEdit>,
+    gpo_versions: HashMap<String, u32>,
 }
 
 pub struct MockDirectory {
@@ -57,6 +60,8 @@ impl Default for MockDirectory {
                 gpos: HashMap::new(),
                 gp_links: HashMap::new(),
                 machine_quota: 10,
+                pwd_policy: None,
+                gpo_versions: HashMap::new(),
             }),
         }
     }
@@ -634,11 +639,31 @@ impl Directory for MockDirectory {
 
     fn password_policy(&self, ctx: &AuthContext) -> Result<PasswordPolicy> {
         self.context(&ctx.id)?;
-        Ok(PasswordPolicy {
+        let mut p = PasswordPolicy {
             min_length: 8, history: 24, max_age_days: Some(90), min_age_days: 1, complexity: true, reversible: false,
             lockout_threshold: 5, lockout_duration_min: Some(30), lockout_window_min: 30,
             fine_grained: vec![("PSO-Administrateurs".into(), 10, 16)],
-        })
+        };
+        if let Some(e) = self.state()?.pwd_policy.clone() {
+            let opt = |v: u32| if v == 0 { None } else { Some(u64::from(v)) };
+            p.min_length = e.min_length; p.history = e.history; p.max_age_days = opt(e.max_age_days); p.min_age_days = e.min_age_days.into();
+            p.complexity = e.complexity; p.lockout_threshold = e.lockout_threshold; p.lockout_duration_min = opt(e.lockout_duration_min);
+            p.lockout_window_min = e.lockout_window_min.into();
+        }
+        Ok(p)
+    }
+
+    fn set_domain_password_policy(&self, ctx: &AuthContext, p: &crate::pwd_policy::PolicyEdit) -> Result<()> {
+        self.context(&ctx.id)?;
+        p.validate().map_err(AdError::Directory)?;
+        self.state()?.pwd_policy = Some(p.clone());
+        Ok(())
+    }
+
+    fn set_gpo_version(&self, ctx: &AuthContext, guid: &str, version: u32) -> Result<()> {
+        self.context(&ctx.id)?;
+        self.state()?.gpo_versions.insert(guid.to_ascii_uppercase(), version);
+        Ok(())
     }
 
     fn security_audit(&self, ctx: &AuthContext) -> Result<Vec<crate::security_audit::SecFinding>> {

@@ -9,6 +9,7 @@ mod sites;
 mod ports;
 mod m365_setup;
 mod logbuf;
+mod adsync;
 
 use ad_core::{audit::AuditLog, config::Config, directory::Directory, ldap_dir::LdapDirectory,
               login_guard::LoginGuard, m365::M365Client, mock_dir::MockDirectory, offboarding::OffboardStore,
@@ -231,6 +232,9 @@ async fn main() -> anyhow::Result<()> {
         updates: Arc::new(ad_core::update::UpdateStore::new(&config.data_dir)?),
         fetcher: Arc::new(updater::GitHubFetcher::new(&config.update_token).map_err(|e| anyhow::anyhow!(e))?),
         hooks: Arc::new(updater::RealHooks),
+        adsync: Arc::new(adsync::RealAdSync),
+        pending: Arc::new(ad_core::pending_license::PendingStore::new(&config.data_dir)),
+        share_scanner: Arc::new(|host: &str| ad_core::smb_scan::scan(host, std::time::Duration::from_secs(8))),
         release_cache: Arc::new(std::sync::Mutex::new(None)),
         domain_info: Arc::new(std::sync::Mutex::new(None)),
         cert_cache: Default::default(),
@@ -248,6 +252,14 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(updater::RESTART_EXIT_CODE);
     }
     tokio::spawn(app::confirm_update_after(state.clone(), std::time::Duration::from_secs(45)));
+    // Licences demandées à la création d'un compte : attribuées dès que le compte apparaît dans Microsoft 365.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop { tick.tick().await; app::process_pending_licenses(&st).await; }
+        });
+    }
     app::spawn_update_checker(&state);
     app::spawn_cert_checker(&state);
     app::spawn_site_renewer(&state);

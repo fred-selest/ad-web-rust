@@ -429,7 +429,7 @@ static CP850: [char; 128] = [
 '\u{C7}', '\u{FC}', '\u{E9}', '\u{E2}', '\u{E4}', '\u{E0}', '\u{E5}', '\u{E7}', '\u{EA}', '\u{EB}', '\u{E8}', '\u{EF}', '\u{EE}', '\u{EC}', '\u{C4}', '\u{C5}', '\u{C9}', '\u{E6}', '\u{C6}', '\u{F4}', '\u{F6}', '\u{F2}', '\u{FB}', '\u{F9}', '\u{FF}', '\u{D6}', '\u{DC}', '\u{F8}', '\u{A3}', '\u{D8}', '\u{D7}', '\u{192}', '\u{E1}', '\u{ED}', '\u{F3}', '\u{FA}', '\u{F1}', '\u{D1}', '\u{AA}', '\u{BA}', '\u{BF}', '\u{AE}', '\u{AC}', '\u{BD}', '\u{BC}', '\u{A1}', '\u{AB}', '\u{BB}', '\u{2591}', '\u{2592}', '\u{2593}', '\u{2502}', '\u{2524}', '\u{C1}', '\u{C2}', '\u{C0}', '\u{A9}', '\u{2563}', '\u{2551}', '\u{2557}', '\u{255D}', '\u{A2}', '\u{A5}', '\u{2510}', '\u{2514}', '\u{2534}', '\u{252C}', '\u{251C}', '\u{2500}', '\u{253C}', '\u{E3}', '\u{C3}', '\u{255A}', '\u{2554}', '\u{2569}', '\u{2566}', '\u{2560}', '\u{2550}', '\u{256C}', '\u{A4}', '\u{F0}', '\u{D0}', '\u{CA}', '\u{CB}', '\u{C8}', '\u{131}', '\u{CD}', '\u{CE}', '\u{CF}', '\u{2518}', '\u{250C}', '\u{2588}', '\u{2584}', '\u{A6}', '\u{CC}', '\u{2580}', '\u{D3}', '\u{DF}', '\u{D4}', '\u{D2}', '\u{F5}', '\u{D5}', '\u{B5}', '\u{FE}', '\u{DE}', '\u{DA}', '\u{DB}', '\u{D9}', '\u{FD}', '\u{DD}', '\u{AF}', '\u{B4}', '\u{AD}', '\u{B1}', '\u{2017}', '\u{BE}', '\u{B6}', '\u{A7}', '\u{F7}', '\u{B8}', '\u{B0}', '\u{A8}', '\u{B7}', '\u{B9}', '\u{B3}', '\u{B2}', '\u{25A0}', '\u{A0}'
 ];
 
-fn decode_cp850(bytes: &[u8]) -> String {
+pub fn decode_cp850(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
         if b < 0x80 { out.push(b as char); } else { out.push(CP850[(b - 0x80) as usize]); }
@@ -1909,6 +1909,33 @@ impl Directory for LdapDirectory {
             return Err(AdError::Directory("les liens ont été modifiés entre-temps (GPMC ?) : rechargez la page et recommencez".into()));
         }
         res.success()?;
+        Ok(())
+    }
+
+    fn set_domain_password_policy(&self, ctx: &AuthContext, p: &crate::pwd_policy::PolicyEdit) -> Result<()> {
+        p.validate().map_err(AdError::Directory)?;
+        let e = self.search_entries(ctx, &ctx.base_dn, Scope::Base, "(objectClass=domainDNS)", &["pwdProperties"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound(ctx.base_dn.clone()))?;
+        let props = p.pwd_properties(attr(&e, "pwdProperties").trim().parse().unwrap_or(0)).to_string();
+        let mut values = p.domain_attributes();
+        values.push(("pwdProperties", props));
+        let mods: Vec<Mod<&str>> = values.iter().map(|(k, v)| Mod::Replace(*k, HashSet::from([v.as_str()]))).collect();
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        conn.with_timeout(self.op_timeout).modify(&ctx.base_dn, mods)?.success()?;
+        Ok(())
+    }
+
+    fn set_gpo_version(&self, ctx: &AuthContext, guid: &str, version: u32) -> Result<()> {
+        let guid = normalize_guid(guid).ok_or_else(|| AdError::Directory("GUID de GPO invalide".into()))?;
+        let policies = format!("CN=Policies,CN=System,{}", ctx.base_dn);
+        let e = self.search_entries(ctx, &policies, Scope::OneLevel,
+            &format!("(&(objectClass=groupPolicyContainer)(cn={}))", escape_ldap_filter(&guid)), &["1.1"], 1)?
+            .into_iter().next().ok_or_else(|| AdError::NotFound(format!("GPO {guid}")))?;
+        let shared = self.conn(&ctx.id)?;
+        let mut conn = Self::lock_conn(&shared)?;
+        let v = version.to_string();
+        conn.with_timeout(self.op_timeout).modify(&e.dn, vec![Mod::Replace("versionNumber", HashSet::from([v.as_str()]))])?.success()?;
         Ok(())
     }
 
