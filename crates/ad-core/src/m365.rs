@@ -439,6 +439,20 @@ impl M365Client {
         Ok((users, body.get("@odata.nextLink").is_some()))
     }
 
+    /// Retire en une fois toutes les licences `ids` du compte (départ d'un collaborateur).
+    pub async fn remove_licenses(&self, user_id: &str, ids: &[String]) -> Result<()> {
+        if ids.is_empty() { return Ok(()); }
+        if !crate::m365_connect::valid_guid(user_id) { return Err(AdError::M365("identifiant de compte Microsoft 365 invalide".into())); }
+        let token = self.access_token().await?;
+        let resp = self.http.post(format!("{}/users/{user_id}/assignLicense", self.graph_base))
+            .json(&serde_json::json!({"addLicenses": [], "removeLicenses": ids})).bearer_auth(token).send().await
+            .map_err(|e| AdError::M365(network_error(e)))?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) { return Ok(()); }
+        let body: Value = resp.json().await.unwrap_or_default();
+        Err(AdError::M365(explain_license_error(status, &body)))
+    }
+
     /// Ajoute ou retire une licence (`assignLicense`) sur le compte d'identifiant Graph `user_id`.
     pub async fn assign_license(&self, user_id: &str, add: Option<&str>, remove: Option<&str>) -> Result<()> {
         if !crate::m365_connect::valid_guid(user_id) { return Err(AdError::M365("identifiant de compte Microsoft 365 invalide".into())); }

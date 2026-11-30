@@ -423,7 +423,8 @@ pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_
 {domain_field}<p class="hint" data-upn-preview aria-live="polite"></p>
 <label>Mot de passe initial<input name="password" type="password" minlength="12" required autocomplete="new-password"><span class="hint">12 caractères minimum, à communiquer à la personne.</span></label></fieldset>
 <fieldset><legend>Rattachement</legend>{tpl}
-<label>Emplacement (OU)<select name="target_ou">{where}</select></label>{lic}</fieldset></div>
+<label>Emplacement (OU)<select name="target_ou">{where}</select></label>
+<label>Mêmes groupes qu'un collègue<input name="copy_from" maxlength="64" placeholder="identifiant, ex. jdupont" autocomplete="off"><span class="hint">Facultatif : le nouveau compte reçoit ses groupes (en plus de ceux du modèle).</span></label>{lic}</fieldset></div>
 <button>Créer le compte</button></form></details><script src="/static/naming.js" defer></script>"#, c=e(csrf), tpl=tpl, where=ou_options(ous, &first, ""),
             lp=rule.login.code(), dp=rule.display.code(), lex=rule.login.example(), dex=rule.display.example(), dom=e(&naming.default_suffix()),
             lic=if naming.licenses.is_empty() { String::new() } else {
@@ -448,7 +449,9 @@ fn groups_card(csrf:&str, u:&User, all:&[Group]) -> String {
     let member = |g: &Group| u.groups.iter().any(|m| m.eq_ignore_ascii_case(&g.name) || m.eq_ignore_ascii_case(&g.dn));
     let mut available: Vec<&Group> = all.iter().filter(|g| !member(g)).collect();
     available.sort_by_key(|g| g.name.to_lowercase());
-    if available.is_empty() { return String::new(); }
+    let copy = format!(r#"<form method="post" action="/users/groups/copy" class="copy-groups"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
+<label>Mêmes groupes qu'un collègue<input name="from" required maxlength="64" placeholder="identifiant, ex. jdupont" autocomplete="off"><span class="hint">Ajoute tous ses groupes (les groupes d'administration sont ignorés pour le rôle Opérateur).</span></label><button class="btn secondary">Copier ses groupes</button></form>"#, c=e(csrf), dn=e(&u.dn));
+    if available.is_empty() { return format!(r#"<details class="card" id="groupes"><summary>Ajouter à des groupes</summary>{copy}</details>"#); }
     let items: String = available.iter().map(|g| format!(
         r#"<label class="check"><input type="checkbox" name="group" value="{dn}"> <strong>{n}</strong>{d}</label>"#,
         dn=e(&g.dn), n=e(&g.name), d=if g.description.is_empty() { String::new() } else { format!(" <span class=\"muted\">— {}</span>", e(&g.description)) })).collect();
@@ -456,7 +459,7 @@ fn groups_card(csrf:&str, u:&User, all:&[Group]) -> String {
 <input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
 <div class="checklist">{items}</div>
 <p class="hint">Cochez un ou plusieurs groupes. Les groupes d'administration (Admins du domaine…) sont réservés au rôle Admin : la demande entière est alors refusée.</p>
-<button>Ajouter aux groupes cochés</button></form></details>"#, c=e(csrf), dn=e(&u.dn))
+<button>Ajouter aux groupes cochés</button></form>{copy}</details>"#, c=e(csrf), dn=e(&u.dn))
 }
 
 /// Carte « Renommer » : prénom, nom, nom affiché ; identifiant et e-mail en option.
@@ -643,8 +646,9 @@ pub fn user_detail_full(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
 <p class="muted">Un rapport est enregistré (emplacement et groupes d'origine) ; le départ s'annule depuis les <a href="/users/offboard/reports">rapports de départ</a>, sauf le changement de mot de passe.</p>
 <form method="post" action="/users/offboard"><input type="hidden" name="csrf_token" value="{c}">
 <input type="hidden" name="dn" value="{dn}"><label>Ranger le compte dans<select name="target_ou" required>{off_opts}</select>{off_hint}</label>
-<button class="danger">Appliquer le départ</button></form></div>{del}"#,
+{lic_opt}<button class="danger">Appliquer le départ</button></form></div>{del}"#,
             toggle=toggle, c=e(csrf), dn=e(&u.dn), steps=steps, dnsp=e(&u.display_name), mail=e(&u.email),
+            lic_opt=if licenses.is_some() { "<label><input type=\"checkbox\" name=\"remove_licenses\" value=\"1\" checked> Libérer ses licences Microsoft 365 (elles redeviennent disponibles pour un autre compte)</label>" } else { "" },
             loc=e(&location_of(&u.dn)), move_opts=move_opts, off_opts=ou_options(ous, &off_first, &anciens),
             off_hint=if anciens.is_empty() { "<span class=\"hint\">Astuce : créez une OU « Anciens » pour y ranger les comptes des personnes parties ; elle sera proposée par défaut.</span>" } else { "" },
             del=if can_delete { delete_card(csrf, "/users/delete", &u.dn, "Supprimer le compte",

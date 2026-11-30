@@ -103,6 +103,8 @@ pub struct ActionForm {
     #[serde(default)] pub dn: String,
     #[serde(default)] pub domain: String,
     #[serde(default)] pub target_ou: String,
+    /// Départ : retirer aussi les licences Microsoft 365 (`1`).
+    #[serde(default)] pub remove_licenses: String,
 }
 
 /// Formulaire générique d'action sur un DN avec confirmation (suppressions).
@@ -226,6 +228,8 @@ pub struct ExportQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct UserCreateForm {
+    /// Identifiant d'un collègue dont le nouveau compte reçoit les groupes.
+    #[serde(default)] pub copy_from: String,
     #[serde(default)] pub license: String,
     #[serde(default)] pub template: String,
     #[serde(default)] pub csrf_token: String,
@@ -662,6 +666,7 @@ fn success_message(event: &str) -> Option<&'static str> {
         "license_add" => "Licence Microsoft 365 attribuée.",
         "user_rename" => "Compte renommé.",
         "user_add_groups" => "Compte ajouté aux groupes.",
+        "user_copy_groups" => "Groupes du collègue ajoutés au compte.",
         "sync_fix" => "Correction enregistrée dans l'AD et synchronisation relancée : l'erreur disparaît de Microsoft 365 d'ici quelques minutes.",
         "m365_sync" => "Synchronisation lancée : les changements arrivent dans Microsoft 365 d'ici une à deux minutes.",
         "password_policy_save" => "Stratégie de mot de passe enregistrée (Default Domain Policy sauvegardée avant modification).",
@@ -977,6 +982,7 @@ pub fn router(state: AppState) -> Router {
         .route("/users/license", post(user_license))
         .route("/users/rename", post(user_rename))
         .route("/users/groups", post(user_add_groups))
+        .route("/users/groups/copy", post(user_copy_groups))
         .route("/security/fix", post(security_fix))
         .route("/theme", post(theme_set))
         .route("/reports/accounts", get(account_reports))
@@ -1499,6 +1505,47 @@ async fn user_add_groups(State(st): State<AppState>, headers: header::HeaderMap,
     }
 }
 
+/// Groupes d'un collègue (identifiant ou DN) que `ctx` peut attribuer : (DN à ajouter, groupes privilégiés ignorés).
+async fn colleague_groups(st: &AppState, ctx: &AuthContext, from: &str) -> std::result::Result<(Vec<String>, Vec<String>), String> {
+    let from_dn = resolve_member(st, ctx, from).await?;
+    let (dir, c2) = (st.directory.clone(), ctx.clone());
+    run_blocking(move || {
+        let colleague = dir.get_user(&c2, &from_dn)?.ok_or_else(|| AdError::NotFound(from_dn.clone()))?;
+        let all = dir.list_groups(&c2, LIST_LIMIT)?;
+        let (mut keep, mut skipped) = (Vec::new(), Vec::new());
+        for name in &colleague.groups {
+            let Some(g) = all.iter().find(|g| g.name.eq_ignore_ascii_case(name) || g.dn.eq_ignore_ascii_case(name)) else { continue };
+            match dir.check_group_target(&c2, &g.dn) { Ok(()) => keep.push(g.dn.clone()), Err(_) => skipped.push(g.name.clone()) }
+        }
+        Ok((keep, skipped))
+    }).await.map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+pub struct CopyGroupsForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub dn: String,
+    #[serde(default)] pub from: String,
+}
+
+/// Donne au compte les mêmes groupes qu'un collègue (Operator) ; les groupes privilégiés sont ignorés pour un
+/// Opérateur et signalés.
+async fn user_copy_groups(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<CopyGroupsForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "user_copy_groups") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_dn(&st, &w, "user_copy_groups", &f.dn) { return r; }
+    let (groups, skipped) = match colleague_groups(&st, &w.ctx, &f.from).await { Ok(v) => v, Err(m) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &m) };
+    let (dir, c2, d2) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    if let Err(e) = run_blocking(move || dir.check_write_target(&c2, &d2, true)).await { return page(StatusCode::FORBIDDEN, &w.session.csrf, "Refusé", &e.to_string()); }
+    if groups.is_empty() { return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Rien à copier", "Ce collègue n'a aucun groupe que votre rôle peut attribuer."); }
+    let detail = format!("{} -> groupes de {} : {}{}", f.dn, f.from.trim(), groups.join(" ; "),
+        if skipped.is_empty() { String::new() } else { format!(" (ignorés, réservés à l'Admin : {})", skipped.join(", ")) });
+    let (dir, c2, d2) = (st.directory.clone(), w.ctx.clone(), f.dn.clone());
+    match audited(&st, &w, "user_copy_groups", &detail, move || dir.add_to_groups(&c2, &d2, &groups)).await {
+        Ok(()) => redirect(&format!("/users/detail?dn={}#groupes", h::urlencode(&f.dn))),
+        Err(r) => r,
+    }
+}
+
 #[derive(Deserialize)]
 pub struct RenameForm {
     #[serde(default)] pub csrf_token: String,
@@ -1718,6 +1765,9 @@ async fn user_offboard(State(st): State<AppState>, headers: header::HeaderMap, F
         return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", &e.to_string());
     }
     let plan = offboarding::build_offboard_plan(&user, &f.target_ou);
+    // UPN lu avant le déplacement (le DN change) : sert à retrouver le compte Microsoft 365.
+    let upn_before = if f.remove_licenses == "1" { let (dir, c2, dn) = (st.directory.clone(), ctx.clone(), user.dn.clone());
+        run_blocking(move || dir.user_profile(&c2, &dn)).await.ok().flatten().map(|p| p.upn).unwrap_or_default() } else { String::new() };
     let intent = format!("{} -> {}", user.dn, f.target_ou);
     if let Err(r) = audit_required(&st, &session.csrf, "offboard_attempt", &session.username, &ctx.domain, &intent) { return r; }
     // Rapport persisté AVANT toute écriture AD (fail-closed) : il fixe l'état d'origine nécessaire à l'annulation.
@@ -1762,6 +1812,25 @@ async fn user_offboard(State(st): State<AppState>, headers: header::HeaderMap, F
                 break;
             }
         }
+    }
+    // Licences Microsoft 365 libérées (après les étapes AD, qui seules s'annulent depuis le rapport).
+    if failure.is_none() && f.remove_licenses == "1" && ctx.role.allows(Permission::ManageLicenses) && st.m365.configured() {
+        let record = match st.m365.cloud_user_for(&upn_before, &user.sam_account_name).await {
+            Ok(Some(cloud)) if cloud.licenses.is_empty() => StepRecord { action: "m365_licenses".into(), ok: true, detail: "Aucune licence Microsoft 365 à libérer".into() },
+            Ok(Some(cloud)) => {
+                let skus = st.m365.skus().await.unwrap_or_default();
+                let names: Vec<String> = cloud.licenses.iter().map(|id| skus.iter().find(|s| s.id.eq_ignore_ascii_case(id)).map(|s| s.label()).unwrap_or_else(|| id.clone())).collect();
+                match st.m365.remove_licenses(&cloud.id, &cloud.licenses).await {
+                    Ok(()) => StepRecord { action: "m365_licenses".into(), ok: true, detail: format!("Licences Microsoft 365 libérées : {} (non rétablies par une annulation)", names.join(", ")) },
+                    Err(e) => StepRecord { action: "m365_licenses".into(), ok: false, detail: format!("Licences Microsoft 365 non retirées : {e}") },
+                }
+            }
+            Ok(None) => StepRecord { action: "m365_licenses".into(), ok: true, detail: "Aucun compte Microsoft 365 correspondant".into() },
+            Err(e) => StepRecord { action: "m365_licenses".into(), ok: false, detail: format!("Licences Microsoft 365 non retirées : {e}") },
+        };
+        audit_result(&st, if record.ok { "license_remove_ok" } else { "license_remove_fail" }, &session.username, &ctx.domain,
+            &format!("{} (départ) : {}", user.sam_account_name, record.detail));
+        report.steps.push(record);
     }
     report.status = if failure.is_some() { ReportStatus::Partial } else { ReportStatus::Applied };
     persist_report(&st, &report);
@@ -3705,7 +3774,15 @@ async fn user_create_form(State(st): State<AppState>, headers: header::HeaderMap
     };
     // Groupes du modèle résolus et contrôlés AVANT la création : un groupe interdit ou inconnu annule tout.
     let group_dns = match resolve_template_groups(&st, ctx, &t.groups).await {
-        Ok(g) => g,
+        Ok(mut g) => {
+            if !f.copy_from.trim().is_empty() {
+                match colleague_groups(&st, ctx, &f.copy_from).await {
+                    Ok((extra, _)) => for dn in extra { if !g.iter().any(|x: &String| x.eq_ignore_ascii_case(&dn)) { g.push(dn); } },
+                    Err(m) => return page(StatusCode::BAD_REQUEST, &session.csrf, "Refusé", &format!("Copie des groupes : {m}")),
+                }
+            }
+            g
+        }
         Err(m) => {
             audit_result(&st, "user_create_form_denied_group", &session.username, &ctx.domain, &m);
             return page(StatusCode::FORBIDDEN, &session.csrf, "Refusé", &m);
@@ -5022,7 +5099,7 @@ pub const API_ROUTES: &[(&str, &str, &str, &str, &str)] = &[
     ("GET", "/api/v1/m365/organization", "ViewM365 (Admin)", "Organisation Microsoft 365", ""),
     ("GET", "/api/v1/m365/licenses", "ViewM365 (Admin)", "Licences : identifiant, nom, achetées, attribuées, disponibles", ""),
     ("GET", "/api/v1/m365/sync-errors", "ViewM365 (Admin)", "Erreurs de synchronisation AD → Microsoft 365", ""),
-    ("POST", "/users/create", "Opérateur", "Crée un compte (licence Microsoft 365 en option)", "given_name, surname, password, sam, display_name, email, target_ou, upn_suffix, template, license (sku_id)"),
+    ("POST", "/users/create", "Opérateur", "Crée un compte (licence Microsoft 365 et groupes d'un collègue en option)", "given_name, surname, password, sam, display_name, email, target_ou, upn_suffix, template, license (sku_id), copy_from"),
     ("POST", "/users/edit", "Opérateur", "Modifie nom affiché, prénom, nom, e-mail", "dn, display_name, given_name, surname, email"),
     ("POST", "/users/rename", "Opérateur", "Renomme un compte (CN, et en option identifiant et e-mail)", "dn, given_name, surname, display_name, change_login=1, sam, email"),
     ("POST", "/users/reset", "Opérateur", "Réinitialise le mot de passe", "dn, password, confirm, must_change=1"),
@@ -5030,8 +5107,9 @@ pub const API_ROUTES: &[(&str, &str, &str, &str, &str)] = &[
     ("POST", "/users/enable", "Opérateur", "Réactive un compte", "dn"),
     ("POST", "/users/move", "Opérateur", "Déplace un compte", "dn, target_ou"),
     ("POST", "/users/groups", "Opérateur", "Ajoute un compte à un ou plusieurs groupes", "dn, group (répétable)"),
+    ("POST", "/users/groups/copy", "Opérateur", "Donne au compte les groupes d'un collègue", "dn, from (identifiant du collègue)"),
     ("POST", "/users/license", "Opérateur", "Ajoute ou retire une licence Microsoft 365", "dn, action=add|remove, sku, confirm=1 (retrait)"),
-    ("POST", "/users/offboard", "Opérateur", "Départ d'un collaborateur", "dn, target_ou"),
+    ("POST", "/users/offboard", "Opérateur", "Départ d'un collaborateur (licences Microsoft 365 libérées en option)", "dn, target_ou, remove_licenses=1"),
     ("POST", "/verrouilles/unlock", "Opérateur", "Déverrouille un compte", "dn"),
     ("POST", "/groups/add", "Opérateur", "Ajoute un membre à un groupe", "dn (groupe), member"),
     ("POST", "/groups/remove", "Opérateur", "Retire un membre d'un groupe", "dn (groupe), member"),
@@ -7183,6 +7261,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn groups_are_copied_from_a_colleague_without_privileged_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let ctx = ctx_of(&st, &operator);
+        let marie = "CN=Marie Martin,OU=Utilisateurs,DC=selest,DC=local";
+        let r = post(&app, &st, "/users/groups/copy", &operator, &[("dn", marie), ("from", "jdupont")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let u = st.directory.get_user(&ctx, marie).unwrap().unwrap();
+        assert!(u.groups.iter().any(|g| g.contains("Direction")) && !u.groups.iter().any(|g| g.contains("Domain Admins")), "{:?}", u.groups);
+        let log = std::fs::read_to_string(st.audit.path()).unwrap();
+        assert!(log.contains("user_copy_groups_ok") && log.contains("ignorés, réservés à l'Admin : Domain Admins"), "{log}");
+        assert_eq!(post(&app, &st, "/users/groups/copy", &operator, &[("dn", marie), ("from", "inconnu")], None).await.status(), StatusCode::BAD_REQUEST);
+        // À la création.
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Paul"), ("surname", "Neuf"), ("password", "Initial-Secret-123"), ("copy_from", "jdupont")], None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let created = st.directory.get_user(&ctx, "CN=Paul Neuf,OU=Utilisateurs,DC=selest,DC=local").unwrap().unwrap();
+        assert!(created.groups.iter().any(|g| g.contains("Direction")), "{:?}", created.groups);
+    }
+
+    #[tokio::test]
     async fn user_detail_shows_profile_password_expiry_and_manager() {
         let dir = tempfile::tempdir().unwrap();
         let st = test_state(dir.path(), "");
@@ -7810,6 +7910,27 @@ mod tests {
         assert_eq!(fake_sync.calls.lock().unwrap().as_slice(), ["Delta"]);
         assert_eq!(post(&app, &st, "/m365/sync-errors/fix", &admin, &[("sam", "jdupont"), ("kind", "mail"), ("value", "pas-une-adresse")], None).await.status(), StatusCode::BAD_REQUEST);
         assert!(has_event(&st, "sync_fix_ok"));
+    }
+
+    #[tokio::test]
+    async fn offboarding_frees_microsoft_365_licences() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path(), "");
+        let (login, graph, calls) = fake_graph_licenses().await;
+        let creds = ad_core::m365::M365Credentials { tenant_id: "11111111-2222-3333-4444-555555555555".into(),
+            client_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(), client_secret: "s".into(), ..Default::default() };
+        st.m365 = Arc::new(M365Client::with_endpoints(&login, &graph, creds));
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let dn = "CN=Jean Dupont,OU=Utilisateurs,DC=selest,DC=local";
+        let (_, fiche) = get_body(&app, &format!("/users/detail?dn={}", h::urlencode(dn)), &operator).await;
+        assert!(fiche.contains("name=\"remove_licenses\" value=\"1\" checked"), "option proposée et cochée");
+        let r = post(&app, &st, "/users/offboard", &operator, &[("dn", dn), ("target_ou", "OU=Anciens,DC=selest,DC=local"), ("remove_licenses", "1")], None).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        assert!(body.contains("Licences Microsoft 365 libérées : Microsoft 365 Business Basic"), "{body}");
+        assert_eq!(calls.lock().unwrap().as_slice(), [r#"{"addLicenses":[],"removeLicenses":["sku-basic"]}"#]);
+        assert!(has_event(&st, "license_remove_ok"));
     }
 
     #[tokio::test]
