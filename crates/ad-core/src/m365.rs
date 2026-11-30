@@ -280,6 +280,55 @@ pub fn token_roles(token: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Erreur de synchronisation signalée par Microsoft 365 sur un compte (`onPremisesProvisioningErrors`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncError {
+    pub user_id: String,
+    pub display_name: String,
+    pub upn: String,
+    /// Identifiant AD du compte (pour le retrouver dans l'annuaire).
+    pub sam: String,
+    pub category: String,
+    /// Attribut en cause : `ProxyAddresses`, `UserPrincipalName`…
+    pub property: String,
+    /// Valeur en conflit.
+    pub value: String,
+    pub occurred: String,
+}
+
+impl SyncError {
+    /// Explication en français et nature de la correction proposée.
+    pub fn explain(&self) -> (&'static str, Option<FixKind>) {
+        match (self.category.as_str(), self.property.to_ascii_lowercase().as_str()) {
+            ("PropertyConflict", "proxyaddresses") | ("PropertyConflict", "mail") =>
+                ("Adresse e-mail déjà utilisée par un autre compte Microsoft 365 : changez l'adresse de ce compte dans l'AD (ou libérez-la sur l'autre compte).", Some(FixKind::Mail)),
+            ("PropertyConflict", "userprincipalname") =>
+                ("Identifiant de connexion (UPN) déjà utilisé : Microsoft 365 a créé le compte avec un identifiant de remplacement. Changez l'UPN de ce compte dans l'AD.", Some(FixKind::Upn)),
+            ("PropertyConflict", _) => ("Valeur en double avec un autre objet Microsoft 365.", None),
+            _ => ("Erreur de synchronisation signalée par Microsoft 365.", None),
+        }
+    }
+}
+
+/// Correction proposée pour une erreur de synchronisation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixKind { Mail, Upn }
+
+/// Comptes portant au moins une erreur de synchronisation (une ligne par erreur).
+pub fn parse_sync_errors(body: &Value) -> Vec<SyncError> {
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let mut out = Vec::new();
+    for u in body.get("value").and_then(Value::as_array).into_iter().flatten() {
+        for err in u.get("onPremisesProvisioningErrors").and_then(Value::as_array).into_iter().flatten() {
+            out.push(SyncError { user_id: s(u, "id"), display_name: s(u, "displayName"), upn: s(u, "userPrincipalName"),
+                sam: s(u, "onPremisesSamAccountName"), category: s(err, "category"), property: s(err, "propertyCausingError"),
+                value: s(err, "value"), occurred: s(err, "occurredDateTime") });
+        }
+    }
+    out.sort_by(|a, b| b.occurred.cmp(&a.occurred));
+    out
+}
+
 /// Corps de `assignLicense` : une licence ajoutée ou retirée.
 pub fn assign_body(add: Option<&str>, remove: Option<&str>) -> Value {
     serde_json::json!({
@@ -346,6 +395,31 @@ impl M365Client {
             if let Some([one]) = body.get("value").and_then(Value::as_array).map(Vec::as_slice) { return Ok(parse_cloud_user(one)); }
         }
         Ok(None)
+    }
+
+    /// Erreurs de synchronisation des comptes (lecture de `onPremisesProvisioningErrors`).
+    pub async fn sync_errors(&self) -> Result<Vec<SyncError>> {
+        if !self.configured() { return Ok(Vec::new()); }
+        let body = self.graph("/users?$select=id,displayName,userPrincipalName,onPremisesSamAccountName,onPremisesProvisioningErrors&$top=999").await?;
+        Ok(parse_sync_errors(&body))
+    }
+
+    /// Compte Microsoft 365 qui utilise déjà `value` (adresse ou UPN), en dehors de `except_id`.
+    pub async fn value_owner(&self, value: &str, except_id: &str) -> Result<Option<(String, String)>> {
+        let v = value.trim().trim_start_matches("SMTP:").trim_start_matches("smtp:");
+        if !valid_upn(v) { return Ok(None); }
+        let token = self.access_token().await?;
+        let q = v.replace('\'', "''");
+        let filter = format!("proxyAddresses/any(p:p eq 'smtp:{q}') or mail eq '{q}' or userPrincipalName eq '{q}'");
+        let resp = self.http.get(format!("{}/users", self.graph_base))
+            .query(&[("$filter", filter.as_str()), ("$select", "id,displayName,userPrincipalName"), ("$count", "true")])
+            .header("ConsistencyLevel", "eventual").bearer_auth(token).send().await.map_err(|e| AdError::M365(network_error(e)))?;
+        if !resp.status().is_success() { return Ok(None); }
+        let body: Value = resp.json().await.unwrap_or_default();
+        Ok(body.get("value").and_then(Value::as_array).into_iter().flatten()
+            .find(|u| u.get("id").and_then(Value::as_str) != Some(except_id))
+            .map(|u| (u.get("displayName").and_then(Value::as_str).unwrap_or_default().to_string(),
+                      u.get("userPrincipalName").and_then(Value::as_str).unwrap_or_default().to_string())))
     }
 
     /// Comptes qui détiennent la licence `sku_id` (requête avancée Graph) ; `true` si la liste est tronquée.
@@ -666,5 +740,18 @@ mod tests {
         assert_eq!(assign_body(None, Some("a-1")).to_string(), r#"{"addLicenses":[],"removeLicenses":["a-1"]}"#);
         assert!(explain_license_error(403, &serde_json::json!({})).contains("LicenseAssignment.ReadWrite.All"));
         assert!(explain_license_error(400, &serde_json::json!({"error":{"message":"License assignment failed because service plans require usage location."}})).contains("Pays d'utilisation"));
+    }
+
+    #[test]
+    fn provisioning_errors_are_listed_and_explained() {
+        let body = json!({"value":[
+            {"id":"1","displayName":"Jean","userPrincipalName":"jean1234@t.onmicrosoft.com","onPremisesSamAccountName":"jdupont",
+             "onPremisesProvisioningErrors":[{"category":"PropertyConflict","propertyCausingError":"UserPrincipalName","value":"jean@exemple.fr","occurredDateTime":"2026-11-30T10:00:00Z"}]},
+            {"id":"2","displayName":"Ok","onPremisesProvisioningErrors":[]},
+            {"id":"3","displayName":"Marie","onPremisesSamAccountName":"mmartin","onPremisesProvisioningErrors":[{"category":"PropertyConflict","propertyCausingError":"ProxyAddresses","value":"SMTP:contact@exemple.fr","occurredDateTime":"2026-11-30T11:00:00Z"}]}]});
+        let v = parse_sync_errors(&body);
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].sam.as_str(), v[0].explain().1), ("mmartin", Some(FixKind::Mail)), "plus récent d'abord");
+        assert_eq!(v[1].explain().1, Some(FixKind::Upn));
     }
 }

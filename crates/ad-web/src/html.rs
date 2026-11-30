@@ -440,7 +440,23 @@ pub fn users_page(csrf:&str, page:&Page<User>, domain:&str, q:&UserSearch, base_
 }
 
 pub fn user_detail_page(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str) -> String {
-    user_detail_full(csrf, u, plan, can_write, can_delete, favorite, ous, base_dn, None, None)
+    user_detail_full(csrf, u, plan, can_write, can_delete, favorite, ous, base_dn, None, None, &[])
+}
+
+/// Carte « Ajouter à des groupes » : cases à cocher (groupes dont le compte n'est pas déjà membre).
+fn groups_card(csrf:&str, u:&User, all:&[Group]) -> String {
+    let member = |g: &Group| u.groups.iter().any(|m| m.eq_ignore_ascii_case(&g.name) || m.eq_ignore_ascii_case(&g.dn));
+    let mut available: Vec<&Group> = all.iter().filter(|g| !member(g)).collect();
+    available.sort_by_key(|g| g.name.to_lowercase());
+    if available.is_empty() { return String::new(); }
+    let items: String = available.iter().map(|g| format!(
+        r#"<label class="check"><input type="checkbox" name="group" value="{dn}"> <strong>{n}</strong>{d}</label>"#,
+        dn=e(&g.dn), n=e(&g.name), d=if g.description.is_empty() { String::new() } else { format!(" <span class=\"muted\">— {}</span>", e(&g.description)) })).collect();
+    format!(r#"<details class="card" id="groupes"><summary>Ajouter à des groupes</summary><form method="post" action="/users/groups">
+<input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="dn" value="{dn}">
+<div class="checklist">{items}</div>
+<p class="hint">Cochez un ou plusieurs groupes. Les groupes d'administration (Admins du domaine…) sont réservés au rôle Admin : la demande entière est alors refusée.</p>
+<button>Ajouter aux groupes cochés</button></form></details>"#, c=e(csrf), dn=e(&u.dn))
 }
 
 /// Carte « Renommer » : prénom, nom, nom affiché ; identifiant et e-mail en option.
@@ -586,7 +602,7 @@ fn profile_cards(p:&ad_core::models::UserProfile, password_never_expires:bool) -
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn user_detail_full(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str, profile:Option<&ad_core::models::UserProfile>, licenses:Option<&LicenseView>) -> String {
+pub fn user_detail_full(csrf:&str, u:&User, plan:&[String], can_write:bool, can_delete:bool, favorite:bool, ous:&[OrganizationalUnit], base_dn:&str, profile:Option<&ad_core::models::UserProfile>, licenses:Option<&LicenseView>, all_groups:&[Group]) -> String {
     let steps: String = plan.iter().map(|s| format!("<li>{}</li>", e(s))).collect();
     let toggle = if u.enabled {
         format!(r#"<div class="card"><h2>Désactiver le compte</h2><p class="hint">La personne ne peut plus se connecter ; rien n'est supprimé et le compte se réactive à tout moment.</p><form method="post" action="/users/disable">
@@ -657,7 +673,7 @@ pub fn user_detail_full(csrf:&str, u:&User, plan:&[String], can_write:bool, can_
         last=e(&u.last_logon.as_deref().map(fmt_date).unwrap_or_else(|| "jamais".into())),
         grp=group_tags(&u.groups, usize::MAX),
         actions=actions, fav=favorite_button(csrf, &u.dn, "user", &u.display_name, favorite), dnu=urlencode(&u.dn), prof=format!("{}{}{}", profile.map(|p| profile_cards(p, u.password_never_expires)).unwrap_or_default(),
-            if can_write { rename_card(csrf, u, profile) } else { String::new() }, licenses.map(|l| license_card(csrf, &u.dn, l)).unwrap_or_default()));
+            if can_write { format!("{}{}", groups_card(csrf, u, all_groups), rename_card(csrf, u, profile)) } else { String::new() }, licenses.map(|l| license_card(csrf, &u.dn, l)).unwrap_or_default()));
     layout_at("/users", "Fiche utilisateur", csrf, &body)
 }
 
@@ -2281,6 +2297,51 @@ pub fn domain_shares_page(csrf:&str, shares:&[ad_core::models::Share]) -> String
     layout_at("/partages", "Partages du domaine", csrf, &format!(r#"<div class="card"><p class="muted">Partages publiés dans l'annuaire (lecture seule), distincts des partages exposés par l'hôte.</p>
 <p><a href="/partages">Voir les partages de l'hôte</a></p>
 <div class="table-wrap"><table><thead><tr><th scope="col">Partage</th><th scope="col">Chemin UNC</th><th scope="col">Hôte / description</th></tr></thead><tbody>{rows}</tbody></table></div>{empty}</div>"#, rows=rows, empty=empty))
+}
+
+/// Erreurs de synchronisation AD → Microsoft 365, avec correction directe.
+pub fn sync_errors_page(csrf:&str, errors:&Result<Vec<ad_core::m365::SyncError>, String>, owners:&[Option<(String, String)>],
+                        runs:&Result<Vec<crate::adsync::SyncRun>, String>, can_fix:bool) -> String {
+    use ad_core::m365::FixKind;
+    let runs_card = match runs {
+        Ok(v) if !v.is_empty() => {
+            let bad = v.iter().filter(|r| !r.ok()).count();
+            let rows: String = v.iter().map(|r| format!("<tr><td data-label=\"Début\">{}</td><td data-label=\"Étape\">{}<div class=\"sub\">{}</div></td><td data-label=\"Résultat\"><span class=\"badge {}\">{}</span></td></tr>",
+                e(&r.start.replace('T', " ")), e(&r.profile), e(&r.connector), if r.ok() { "ok" } else { "warn" }, e(&r.label()))).collect();
+            format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Dernières exécutions d'Entra Connect</h2><span class="muted">{bad} en erreur</span></div><div class="table-wrap"><table><thead><tr><th scope="col">Début</th><th scope="col">Étape</th><th scope="col">Résultat</th></tr></thead><tbody>{rows}</tbody></table></div>
+<p class="hint">Le détail objet par objet d'une erreur d'export se lit dans « Synchronization Service Manager » sur ce serveur ; les conflits d'attributs apparaissent ci-dessous.</p></div>"#)
+        }
+        Ok(_) => String::new(),
+        Err(_) => "<div class=\"card\"><p class=\"muted\">Historique d'Entra Connect non lisible ici (Entra Connect est installé sur un autre serveur, ou le compte du service n'a pas les droits ADSync).</p></div>".to_string(),
+    };
+    let errors_card = match errors {
+        Err(m) => format!("<div class=\"card\"><p class=\"alert\">{}</p></div>", e(m)),
+        Ok(list) if list.is_empty() => "<div class=\"card\"><h2>Conflits signalés par Microsoft 365</h2><div class=\"empty-state\"><p>✅ Aucune erreur de synchronisation sur les comptes.</p></div></div>".to_string(),
+        Ok(list) => {
+            let rows: String = list.iter().enumerate().map(|(i, x)| {
+                let (why, fix) = x.explain();
+                let owner = owners.get(i).cloned().flatten().map(|(n, u)| format!("<div class=\"sub\">déjà utilisée par <strong>{}</strong> ({})</div>", e(&n), e(&u))).unwrap_or_default();
+                let action = match (can_fix, fix, x.sam.is_empty()) {
+                    (true, Some(k), false) => {
+                        let (kind, label, ph, ty) = match k { FixKind::Mail => ("mail", "Nouvelle adresse e-mail", "prenom.nom2@domaine.fr", "email"), FixKind::Upn => ("upn", "Nouvel identifiant (UPN)", "prenom.nom2@domaine.fr", "text") };
+                        format!(r#"<form method="post" action="/m365/sync-errors/fix"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="sam" value="{sam}"><input type="hidden" name="kind" value="{kind}"><label>{label}<input name="value" type="{ty}" required maxlength="254" placeholder="{ph}"></label><button>Corriger et synchroniser</button></form>"#,
+                            c=e(csrf), sam=e(&x.sam))
+                    }
+                    _ => String::new(),
+                };
+                let fiche = if x.sam.is_empty() { String::new() } else { format!("<a href=\"/search?q={}\">Fiche AD</a>", urlencode(&x.sam)) };
+                format!(r#"<tr><td data-label="Compte"><strong>{n}</strong><div class="sub">{upn}{sam}</div>{fiche}</td><td data-label="Problème">{why}<div class="sub">{prop} · {when}</div></td><td data-label="Valeur en conflit"><code>{val}</code>{owner}</td><td data-label="Correction">{action}</td></tr>"#,
+                    n=e(&x.display_name), upn=e(&x.upn), sam=if x.sam.is_empty() { String::new() } else { format!(" · AD : {}", e(&x.sam)) },
+                    why=e(why), prop=e(&x.property), when=e(&fmt_when(Some(&x.occurred))), val=e(&x.value), owner=owner, action=action, fiche=fiche)
+            }).collect();
+            format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Conflits signalés par Microsoft 365</h2><span class="muted">{n} erreur(s)</span></div><div class="table-wrap"><table><thead><tr><th scope="col">Compte</th><th scope="col">Problème</th><th scope="col">Valeur en conflit</th><th scope="col">Correction</th></tr></thead><tbody>{rows}</tbody></table></div>
+<p class="hint">La correction modifie le compte dans l'AD (source de la synchronisation), puis relance une synchronisation. Si l'adresse figure aussi dans l'attribut « proxyAddresses » du compte, corrigez-la aussi depuis « Utilisateurs et ordinateurs AD ».</p></div>"#, n=list.len())
+        }
+    };
+    layout_at("/m365", "Erreurs de synchronisation", csrf, &format!(r#"{intro}{errors_card}{runs_card}
+<form method="post" action="/m365/sync" class="inline"><input type="hidden" name="csrf_token" value="{c}"><input type="hidden" name="cycle" value="delta"><button class="btn secondary">Synchroniser maintenant</button></form>
+<p class="muted"><a href="/m365">← Retour à Microsoft 365</a></p>"#,
+        intro=intro("Les comptes que la synchronisation AD → Microsoft 365 n'arrive pas à envoyer correctement, et comment les corriger."), c=e(csrf)))
 }
 
 /// Partages du domaine : par serveur (si analysés) puis publiés dans l'annuaire.
