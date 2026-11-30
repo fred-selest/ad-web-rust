@@ -156,6 +156,16 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 4. Publications GitHub : une seule compilation Windows avec cache partagé avec la CI, tests Linux en parallèle
    (environ 10 min → quelques minutes avec cache).
 
+## v1.28.0 — SYSVOL automatique, départ avec licences, groupes d'un collègue
+
+1. SYSVOL du contrôleur détecté automatiquement (registre Netlogon, puis `%SystemRoot%\SYSVOL\domain` et
+   `…\sysvol\<domaine>`) : plus de réglage à faire ; `AD_SYSVOL_ROOT` ne sert qu'à forcer un chemin. `/diagnostic`
+   indique le chemin détecté.
+2. Départ d'un collaborateur : option (cochée par défaut) « Libérer ses licences Microsoft 365 », retirées en une
+   fois après les étapes AD, inscrites au rapport de départ et journalisées (non rétablies par l'annulation).
+3. Mêmes groupes qu'un collègue : sur la fiche (« Copier ses groupes ») et à la création d'un compte ; les groupes
+   d'administration sont ignorés pour un Opérateur et signalés dans le journal.
+
 ## v1.27.0 — licences, synchronisation, stratégie de mot de passe, groupes, partages, API
 
 1. Stratégie de mot de passe modifiable (Admin) : « Default Domain Policy » sauvegardée puis modifiée (`GptTmpl.inf`

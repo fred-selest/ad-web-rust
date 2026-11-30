@@ -70,7 +70,7 @@ curl -s -o /dev/null -w "%{http_code}" https://SERVEUR:5443/users/disable \
 
 | Route | Rôle minimal | Description | Paramètres |
 |---|---|---|---|
-| `POST /users/create` | Opérateur | Crée un compte (licence Microsoft 365 en option) | given_name, surname, password, sam, display_name, email, target_ou, upn_suffix, template, license (sku_id) |
+| `POST /users/create` | Opérateur | Crée un compte (licence Microsoft 365 et groupes d'un collègue en option) | given_name, surname, password, sam, display_name, email, target_ou, upn_suffix, template, license (sku_id), copy_from |
 | `POST /users/edit` | Opérateur | Modifie nom affiché, prénom, nom, e-mail | dn, display_name, given_name, surname, email |
 | `POST /users/rename` | Opérateur | Renomme un compte (CN, et en option identifiant et e-mail) | dn, given_name, surname, display_name, change_login=1, sam, email |
 | `POST /users/reset` | Opérateur | Réinitialise le mot de passe | dn, password, confirm, must_change=1 |
@@ -78,8 +78,9 @@ curl -s -o /dev/null -w "%{http_code}" https://SERVEUR:5443/users/disable \
 | `POST /users/enable` | Opérateur | Réactive un compte | dn |
 | `POST /users/move` | Opérateur | Déplace un compte | dn, target_ou |
 | `POST /users/groups` | Opérateur | Ajoute un compte à un ou plusieurs groupes | dn, group (répétable) |
+| `POST /users/groups/copy` | Opérateur | Donne au compte les groupes d'un collègue | dn, from (identifiant du collègue) |
 | `POST /users/license` | Opérateur | Ajoute ou retire une licence Microsoft 365 | dn, action=add|remove, sku, confirm=1 (retrait) |
-| `POST /users/offboard` | Opérateur | Départ d'un collaborateur | dn, target_ou |
+| `POST /users/offboard` | Opérateur | Départ d'un collaborateur (licences Microsoft 365 libérées en option) | dn, target_ou, remove_licenses=1 |
 | `POST /verrouilles/unlock` | Opérateur | Déverrouille un compte | dn |
 | `POST /groups/add` | Opérateur | Ajoute un membre à un groupe | dn (groupe), member |
 | `POST /groups/remove` | Opérateur | Retire un membre d'un groupe | dn (groupe), member |

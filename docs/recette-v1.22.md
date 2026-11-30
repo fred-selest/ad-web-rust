@@ -85,8 +85,8 @@ Ouvrir `/domains`.
 
 ### 4b. Sauvegarde des GPO
 
-Prérequis recommandé : ajouter `AD_SYSVOL_ROOT=C:\Windows\SYSVOL\domain` dans `WinSW.xml`, puis redémarrer le
-service. Sans ce réglage, la sauvegarde lit le chemin réseau `\\selest.local\SysVol\…`.
+Aucun réglage : depuis la v1.28.0, AD Web trouve seul le dossier SYSVOL du contrôleur de domaine (`/diagnostic`
+affiche « SYSVOL … (détecté) »). `AD_SYSVOL_ROOT` ne sert plus qu'à forcer un autre chemin.
 
 | # | Point | Comparer avec | Résultat |
 |---|---|---|---|
