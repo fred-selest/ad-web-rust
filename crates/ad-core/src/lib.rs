@@ -36,6 +36,7 @@ pub mod security_audit;
 pub mod gpo_rsop;
 pub mod gpo_backup;
 pub mod password_strength;
+pub mod role_map;
 
 use thiserror::Error;
 

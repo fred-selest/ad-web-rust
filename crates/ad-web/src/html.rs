@@ -60,7 +60,7 @@ const NAV_GROUPS: &[(&str, &[(&str, &str, &str, u8)])] = &[
         ("/audit", "Journal d'audit", "📒", 2), ("/rapports", "Exports", "📤", 2),
     ]),
     ("Administration", &[
-        ("/domains", "Domaines", "🌐", 0), ("/diagnostic", "Diagnostic", "🩺", 2), ("/logs", "Journal du service", "🧾", 2), ("/update", "Mise à jour", "⬆️", 2),
+        ("/domains", "Domaines", "🌐", 0), ("/diagnostic", "Diagnostic", "🩺", 2), ("/logs", "Journal du service", "🧾", 2), ("/settings/roles", "Rôles et droits", "🎚️", 2), ("/update", "Mise à jour", "⬆️", 2),
         ("/setup/https", "Configuration HTTPS", "🔏", 2), ("/certificats", "Certificats", "📜", 2),
         ("/sites", "Sites locaux", "🔀", 2),
     ]),
@@ -694,6 +694,27 @@ pub fn password_tools_page(csrf:&str, generated:&[String], len:usize, result:Opt
 <p class="hint">{policy_txt} Le mot de passe testé n'est ni enregistré, ni journalisé, ni réaffiché.</p></div></div>{verdict}"#,
         intro=intro("Créez un mot de passe solide à communiquer à un utilisateur, ou vérifiez qu'un mot de passe respecte la stratégie du domaine."),
         lens=lens, gen=if list.is_empty() { String::new() } else { format!("<ol>{list}</ol>") }, c=e(csrf), policy_txt=policy_txt, verdict=verdict))
+}
+
+/// Rôles : groupes AD ajoutés aux rôles Opérateur et Admin, et matrice des droits par rôle.
+pub fn roles_page(csrf:&str, map:&ad_core::role_map::RoleMap, error:Option<&str>) -> String {
+    use ad_core::models::{Permission, Role};
+    let yes = "<span class=\"badge ok\">oui</span>"; let no = "<span class=\"badge off\">non</span>";
+    let rows: String = Permission::ALL.iter().map(|p| format!(
+        "<tr><td data-label=\"Droit\">{}</td><td data-label=\"Lecture seule\">{}</td><td data-label=\"Opérateur\">{}</td><td data-label=\"Admin\">{}</td></tr>",
+        e(p.label()), if Role::ReadOnly.allows(*p) { yes } else { no }, if Role::Operator.allows(*p) { yes } else { no }, if Role::Admin.allows(*p) { yes } else { no })).collect();
+    let err = error.map(|m| format!("<p class=\"alert\" role=\"alert\">Réglage enregistré illisible ({}) : seuls les groupes intégrés donnent des droits. Enregistrer remplace le fichier.</p>", e(m))).unwrap_or_default();
+    layout_at("/settings/roles", "Rôles et droits", csrf, &format!(r#"{intro}{err}
+<form method="post" action="/settings/roles" class="card"><input type="hidden" name="csrf_token" value="{c}"><h2>Groupes qui donnent un rôle</h2>
+<div class="form-grid"><label>Rôle Opérateur<textarea name="operator" rows="6" placeholder="Un groupe par ligne, ex. :&#10;Support informatique">{op}</textarea><span class="hint">Gestion courante des comptes : création, mot de passe, déverrouillage, départ.</span></label>
+<label>Rôle Admin<textarea name="admin" rows="6" placeholder="Un groupe par ligne">{ad}</textarea><span class="hint">Tous les droits, y compris suppressions, GPO, LAPS, BitLocker et mise à jour.</span></label></div>
+<p class="hint">Nom exact du groupe (CN), un par ligne, {max} au plus par rôle. L'appartenance doit être <strong>directe</strong> (les groupes imbriqués ne sont pas suivis). S'applique aux connexions suivantes : une session déjà ouverte garde son rôle jusqu'à la déconnexion.</p>
+<button>Enregistrer</button></form>
+<div class="card"><h2>Groupes intégrés (toujours actifs)</h2><p><strong>Admin</strong> : Admins du domaine / Domain Admins, Administrateurs de l'entreprise / Enterprise Admins, Administrateurs du schéma / Schema Admins, Administrateurs / Administrators.<br><strong>Opérateur</strong> : Server Operators / Operateurs serveur, IT Support, Helpdesk.<br>Tout autre compte : <strong>lecture seule</strong>.</p>
+<p class="muted">Les groupes ajoutés ici ne retirent jamais de droit : le rôle retenu est le plus élevé.</p></div>
+<div class="card"><h2>Ce que permet chaque rôle</h2><div class="table-wrap"><table><thead><tr><th scope="col">Droit</th><th scope="col">Lecture seule</th><th scope="col">Opérateur</th><th scope="col">Admin</th></tr></thead><tbody>{rows}</tbody></table></div></div>"#,
+        intro=intro("Choisissez quels groupes Active Directory donnent accès aux actions d'AD Web, sans mettre vos techniciens dans « Admins du domaine »."),
+        err=err, c=e(csrf), op=e(&map.operator.join("\n")), ad=e(&map.admin.join("\n")), max=ad_core::role_map::MAX_GROUPS, rows=rows))
 }
 
 /// Carte de suppression (Admin) : confirmation explicite par case à cocher, sans JavaScript.

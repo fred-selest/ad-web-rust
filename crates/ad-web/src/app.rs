@@ -640,6 +640,7 @@ fn success_message(event: &str) -> Option<&'static str> {
         "gpo_backup" => "Sauvegarde de la stratégie enregistrée.",
         "gpo_backup_delete" => "Sauvegarde supprimée.",
         "gpo_backup_all" => "Toutes les stratégies ont été sauvegardées.",
+        "roles_save" => "Groupes des rôles enregistrés : ils s'appliquent aux prochaines connexions.",
         "history_revert" => "Changement annulé.",
         "restore_deleted" => "Objet restauré depuis la corbeille.",
         "laps_configure" => "Configuration LAPS appliquée.",
@@ -946,6 +947,7 @@ pub fn router(state: AppState) -> Router {
         .route("/update", get(update_page))
         .route("/diagnostic", get(diagnostic_page))
         .route("/logs", get(logs_page))
+        .route("/settings/roles", get(roles_page).post(roles_save))
         .route("/tools/password", get(password_tools).post(password_check))
         .route("/security/fix", post(security_fix))
         .route("/theme", post(theme_set))
@@ -1078,7 +1080,7 @@ async fn login_post_inner(st: &AppState, peer: SocketAddr, headers: &header::Hea
     let password = f.password.clone();
     let dir = st.directory.clone();
     let ctx = match run_blocking(move || dir.authenticate(&target.server, target.port, target.ssl, target.starttls, &target.base_dn, &username, &password)).await {
-        Ok(ctx) => ctx,
+        Ok(ctx) => apply_role_map(&st, ctx),
         Err(e) => {
             st.login_guard.record_failure(&ip, &f.username);
             audit_net(&st, "login_failed", &f.username, "", "authentification refusée", Some(&ip), Some(false));
@@ -1782,7 +1784,7 @@ async fn domain_connect(State(st): State<AppState>, headers: header::HeaderMap,
     let user=f.username.clone(); let pwd=f.password.clone();
     let dir=st.directory.clone();
     let ctx = match run_blocking(move || dir.authenticate(&target.server,target.port,target.ssl,target.starttls,&target.base_dn,&user,&pwd)).await {
-        Ok(c)=>c,
+        Ok(c)=>apply_role_map(&st, c),
         Err(e)=>{
             st.login_guard.record_failure(&ip,&f.username);
             audit_net(&st,"login_failed",&f.username,&base_for_log,"authentification refusée (ajout de domaine)",Some(&ip),Some(false));
@@ -4336,6 +4338,47 @@ async fn password_check(State(st): State<AppState>, headers: header::HeaderMap, 
     html(StatusCode::OK, h::password_tools_page(&session.csrf, &[], 16, Some(&a), policy.as_ref()))
 }
 
+/// Rôle effectif à la connexion : groupes intégrés + groupes configurés dans `/settings/roles`.
+/// Un fichier de réglage illisible n'ajoute aucun droit (journalisé en avertissement).
+fn apply_role_map(st: &AppState, mut ctx: ad_core::models::AuthContext) -> ad_core::models::AuthContext {
+    match ad_core::role_map::RoleMap::load(&st.config.data_dir) {
+        Ok(m) => ctx.role = m.effective(ctx.role, &ctx.groups),
+        Err(e) => tracing::warn!(error = %e, "réglage des rôles illisible : rôles intégrés seulement"),
+    }
+    ctx
+}
+
+#[derive(Deserialize)]
+pub struct RolesForm {
+    #[serde(default)] pub csrf_token: String,
+    #[serde(default)] pub operator: String,
+    #[serde(default)] pub admin: String,
+}
+
+async fn roles_page(State(st): State<AppState>, headers: header::HeaderMap) -> Response {
+    let session = match current_session(&st, &headers) { Ok(s) => s, Err(r) => return r };
+    if let Err(r) = require_perm(&st, &session, Permission::ManageUpdates) { return r; }
+    let (map, error) = match ad_core::role_map::RoleMap::load(&st.config.data_dir) {
+        Ok(m) => (m, None), Err(e) => (Default::default(), Some(e.to_string())) };
+    html(StatusCode::OK, h::roles_page(&session.csrf, &map, error.as_deref()))
+}
+
+/// Enregistre les groupes des rôles (Admin, journalisé avec l'avant/après).
+async fn roles_save(State(st): State<AppState>, headers: header::HeaderMap, Form(f): Form<RolesForm>) -> Response {
+    let w = match write_prelude(&st, &headers, &f.csrf_token, "roles_save") { Ok(w) => w, Err(r) => return r };
+    if let Err(r) = require_write_perm(&st, &w, "roles_save", Permission::ManageUpdates) { return r; }
+    let new = match (ad_core::role_map::RoleMap::parse_list(&f.operator), ad_core::role_map::RoleMap::parse_list(&f.admin)) {
+        (Ok(operator), Ok(admin)) => ad_core::role_map::RoleMap { operator, admin },
+        (Err(e), _) | (_, Err(e)) => return page(StatusCode::BAD_REQUEST, &w.session.csrf, "Refusé", &e.to_string()),
+    };
+    let old = ad_core::role_map::RoleMap::load(&st.config.data_dir).unwrap_or_default();
+    let detail = format!("opérateur [{}] -> [{}] ; admin [{}] -> [{}]", old.operator.join(", "), new.operator.join(", "), old.admin.join(", "), new.admin.join(", "));
+    let data_dir = st.config.data_dir.clone();
+    match audited(&st, &w, "roles_save", &detail, move || new.save(&data_dir)).await {
+        Ok(()) => redirect("/settings/roles"), Err(r) => r,
+    }
+}
+
 #[derive(Deserialize)]
 pub struct LogsQuery { #[serde(default)] pub level: String }
 
@@ -5038,6 +5081,49 @@ mod tests {
             assert!(!body.contains(f), "{f} encore présent");
         }
         assert!(!body.contains("value=\"admin\""), "identifiant pré-rempli");
+    }
+
+    #[tokio::test]
+    async fn role_groups_are_admin_only_audited_and_raise_role_at_next_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path(), "");
+        let app = router(st.clone());
+        let operator = session_cookie(&st, Role::Operator);
+        let admin = session_cookie(&st, Role::Admin);
+        assert_eq!(get_body(&app, "/settings/roles", &operator).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, &st, "/settings/roles", &operator, &[("operator", "Utilisateurs du Domaine")], None).await.status(), StatusCode::FORBIDDEN);
+        let (code, body) = get_body(&app, "/settings/roles", &admin).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("Ce que permet chaque rôle") && body.contains("Clés BitLocker"));
+        assert_eq!(post(&app, &st, "/settings/roles", &admin, &[("operator", "a*b")], None).await.status(), StatusCode::BAD_REQUEST);
+        // Avant : un compte ordinaire est en lecture seule.
+        let login = || {
+            let token = login_csrf(&st.config.secret_key, NONCE);
+            let body = format!("csrf_token={}&username=utilisateur&password=mdp", h::urlencode(&token));
+            let mut req = HttpRequest::builder().method("POST").uri("/login")
+                .header(header::COOKIE, format!("adweb_login={NONCE}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(Body::from(body)).unwrap();
+            req.extensions_mut().insert(ConnectInfo(PEER.parse::<SocketAddr>().unwrap()));
+            req
+        };
+        let role_after_login = |resp: &Response| {
+            let set = resp.headers().get_all(header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok())
+                .find(|v| v.starts_with("adweb_session=")).unwrap().to_string();
+            let id = set.trim_start_matches("adweb_session=").split(';').next().unwrap().to_string();
+            st.sessions.get(&id).unwrap().active_context().unwrap().role
+        };
+        let before = app.clone().oneshot(login()).await.unwrap();
+        assert_eq!(role_after_login(&before), Role::ReadOnly);
+        assert_eq!(post(&app, &st, "/settings/roles", &admin, &[("operator", "Utilisateurs du Domaine\nSupport"), ("admin", "")], None).await.status(), StatusCode::SEE_OTHER);
+        let after = app.clone().oneshot(login()).await.unwrap();
+        assert_eq!(role_after_login(&after), Role::Operator, "groupe ajouté au rôle Opérateur");
+        let log = std::fs::read_to_string(st.audit.path()).unwrap();
+        assert!(log.contains("roles_save_ok") && log.contains("Utilisateurs du Domaine") && log.contains("roles_save_denied_role"));
+        // Fichier illisible : aucun droit ajouté, page en avertissement.
+        std::fs::write(dir.path().join("roles.json"), "{").unwrap();
+        let broken = app.clone().oneshot(login()).await.unwrap();
+        assert_eq!(role_after_login(&broken), Role::ReadOnly);
+        assert!(get_body(&app, "/settings/roles", &admin).await.1.contains("Réglage enregistré illisible"));
     }
 
     #[tokio::test]
