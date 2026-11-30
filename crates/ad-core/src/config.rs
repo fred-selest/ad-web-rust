@@ -66,6 +66,9 @@ pub struct Config {
     pub update_token: String,
     /// Vérification périodique des releases, en heures (`AD_UPDATE_CHECK_HOURS`, défaut 6 ; 0 = désactivée).
     pub update_check_hours: u64,
+    /// Racine SYSVOL locale du domaine (`AD_SYSVOL_ROOT`, ex. `C:\Windows\SYSVOL\domain` sur le contrôleur) pour la
+    /// sauvegarde des GPO ; absente = chemin UNC `gPCFileSysPath` de chaque GPO.
+    pub sysvol_root: Option<PathBuf>,
     /// Codes de secours (hachages SHA-256, AD_MFA_RECOVERY_CODES, séparés par des virgules).
     pub mfa_recovery_codes: Vec<String>,
 }
@@ -206,6 +209,7 @@ impl Config {
             // TLS exigé par défaut hors mock ; seul le mock tolère le LDAP en clair sans réglage explicite.
             require_tls: flag("AD_REQUIRE_TLS", !mock),
             ldap_ca_file: env::var("AD_LDAP_CA_FILE").ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from),
+            sysvol_root: env::var("AD_SYSVOL_ROOT").ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from),
             tls_bind_addr: env::var("AD_TLS_BIND_ADDR").ok().filter(|v| !v.trim().is_empty()),
             tls_cert_file: env::var("AD_TLS_CERT_FILE").ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from),
             tls_key_file: env::var("AD_TLS_KEY_FILE").ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from),
@@ -257,6 +261,7 @@ mod tests {
             alert_interval: Duration::ZERO, alert_expiry_days: 14,
             mfa_required: false, mfa_enrollment: true, mfa_recovery_codes: vec![], history_auto_daily: false,
             update_repo: "o/r".into(), update_pubkey: String::new(), update_token: String::new(), update_check_hours: 0,
+            sysvol_root: None,
         }
     }
 

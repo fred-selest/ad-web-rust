@@ -154,6 +154,15 @@ pub trait Directory: Send + Sync {
     /// Remplace `gPLink` **seulement s'il vaut encore `expected`** (suppression de l'ancienne valeur + ajout de
     /// la nouvelle dans la même opération LDAP) : une modification concurrente (GPMC) fait échouer l'écriture.
     fn update_gplink(&self, _ctx: &AuthContext, _dn: &str, _expected: &str, _new: &str) -> Result<()> { Err(unsupported("liens de GPO")) }
+    /// Liens de GPO de la chaîne domaine → OU parentes d'un objet (et de l'objet lui-même s'il est une OU),
+    /// pour le calcul des stratégies résultantes (`gpo_rsop::resultant`).
+    fn gpo_chain(&self, ctx: &AuthContext, dn: &str) -> Result<Vec<crate::gpo_rsop::ContainerLinks>> {
+        let chain = crate::gpo_rsop::ancestors(dn, &ctx.base_dn).ok_or_else(|| AdError::Directory("objet hors du domaine actif".into()))?;
+        chain.into_iter().map(|c| {
+            let (gplink, block) = self.gp_container(ctx, &c)?;
+            Ok(crate::gpo_rsop::ContainerLinks { dn: c, gplink, block })
+        }).collect()
+    }
     /// État d'une GPO (`flags` 0 à 3).
     fn set_gpo_flags(&self, _ctx: &AuthContext, _guid: &str, _flags: i32) -> Result<()> { Err(unsupported("état des GPO")) }
 }
