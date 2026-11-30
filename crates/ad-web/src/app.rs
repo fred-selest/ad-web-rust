@@ -5700,7 +5700,7 @@ mod tests {
         for c in [&reader, &operator] { assert_ne!(get_body(&app, "/sites", c).await.0, StatusCode::OK); }
         let (code, body) = get_body(&app, "/sites", &admin).await;
         assert!(code == StatusCode::OK && body.contains("Publier un service") && body.contains("Aucun site publié"));
-        let form = [("name", "OS.selest.local"), ("upstream", "http://192.168.10.7:8770/"), ("dns", "1"), ("ip", "192.168.10.252")];
+        let form = [("name", "OS.selest.local"), ("upstream", "http://192.0.2.7:8770/"), ("dns", "1"), ("ip", "192.0.2.252")];
         let r = post(&app, &st, "/sites/add", &operator, &form, None).await;
         assert_ne!(r.status(), StatusCode::SEE_OTHER);
         assert!(crate::sites::load(&st.config.data_dir).is_empty());
@@ -5714,18 +5714,18 @@ mod tests {
         let saved = crate::sites::load(&st.config.data_dir);
         assert_eq!(saved.len(), 1);
         assert_eq!((saved[0].name.as_str(), saved[0].upstream.as_str(), saved[0].dns_ip.as_str(), saved[0].ca.as_str()),
-            ("os.selest.local", "http://192.168.10.7:8770/", "192.168.10.252", "dc-demo.selest.local\\SELEST-DEMO-CA"));
+            ("os.selest.local", "http://192.0.2.7:8770/", "192.0.2.252", "dc-demo.selest.local\\SELEST-DEMO-CA"));
         assert!(!saved[0].error.is_empty());
-        assert_eq!(mock.dns_a("os.selest.local"), vec![std::net::Ipv4Addr::new(192, 168, 10, 252)]);
+        assert_eq!(mock.dns_a("os.selest.local"), vec![std::net::Ipv4Addr::new(192, 0, 2, 252)]);
         assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_add")));
         let (_, body) = get_body(&app, "/sites", &admin).await;
         assert!(body.contains("os.selest.local") && body.contains("non obtenu") && body.contains("Obtenir le certificat") && body.contains("créé par AD Web"));
         // Doublon refusé ; nom déjà utilisé dans le DNS : rien n'est écrasé.
         assert_eq!(post(&app, &st, "/sites/add", &admin, &form, None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(crate::sites::load(&st.config.data_dir).len(), 1);
-        let clash = [("name", "intranet.selest.local"), ("upstream", "http://10.0.0.5/"), ("dns", "1"), ("ip", "192.168.10.252")];
+        let clash = [("name", "intranet.selest.local"), ("upstream", "http://10.0.0.5/"), ("dns", "1"), ("ip", "192.0.2.252")];
         assert_eq!(post(&app, &st, "/sites/add", &admin, &clash, None).await.status(), StatusCode::SEE_OTHER);
-        assert_eq!(mock.dns_a("intranet.selest.local"), vec![std::net::Ipv4Addr::new(192, 168, 10, 20)]);
+        assert_eq!(mock.dns_a("intranet.selest.local"), vec![std::net::Ipv4Addr::new(192, 0, 2, 20)]);
         assert!(crate::sites::load(&st.config.data_dir).iter().any(|s| s.name == "intranet.selest.local" && s.dns_ip.is_empty()));
         assert_eq!(post(&app, &st, "/sites/renew", &admin, &[("name", "os.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
         // Retrait : site, fichiers et enregistrement DNS créé par AD Web.
@@ -5733,7 +5733,7 @@ mod tests {
         assert!(mock.dns_a("os.selest.local").is_empty());
         assert_eq!(crate::sites::load(&st.config.data_dir).len(), 1);
         assert_eq!(post(&app, &st, "/sites/remove", &admin, &[("name", "intranet.selest.local")], None).await.status(), StatusCode::SEE_OTHER);
-        assert_eq!(mock.dns_a("intranet.selest.local"), vec![std::net::Ipv4Addr::new(192, 168, 10, 20)]);
+        assert_eq!(mock.dns_a("intranet.selest.local"), vec![std::net::Ipv4Addr::new(192, 0, 2, 20)]);
     }
 
     #[tokio::test]
@@ -5742,7 +5742,7 @@ mod tests {
         let (st, mock) = build_state(dir.path(), "", 1000, 1000);
         let app = router(st.clone());
         let (operator, admin) = (session_cookie(&st, Role::Operator), session_cookie(&st, Role::Admin));
-        let site = crate::sites::Site { name: "os.selest.local".into(), upstream: "http://192.168.10.7:8770/".into(),
+        let site = crate::sites::Site { name: "os.selest.local".into(), upstream: "http://192.0.2.7:8770/".into(),
             ca: "dc-demo.selest.local\\SELEST-DEMO-CA".into(),
             error: "le compte du service n'a pas le droit « Inscrire » sur ce modèle de certificat (code 0x80094012)".into(), ..Default::default() };
         crate::sites::save(&st.config.data_dir, &[site]).unwrap();
@@ -5775,7 +5775,7 @@ mod tests {
         assert!(body.contains("/sites/edit") && body.contains("aucune requête depuis le démarrage") && body.contains("joignable"), "{body}");
         assert_ne!(post(&app, &st, "/sites/edit", &operator, &[("name", "os.selest.local"), ("upstream", "http://10.0.0.9:81/")], None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(post(&app, &st, "/sites/edit", &admin, &[("name", "os.selest.local"), ("upstream", "ftp://x/")], None).await.status(), StatusCode::SEE_OTHER);
-        assert_eq!(crate::sites::load(&st.config.data_dir)[0].upstream, "http://192.168.10.7:8770/");
+        assert_eq!(crate::sites::load(&st.config.data_dir)[0].upstream, "http://192.0.2.7:8770/");
         assert_eq!(post(&app, &st, "/sites/edit", &admin, &[("name", "os.selest.local"), ("upstream", "127.0.0.1:9/app")], None).await.status(), StatusCode::SEE_OTHER);
         assert_eq!(crate::sites::load(&st.config.data_dir)[0].upstream, "http://127.0.0.1:9/app/");
         assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("sites_edit")));
@@ -5796,7 +5796,7 @@ mod tests {
         let (operator, admin) = (session_cookie(&st, Role::Operator), session_cookie(&st, Role::Admin));
         let (code, js) = get_body(&app, "/static/naming.js", "").await;
         assert!(code == StatusCode::OK && js.contains("data-naming"));
-        // Règle par défaut : fdupont, « Prénom Nom », domaine de l'annuaire.
+        // Règle par défaut : mdupont, « Prénom Nom », domaine de l'annuaire.
         let (_, users) = get_body(&app, "/users", &operator).await;
         assert!(users.contains(r#"data-login="initial_surname""#) && users.contains("/static/naming.js") && users.contains("@selest-demo.fr"));
         // Un opérateur voit la règle sans pouvoir la changer.
@@ -5817,9 +5817,9 @@ mod tests {
         assert_eq!((u.sam_account_name.as_str(), u.display_name.as_str()), ("elodie.legall", "Élodie LE GALL"));
         assert!(st.audit.tail(5).unwrap().iter().any(|l| l.to_string().contains("elodie.legall@selest-demo.fr")));
         // Valeurs saisies à la main conservées ; domaine inventé refusé.
-        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Fred"), ("surname", "Dupont"), ("sam", "fd"), ("display_name", "Fred D."), ("upn_suffix", "selest.local"), ("password", "Initial-Secret-123")], None).await;
+        let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Marc"), ("surname", "Dupont"), ("sam", "fd"), ("display_name", "Marc D."), ("upn_suffix", "selest.local"), ("password", "Initial-Secret-123")], None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
-        assert_eq!(user_of(&st, &operator, "CN=Fred D.,OU=Utilisateurs,DC=selest,DC=local").sam_account_name, "fd");
+        assert_eq!(user_of(&st, &operator, "CN=Marc D.,OU=Utilisateurs,DC=selest,DC=local").sam_account_name, "fd");
         let r = post(&app, &st, "/users/create", &operator, &[("given_name", "Eve"), ("surname", "Pirate"), ("upn_suffix", "pirate.com"), ("password", "Initial-Secret-123")], None).await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }

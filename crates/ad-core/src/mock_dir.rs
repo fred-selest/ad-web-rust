@@ -46,7 +46,7 @@ impl Default for MockDirectory {
     fn default() -> Self {
         Self {
             disconnected: Mutex::new(Vec::new()),
-            dns: Mutex::new(HashMap::from([("intranet.selest.local".to_string(), vec![std::net::Ipv4Addr::new(192, 168, 10, 20)])])),
+            dns: Mutex::new(HashMap::from([("intranet.selest.local".to_string(), vec![std::net::Ipv4Addr::new(192, 0, 2, 20)])])),
             enroll_grants: Mutex::new(Vec::new()),
             state: Mutex::new(State {
                 contexts: HashMap::new(),
@@ -86,21 +86,21 @@ impl MockDirectory {
             User {
                 dn: format!("CN=Jean Dupont,OU=Utilisateurs,{suffix}"),
                 sam_account_name: "jdupont".into(), display_name: "Jean Dupont".into(),
-                email: "jean.dupont@selest.info".into(), enabled: true, locked: false,
+                email: "jean.dupont@exemple.fr".into(), enabled: true, locked: false,
                 password_never_expires: false, last_logon: Some("2026-11-25T09:12:00Z".into()),
                 groups: vec!["Domain Admins".into(), "Direction".into()],
             },
             User {
                 dn: format!("CN=Marie Martin,OU=Utilisateurs,{suffix}"),
                 sam_account_name: "mmartin".into(), display_name: "Marie Martin".into(),
-                email: "marie.martin@selest.info".into(), enabled: false, locked: true,
+                email: "marie.martin@exemple.fr".into(), enabled: false, locked: true,
                 password_never_expires: false, last_logon: Some("2026-10-02T14:30:00Z".into()),
                 groups: vec!["Utilisateurs du Domaine".into()],
             },
             User {
                 dn: format!("CN=Service Sauvegarde,OU=Comptes de service,{suffix}"),
                 sam_account_name: "svc_backup".into(), display_name: "Service Sauvegarde".into(),
-                email: "backup@selest.info".into(), enabled: true, locked: false,
+                email: "backup@exemple.fr".into(), enabled: true, locked: false,
                 password_never_expires: true, last_logon: None,
                 groups: vec!["Backup Operators".into()],
             },

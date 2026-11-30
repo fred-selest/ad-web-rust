@@ -466,16 +466,16 @@ mod tests {
     #[test]
     fn graph_users_overview_and_upn_comparison() {
         let body = json!({"value": [
-            {"userPrincipalName":"Jean@selest.info","accountEnabled":false,"assignedLicenses":[{"skuId":"a"},{"skuId":"b"}]},
-            {"userPrincipalName":"marie@selest.info","accountEnabled":true,"assignedLicenses":[{"skuId":"a"}]},
+            {"userPrincipalName":"Jean@exemple.fr","accountEnabled":false,"assignedLicenses":[{"skuId":"a"},{"skuId":"b"}]},
+            {"userPrincipalName":"marie@exemple.fr","accountEnabled":true,"assignedLicenses":[{"skuId":"a"}]},
             {"userPrincipalName":"ext_x#EXT#@selest.onmicrosoft.com","accountEnabled":true,"assignedLicenses":[]}
         ]});
         let o = parse_graph_users(&body);
         assert_eq!((o.wasted, o.upns.len(), o.truncated), (2, 2, false));
         assert!(parse_graph_users(&json!({"value": [], "@odata.nextLink": "x"})).truncated);
-        let d = compare_upns(&["jean@selest.info".into(), "bob@selest.info".into()], &o.upns);
+        let d = compare_upns(&["jean@exemple.fr".into(), "bob@exemple.fr".into()], &o.upns);
         assert_eq!((d.common, d.only_ad.clone(), d.only_graph.clone()),
-            (1, vec!["bob@selest.info".to_string()], vec!["marie@selest.info".to_string()]));
+            (1, vec!["bob@exemple.fr".to_string()], vec!["marie@exemple.fr".to_string()]));
     }
 
     #[test]
@@ -502,12 +502,12 @@ mod tests {
     #[test]
     fn filters_licensed_users_out_of_shared_mailboxes() {
         let body = json!({"value": [
-            {"mail":"contact@selest.info","displayName":"Contact","assignedLicenses":[]},
-            {"mail":"jean@selest.info","displayName":"Jean","assignedLicenses":[{"skuId":"x"}]}
+            {"mail":"contact@exemple.fr","displayName":"Contact","assignedLicenses":[]},
+            {"mail":"jean@exemple.fr","displayName":"Jean","assignedLicenses":[{"skuId":"x"}]}
         ]});
         let boxes = parse_shared_mailboxes(&body);
         assert_eq!(boxes.len(), 1);
-        assert_eq!(boxes[0].address, "contact@selest.info");
+        assert_eq!(boxes[0].address, "contact@exemple.fr");
     }
 
     #[test]

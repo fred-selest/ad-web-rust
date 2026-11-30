@@ -1536,7 +1536,7 @@ fn naming_card(csrf: &str, n: &NamingView, can_edit: bool) -> String {
         format!("<p>{summary}</p><p class=\"hint\">Modifiable par un administrateur.</p>")
     } else {
         let lo: String = LoginPattern::ALL.iter().map(|p| format!("<option value=\"{}\"{}>{}</option>", p.code(),
-            if *p == r.login { " selected" } else { "" }, e(&format!("{} (Fred Dupont → {})", login_label(*p), p.example())))).collect();
+            if *p == r.login { " selected" } else { "" }, e(&format!("{} (Marc Dupont → {})", login_label(*p), p.example())))).collect();
         let dop: String = DisplayPattern::ALL.iter().map(|p| format!("<option value=\"{}\"{}>{}</option>", p.code(),
             if *p == r.display { " selected" } else { "" }, e(p.example()))).collect();
         format!(r#"<p>{summary}</p><form method="post" action="/naming/save"><input type="hidden" name="csrf_token" value="{c}">
@@ -2135,9 +2135,9 @@ pub fn sites_page(csrf: &str, v: &SitesView, can_edit: bool) -> String {
     let add = if can_edit { format!(r#"<div class="card"><div class="card-header"><h2 class="card-title">Publier un service</h2></div>
 <form method="post" action="/sites/add"><input type="hidden" name="csrf_token" value="{c}">
 <label>Nom du site<input name="name" required placeholder="os.{d}" autocomplete="off"></label>
-<label>Adresse interne<input name="upstream" required placeholder="http://192.168.10.7:8770/" autocomplete="off"></label>
+<label>Adresse interne<input name="upstream" required placeholder="http://192.0.2.7:8770/" autocomplete="off"></label>
 <label class="check"><input type="checkbox" name="dns" value="1" checked> Créer l'enregistrement DNS (zone de l'annuaire) vers ce serveur :</label>
-<label>Adresse IPv4 de ce serveur<input name="ip" value="{ip}" placeholder="192.168.10.252" autocomplete="off"></label>
+<label>Adresse IPv4 de ce serveur<input name="ip" value="{ip}" placeholder="192.0.2.252" autocomplete="off"></label>
 <button type="submit">Publier</button></form>
 <p class="hint">AD Web demande un certificat à l'autorité du domaine (modèle WebServer) : il est approuvé par les postes du domaine et renouvelé automatiquement 30 jours avant l'expiration. Le compte de ce serveur{acct} doit avoir le droit « Inscrire » sur ce modèle (bouton « Accorder le droit et réessayer » si besoin). Les requêtes reçues sur le port {p} pour ce nom sont relayées vers l'adresse interne (WebSocket compris) ; un service interne en HTTPS est contacté sans vérifier son certificat.</p></div>"#,
         d = e(&v.domain), ip = e(&v.default_ip), p = v.port,

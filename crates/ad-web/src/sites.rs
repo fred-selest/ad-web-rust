@@ -1,4 +1,4 @@
-//! Sites locaux : AD Web publie en HTTPS un service interne (`os.selest.local` → `http://192.168.10.7:8770/`).
+//! Sites locaux : AD Web publie en HTTPS un service interne (`os.selest.local` → `http://192.0.2.7:8770/`).
 //!
 //! - Liste dans `<data>/sites.json`, certificat et clé de chaque site dans `<data>/sites/<nom>/`.
 //! - Certificat demandé à l'autorité d'entreprise (modèle WebServer, `certreq`), renouvelé avant expiration.
@@ -566,15 +566,15 @@ mod tests {
 
     #[test]
     fn upstream_parsing_and_location_rewrite() {
-        let u = parse_upstream("http://192.168.10.7:8770/").unwrap();
-        assert_eq!((u.https, u.host.as_str(), u.port, u.base.as_str()), (false, "192.168.10.7", 8770, ""));
-        assert_eq!(u.normalized(), "http://192.168.10.7:8770/");
+        let u = parse_upstream("http://192.0.2.7:8770/").unwrap();
+        assert_eq!((u.https, u.host.as_str(), u.port, u.base.as_str()), (false, "192.0.2.7", 8770, ""));
+        assert_eq!(u.normalized(), "http://192.0.2.7:8770/");
         assert_eq!(parse_upstream("truenas.selest.local").unwrap().normalized(), "http://truenas.selest.local/");
         assert_eq!(parse_upstream("https://nas:444/ui/").unwrap().normalized(), "https://nas:444/ui/");
         for bad in ["ftp://x", "http://u:p@x/", "http://x/?a=1", "http://", "http://x/#f"] { assert!(parse_upstream(bad).is_err(), "{bad}"); }
-        assert_eq!(rewrite_location("http://192.168.10.7:8770/login?x=1", &u, "os.selest.local", 443).as_deref(), Some("https://os.selest.local/login?x=1"));
-        assert_eq!(rewrite_location("http://192.168.10.7:8770", &u, "os.selest.local", 8443).as_deref(), Some("https://os.selest.local:8443/"));
-        assert_eq!(rewrite_location("http://192.168.10.7:87701/", &u, "os.selest.local", 443), None);
+        assert_eq!(rewrite_location("http://192.0.2.7:8770/login?x=1", &u, "os.selest.local", 443).as_deref(), Some("https://os.selest.local/login?x=1"));
+        assert_eq!(rewrite_location("http://192.0.2.7:8770", &u, "os.selest.local", 8443).as_deref(), Some("https://os.selest.local:8443/"));
+        assert_eq!(rewrite_location("http://192.0.2.7:87701/", &u, "os.selest.local", 443), None);
         assert_eq!(rewrite_location("/relative", &u, "os.selest.local", 443), None);
         let b = parse_upstream("https://nas:444/ui").unwrap();
         assert_eq!(rewrite_location("https://nas:444/ui/page", &b, "nas.selest.local", 443).as_deref(), Some("https://nas.selest.local/page"));

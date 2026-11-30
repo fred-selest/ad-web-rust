@@ -277,7 +277,7 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 
 ## v1.14.0 — sites locaux (relais HTTPS)
 
-1. Page **Sites locaux** (Administration, administrateurs) : publier `os.selest.local` → `http://192.168.10.7:8770/`.
+1. Page **Sites locaux** (Administration, administrateurs) : publier `os.selest.local` → `http://192.0.2.7:8770/`.
    AD Web crée l'enregistrement A dans la zone DNS intégrée à l'AD (vers l'IPv4 du serveur, jamais d'écrasement :
    un nom déjà occupé par d'autres enregistrements est signalé et laissé intact), demande un certificat à l'AC du
    domaine (modèle WebServer, `certreq`) et relaie les requêtes reçues sur 443 vers l'adresse interne.
@@ -310,8 +310,8 @@ compte de service dont le mot de passe serait stocké, ce que le portage refuse.
 3. Vérification automatique toutes les 6 h ; alerte à 30 jours dans « Actions requises » du tableau de bord et
    sur la page Alertes ; une ligne d'audit `alert_certificates` seulement quand la situation change.
 4. **Règle de nommage** des comptes, par domaine (page Modèles, modifiable par un administrateur) : identifiant
-   (`fdupont`, `f.dupont`, `fred.dupont`, `freddupont`, `dupontf`, `dupont.fred` ; accents et apostrophes retirés,
-   20 caractères), nom affiché (`Fred Dupont`, `Fred DUPONT`, `DUPONT Fred`, `Dupont Fred`) et domaine UPN par défaut.
+   (`mdupont`, `m.dupont`, `marc.dupont`, `marcdupont`, `dupontm`, `dupont.marc` ; accents et apostrophes retirés,
+   20 caractères), nom affiché (`Marc Dupont`, `Marc DUPONT`, `DUPONT Marc`, `Dupont Marc`) et domaine UPN par défaut.
 5. Création d'un compte : nom affiché et identifiant remplis en direct depuis le prénom et le nom (script
    `static/naming.js`, compatible CSP), modifiables ; choix du domaine (domaine de l'annuaire + suffixes UPN de la
    forêt), domaine non déclaré refusé. Sans script, le serveur applique la règle aux champs vides. Le script et le
