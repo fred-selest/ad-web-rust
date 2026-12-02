@@ -61,5 +61,39 @@
     if (suffix) { suffix.addEventListener("change", refresh); }
     refresh();
   }
+  // Générateur de mot de passe (navigateur, CSPRNG) : rien n'est envoyé avant la soumission.
+  function randIndex(n) {
+    var lim = Math.floor(4294967296 / n) * n, b = new Uint32Array(1);
+    do { crypto.getRandomValues(b); } while (b[0] >= lim);
+    return b[0] % n;
+  }
+  function genPassword(len) {
+    var sets = ["abcdefghijkmnopqrstuvwxyz", "ABCDEFGHJKLMNPQRSTUVWXYZ", "23456789", "!@#$%^&*-_=+?"];
+    var all = sets.join(""), out = sets.map(function (s) { return s.charAt(randIndex(s.length)); });
+    while (out.length < len) { out.push(all.charAt(randIndex(all.length))); }
+    for (var i = out.length - 1; i > 0; i--) { var j = randIndex(i + 1), t = out[i]; out[i] = out[j]; out[j] = t; }
+    return out.join("");
+  }
+  function pwdTools(form) {
+    var pw = form.querySelector('input[name="password"]');
+    if (!pw || !window.crypto || !crypto.getRandomValues) { return; }
+    var bar = document.createElement("div");
+    bar.className = "pwd-tools";
+    function btn(label, fn) {
+      var b = document.createElement("button");
+      b.type = "button"; b.textContent = label; b.className = "btn-sm";
+      b.addEventListener("click", fn); bar.appendChild(b); return b;
+    }
+    btn("Générer", function () { pw.value = genPassword(16); pw.type = "text"; pw.focus(); pw.select(); });
+    btn("Afficher / masquer", function () { pw.type = pw.type === "password" ? "text" : "password"; });
+    var cp = btn("Copier", function () {
+      if (!pw.value) { return; }
+      var done = function () { cp.textContent = "Copié"; setTimeout(function () { cp.textContent = "Copier"; }, 1500); };
+      if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(pw.value).then(done); }
+      else { pw.select(); try { document.execCommand("copy"); done(); } catch (e) {} }
+    });
+    pw.parentNode.parentNode.insertBefore(bar, pw.parentNode.nextSibling);
+  }
   document.querySelectorAll("form[data-naming]").forEach(setup);
+  document.querySelectorAll("form[data-naming]").forEach(pwdTools);
 })();

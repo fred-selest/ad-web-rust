@@ -248,7 +248,10 @@ impl Role {
             "ENTERPRISE ADMINS", "ADMINS DU DOMAINE", "ADMINISTRATEURS DU SCHEMA",
             "ADMINISTRATEURS DU SCHÉMA", "SCHEMA ADMINS", "ADMINISTRATEURS", "ADMINISTRATORS",
         ];
-        const OPERATOR_CNS: [&str; 4] = ["SERVER OPERATORS", "OPERATEURS SERVEUR", "IT SUPPORT", "HELPDESK"];
+        const OPERATOR_CNS: [&str; 7] = [
+            "SERVER OPERATORS", "OPERATEURS SERVEUR", "OPÉRATEURS SERVEUR",
+            "OPERATEURS DE SERVEUR", "OPÉRATEURS DE SERVEUR", "IT SUPPORT", "HELPDESK",
+        ];
         let cns: Vec<String> = groups.iter().map(|g| group_cn(g)).collect();
         if cns.iter().any(|c| ADMIN_CNS.contains(&c.as_str())) {
             Role::Admin
@@ -1006,6 +1009,7 @@ mod tests {
     #[test]
     fn role_mapping_matches_production_admin_groups() {
         assert_eq!(Role::from_groups(&["Administrateurs de l'entreprise".into()]), Role::Admin);
+        assert_eq!(Role::from_groups(&["CN=Opérateurs de serveur,CN=Builtin,DC=x,DC=local".into()]), Role::Operator);
         assert_eq!(Role::from_groups(&["Domain Admins".into()]), Role::Admin);
         assert_eq!(Role::from_groups(&["Helpdesk".into()]), Role::Operator);
         assert_eq!(Role::from_groups(&["Utilisateurs du Domaine".into()]), Role::ReadOnly);
