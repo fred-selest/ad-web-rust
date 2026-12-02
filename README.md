@@ -1,111 +1,200 @@
-# AD Web — portage Rust
+# AD Web — administration Active Directory en Rust
 
-Portage Rust de `fred-selest/microsoft-active-directory` (interface web Flask d'administration Active Directory).
+Interface web d'administration Active Directory écrite en Rust (axum / tokio). Application autonome :
+un seul exécutable (`ad-web.exe` sous Windows, service WinSW), sans base de données — réglages et
+journaux sont de simples fichiers dans le dossier de données (`AD_DATA_DIR`).
 
-## Périmètre de cette version (v0.1.0)
+Elle remplace l'ancienne interface Flask [`microsoft-active-directory`](https://github.com/fred-selest/microsoft-active-directory)
+(état de la parité : [`docs/claude-parity-audit.md`](docs/claude-parity-audit.md)).
+Version courante : **1.28.1** — binaire Windows signé dans les [releases](https://github.com/fred-selest/ad-web-rust/releases).
 
-Le dépôt d'origine compte **177 fichiers Python et 80 templates Jinja**. Cette première tranche
-porte le **socle et les modules métier critiques**, pas l'intégralité des écrans :
+## Fonctionnalités
 
-| Python (source) | Rust (ce dépôt) | État |
-|---|---|---|
-| `app.py`, `config.py` | `crates/ad-web/src/app.rs`, `crates/ad-core/src/config.rs` | routeur axum, config env |
-| `core/security.py` | `crates/ad-core/src/security.rs` | échappement LDAP/DN/HTML, CSRF HMAC, CSS sanitisé, générateur de mot de passe |
-| `core/server_session.py`, `session_crypto.py` | `crates/ad-core/src/session.rs` | sessions serveur, cookie opaque, TTL |
-| `core/domains.py` | `models::AuthContext` + `/domains` | multi-domaines dans une session |
-| `core/ldap*`, `ldap3` | `crates/ad-core/src/ldap_dir.rs` | bind LDAP/LDAPS/StartTLS, recherche, disable, unicodePwd, modifydn |
-| `core/offboarding.py` | `crates/ad-core/src/offboarding.rs` | plan de départ réversible, aucune suppression |
-| `core/security_audit.py`, `resilience.py` | `ldap_dir::security_snapshot` | score /100 avec constats actionnables |
-| `core/m365.py`, `routes/m365` | `crates/ad-core/src/m365.rs` | Graph : licences, boîtes partagées |
-| `core/audit.py` | `crates/ad-core/src/audit.rs` | journal JSONL borné |
-| `routes/api.py` | `/api/v1/*` | users, groups, computers, search (JSON) |
-| templates Jinja | `crates/ad-web/src/html.rs` + `static/app.css` | rendu typé, échappement systématique, responsive |
+Les écrans suivent le menu de l'application.
 
-**Non porté dans cette tranche** : les 80 templates Jinja, les installateurs/service Windows
-(`.bat`/`nssm`), la génération PDF (reportlab), GPO, LAPS, dossiers partagés, corbeille, watcher
-de mise à jour, et les scripts PowerShell de correction AD. Le client LDAP réel est implémenté mais
-non testé contre un contrôleur de domaine ici (pas d'AD accessible depuis ce poste).
+- **Pilotage** : tableau de bord, recherche rapide multi-domaines, rapports de comptes (export CSV),
+  alertes (comptes désactivés, verrouillés, expirations proches).
+- **Annuaire** : utilisateurs (création avec modèles de comptes et règle de nommage, modification,
+  activation/désactivation, déplacement, renommage, réinitialisation du mot de passe, groupes, licence
+  Microsoft 365), groupes, ordinateurs, unités d'organisation, stratégies de groupe (liens, héritage,
+  stratégie résultante, sauvegarde SYSVOL).
+- **Comptes** : comptes verrouillés (déverrouillage unitaire ou global), corbeille AD (restauration),
+  départ d'un collaborateur (plan d'actions non destructrices, rapport, annulation), LAPS (inventaire,
+  configuration, schéma), BitLocker, générateur de mots de passe.
+- **Partages et Microsoft 365** : partages SMB des serveurs et du domaine (lecture seule) ; Microsoft 365
+  (licences, organisation, erreurs de synchronisation, synchronisation Entra Connect à la demande).
+  La connexion à Microsoft 365 se fait en un clic depuis `/m365` (flux « device code » : l'application
+  Entra en lecture seule est créée automatiquement).
+- **Sécurité** : audit de sécurité du domaine (score et constats, corrections ciblées), audit des mots de
+  passe et des comptes à risque (historisé), stratégie de mot de passe et de verrouillage, journal des
+  changements du domaine (photos comparables, annulation de certains événements), journal d'audit
+  (JSONL, export CSV), exports.
+- **Administration** : multi-domaines, diagnostic, journal du service, rôles et droits, mise à jour
+  signée, assistant HTTPS, inventaire des certificats, sites locaux (publication en HTTPS de services
+  internes avec un certificat de l'autorité d'entreprise), API JSON.
 
-## Construction et tests
+L'utilisateur s'authentifie avec son propre compte AD : la session garde sa connexion LDAP ouverte en
+mémoire (aucun mot de passe stocké) et chaque écriture se fait avec ses droits AD. Le rôle applicatif
+ne fait que débloquer l'interface.
+
+### Rôles
+
+Trois rôles : **Lecture seule**, **Opérateur**, **Admin**. Le rôle est déduit du nom exact (CN) des
+groupes AD de l'utilisateur ; les groupes imbriqués ne sont pas résolus (en cas de doute, le rôle le
+plus bas s'applique). Il s'ajuste depuis `/settings/roles` (fichier `roles.json`).
+
+## Démarrage rapide (démonstration, sans AD)
 
 ```bash
-cd ad-web-rust
-cargo build
-cargo test          # 21 tests
-```
-
-## Démarrage (backend de démonstration, sans AD)
-
-```bash
-AD_MOCK=1 \
-AD_SECRET_KEY=<openssl rand -hex 32> \
-AD_BIND_ADDR=127.0.0.1:18089 \
-AD_DATA_DIR=/tmp/adweb-rust \
+AD_MOCK=1 AD_INSECURE_COOKIE=1 \
+AD_BIND_ADDR=127.0.0.1:18089 AD_DATA_DIR=/tmp/adweb-demo \
 cargo run -p ad-web
 ```
 
-Connexion : serveur `localhost`, base `DC=example,DC=local`, utilisateur `admin`, mot de passe
-n'importe quel secret non vide (`mauvais` est refusé). Les données de démonstration sont en mémoire.
+Ouvrir <http://127.0.0.1:18089> : identifiant `admin` et n'importe quel mot de passe non vide
+(rôle Admin) ; tout autre identifiant donne le rôle Lecture seule. L'annuaire de démonstration est en
+mémoire. `AD_INSECURE_COOKIE=1` n'est là que pour le HTTP clair de la démonstration.
+
+> Par défaut `AD_MOCK` vaut `1` : sans `AD_MOCK=0`, l'application n'interroge aucun annuaire réel.
 
 ## Démarrage contre un vrai Active Directory
 
 ```bash
 AD_MOCK=0 \
-AD_SECRET_KEY=<openssl rand -hex 32> \
-AD_LDAP_HOST=srv-ad01.mon-domaine.local AD_LDAP_PORT=389 \
-AD_LDAP_SSL=false AD_LDAP_STARTTLS=true \
-AD_BASE_DN='DC=mon-domaine,DC=local' \
-AD_BIND_ADDR=0.0.0.0:8080 AD_SECURE_COOKIE=true \
+AD_SECRET_KEY="$(openssl rand -hex 32)" \
+AD_LDAP_HOST=dc01.example.local AD_LDAP_PORT=636 AD_LDAP_SSL=true \
+AD_LDAP_CA_FILE=/etc/ssl/ca-interne.pem \
+AD_BIND_ADDR=0.0.0.0:8080 \
 cargo run -p ad-web --release
 ```
 
-Microsoft 365 : bouton « Se connecter à Microsoft 365 » sur `/m365` (Admin, compte Administrateur général du tenant une seule fois : l'application Entra en lecture seule est créée automatiquement). Repli : saisie manuelle sur la même page, ou variables `M365_TENANT_ID`, `M365_CLIENT_ID`, `M365_CLIENT_SECRET`.
-Le changement de mot de passe AD exige LDAPS ou StartTLS (imposé dans `ldap_dir.rs`).
+- `AD_SECRET_KEY` (32 caractères minimum) signe les sessions : à fixer une fois dans la configuration du
+  service, sinon les sessions sont perdues à chaque redémarrage.
+- LDAPS ou StartTLS est imposé hors démonstration (`AD_REQUIRE_TLS`) ; `AD_LDAP_CA_FILE` ajoute une
+  autorité interne aux autorités système sans désactiver la validation du certificat.
+- `AD_BASE_DN` est facultatif : vide, la base est lue dans le RootDSE (`defaultNamingContext`).
+- Le cookie de session est `Secure` : en production, activer HTTPS (ci-dessous) plutôt que
+  `AD_INSECURE_COOKIE`.
 
-## Sécurité renforcée (v0.1.1)
+## Production sur Windows
 
-- **Anti-force brute avant bind LDAP** : `LoginGuard` (par utilisateur et par IP), configurable via
-  `AD_MAX_LOGIN_FAILURES` (défaut 5), `AD_LOGIN_WINDOW_S` (300) et `AD_LOGIN_COOLDOWN_S` (900).
-  Les tentatives bloquées **n'atteignent jamais l'AD** : aucun risque de lockout-DoS sur un compte
-  de service. Les échecs et les blocages sont journalisés (sans mot de passe).
-- **DN confinés au domaine** : toute lecture/écriture par DN vérifie que le DN se termine par le
-  `base_dn` actif ; l'OU de destination d'un départ doit elle aussi être dans le domaine.
-- **Rôle en lecture seule** : les formulaires d'écriture ne sont plus rendus du tout pour un
-  utilisateur sans droits, en plus du contrôle serveur existant.
-- **`Cache-Control: no-store`** sur toutes les réponses (données d'annuaire non mises en cache).
+`install/install.ps1` installe ou reconfigure le service sur un serveur membre du domaine : certificat
+de l'autorité AD CS (`ad-web.exe cert-request`), HTTPS natif (port 5443 par défaut), service WinSW,
+pare-feu, vérification LAPS, contrôle de santé avec restauration de la configuration en cas d'échec.
+Détails et prérequis : [`install/README.md`](install/README.md).
 
-Variables utiles pour un test rapide : `AD_MAX_LOGIN_FAILURES=3 AD_LOGIN_COOLDOWN_S=3`.
+Une fois HTTPS actif, le port HTTP (5000 par défaut) ne sert plus que `/api/health` et redirige le reste
+en 308. L'assistant `/setup/https` permet ensuite de renouveler le certificat depuis l'interface.
+
+### Mise à jour signée
+
+La page `/update` (Admin) installe une release publiée sur GitHub. Seul un binaire dont le manifeste
+`ad-web-update.json` porte une signature Ed25519 valide (clé publique `AD_UPDATE_PUBKEY`) est installé :
+le serveur vérifie aussi le SHA-256, lance un auto-test, garde l'ancien exécutable (`ad-web.exe.old`),
+contrôle la santé 45 s après le redémarrage et revient seul en arrière en cas d'échec, y compris en cas de
+redémarrages en boucle. Procédure complète : [`docs/mise-a-jour.md`](docs/mise-a-jour.md).
+
+Une release est publiée par GitHub Actions (`release.yml`) quand la version du `Cargo.toml` n'a pas
+encore de release (push sur `main`) ou sur un tag `vX.Y.Z`. Une version déjà publiée n'est jamais
+republiée.
+
+## Configuration
+
+Uniquement des variables d'environnement, aucun secret écrit sur disque par la configuration
+(`crates/ad-core/src/config.rs`). Les principales :
+
+| Variable | Défaut | Rôle |
+|---|---|---|
+| `AD_MOCK` | `1` | annuaire de démonstration en mémoire ; `0` pour un vrai AD |
+| `AD_SECRET_KEY` | — | clé de signature des sessions (≥ 32 caractères, obligatoire hors démonstration) |
+| `AD_BIND_ADDR` | `127.0.0.1:8080` | écoute HTTP |
+| `AD_DATA_DIR` | `data` (Windows : `C:\AD-WebInterface\ad-web-rust\data`) | dossier des réglages et journaux |
+| `AD_LDAP_HOST`, `AD_LDAP_PORT` | `localhost`, `389` | contrôleur de domaine (anciens noms `AD_SERVER`, `AD_PORT`) |
+| `AD_LDAP_SSL`, `AD_LDAP_STARTTLS` | `false` | LDAPS / StartTLS (ancien nom `AD_USE_SSL`) |
+| `AD_REQUIRE_TLS` | vrai hors démonstration | refuse toute connexion LDAP sans LDAPS ou StartTLS |
+| `AD_LDAP_CA_FILE` | — | autorité interne (PEM) ajoutée aux autorités système |
+| `AD_BASE_DN` | RootDSE | base de recherche |
+| `AD_TLS_BIND_ADDR`, `AD_TLS_CERT_FILE`, `AD_TLS_KEY_FILE` | — | HTTPS natif ; sans ces variables, HTTPS (port 5443) s'active si l'assistant `/setup/https` a posé un certificat dans `<data>/tls` |
+| `AD_HTTP_REDIRECT` | `false` | redirige le HTTP vers HTTPS sauf `/api/health` (actif d'office avec le HTTPS par défaut) |
+| `AD_INSECURE_COOKIE` | `false` | retire `Secure`/`__Host-` du cookie de session (HTTP clair, démonstration) |
+| `AD_TRUSTED_PROXIES` | aucun | proxys dont l'en-tête `X-Forwarded-For` est cru |
+| `AD_SESSION_TTL_S`, `AD_SESSION_MAX_AGE_S` | `1800`, `28800` | inactivité maximale, durée absolue d'une session |
+| `AD_MAX_LOGIN_FAILURES`, `AD_LOGIN_WINDOW_S`, `AD_LOGIN_COOLDOWN_S` | `5`, `300`, `900` | anti-force brute avant le bind LDAP |
+| `AD_RATE_LIMIT_WINDOW_S`, `AD_RATE_LIMIT_API`, `AD_RATE_LIMIT_WRITE` | `60`, `120`, `30` | limitation de débit par session (API, écritures) |
+| `AD_MFA_REQUIRED`, `AD_MFA_ENROLLMENT` | `false`, `true` | second facteur TOTP obligatoire, inscription proposée |
+| `AD_MFA_RECOVERY_CODES` | — | codes de secours (hachages SHA-256 séparés par des virgules) |
+| `AD_ALERT_INTERVAL_S`, `AD_ALERT_EXPIRY_DAYS` | `3600`, `14` | tâche d'alertes de comptes (`0` = désactivée), horizon des expirations |
+| `AD_HISTORY_AUTO` | `true` | photo quotidienne du domaine à la première visite d'un Admin |
+| `AD_SYSVOL_ROOT` | — | racine SYSVOL locale pour la sauvegarde des GPO (sinon chemin UNC de chaque GPO) |
+| `AD_SITES_BIND_ADDR`, `AD_SITES_HTTP_ADDR` | `0.0.0.0:443`, `0.0.0.0:80` | écoute des sites locaux (`off` = désactivée) |
+| `AD_UPDATE_PUBKEY` | — | clé publique Ed25519 (base64) des releases ; vide = consultation seule |
+| `AD_UPDATE_REPO`, `AD_UPDATE_CHECK_HOURS` | `fred-selest/ad-web-rust`, `6` | dépôt des releases, période de vérification (`0` = jamais) |
+| `AD_UPDATE_TOKEN` | — | jeton GitHub en lecture, utile seulement si le dépôt des releases est privé |
+| `M365_TENANT_ID`, `M365_CLIENT_ID`, `M365_CLIENT_SECRET` | — | Microsoft Graph (sinon connexion depuis `/m365`) |
 
 ## Sécurité
 
-- Sessions serveur ; le cookie ne contient qu'un identifiant opaque (`HttpOnly`, `SameSite=Strict`).
-- CSRF HMAC lié à l'identifiant de session sur **toutes** les routes POST.
-- En-têtes CSP, `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, HSTS si cookie sécurisé.
-- Échappement RFC 4515 des filtres LDAP et RFC 4514 des DN ; validation de l'OU de destination.
-- Journal d'audit JSONL borné ; aucun mot de passe ni secret journalisé.
-- `Config` implémente `Debug` en masquant les secrets.
+- LDAPS ou StartTLS obligatoire hors démonstration, certificat toujours validé.
+- Sessions côté serveur : cookie opaque (`HttpOnly`, `SameSite=Strict`, `Secure` et préfixe `__Host-`
+  par défaut), 30 min d'inactivité et 8 h au maximum.
+- CSRF lié à la session sur toutes les routes POST ; en-têtes CSP, `nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy`, HSTS ; `Cache-Control: no-store` (aucune donnée d'annuaire en cache).
+- Anti-force brute avant le bind LDAP (par utilisateur et par IP) : une tentative bloquée n'atteint
+  jamais l'AD, donc aucun verrouillage de compte provoqué à distance.
+- Échappement RFC 4515 des filtres LDAP et RFC 4514 des DN ; tout DN lu ou écrit est confiné au domaine.
+- Journal d'audit JSONL borné (utilisateur, IP, résultat), refus de l'action si l'écriture du journal
+  échoue ; aucun mot de passe ni secret journalisé.
+- MFA TOTP (RFC 6238), optionnel ou obligatoire, avec codes de secours hachés.
+- Mises à jour signées (Ed25519 + SHA-256) avec retour automatique.
 
-## v0.1.3
+## API
 
-- Correction RBAC : les groupes `Administrateurs de l'entreprise`, `Enterprise Admins`,
-  `Admins du domaine`, `Helpdesk`/`IT Support` sont désormais reconnus. Vérifié dans le navigateur :
-  le tableau de bord affiche **Rôle : Admin** au lieu de ReadOnly.
-- `/laps` : inventaire LAPS (machine, type, présence, expiration) **sans jamais afficher ni
-  journaliser le mot de passe**, accessible aux administrateurs seulement. Les machines du domaine
-  remontent `aucun/absent` : les attributs LAPS ne sont pas lisibles avec le compte utilisé,
-  malgré une GPO « Windows LAPS » active.
+Une API JSON (`/api/v1/*`) expose utilisateurs, groupes, ordinateurs, OU, GPO, comptes verrouillés,
+corbeille, LAPS, partages, recherche, journal d'audit (CSV possible), stratégie de mot de passe et
+Microsoft 365, avec les mêmes droits, limites et journal que l'interface. S'ajoutent `/api/health`,
+`/api/forest` et `/api/summary`. Documentation : [`docs/api.md`](docs/api.md) et page `/api-docs` de
+l'application.
 
-## Modules ajoutés en v0.1.2 (déployés)
+## Organisation du dépôt
 
-- `/ous` : inventaire des unités d'organisation (`objectClass=organizationalUnit`).
-- `/gpo` : inventaire des GPO (`objectClass=groupPolicyContainer` sous `CN=Policies,CN=System`), état activée/désactivée.
-- `/verrouilles` : comptes verrouillés (`lockoutTime>=1`) et déverrouillage contrôlé
-  (CSRF, rôle écriture, DN confiné au domaine, audit `unlock_user`).
-- API JSON correspondantes : `/api/v1/ous`, `/api/v1/gpos`, `/api/v1/locked`.
-- Vérifié en mode mock : 3 pages + 3 API -> 200 avec données attendues ; déverrouillage ->
-  liste vide et entrée d'audit présente. `cargo test` : 26 tests réussis.
+```
+crates/ad-core/   noyau indépendant du transport : configuration, sécurité (CSRF, échappements), sessions,
+                  MFA, audit, annuaire (trait Directory : LDAP réel ou démonstration), modules métier
+crates/ad-web/    serveur axum : routes, rendu HTML typé, HTTPS (rustls), mise à jour, assistants
+docs/             API, mise à jour signée, recette, revues
+install/          installation Windows (install.ps1)
+PLAN.md           phases du portage
+```
 
-## Déploiement
+## Compilation et tests
 
-Installation et mise à jour : `install/README.md` (script `install/install.ps1`) et `docs/mise-a-jour.md`
-(mise à jour signée depuis la page `/update`). Recette sur un serveur : `docs/recette-v1.22.md`.
+Rust récent (édition 2024).
+
+```bash
+cargo test --workspace      # plus de 300 tests
+cargo build --release
+```
+
+Exécutable Windows compilé depuis Linux (MinGW) :
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+sudo apt install gcc-mingw-w64-x86-64
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+La CI (`.github/workflows/ci.yml`) exécute les tests et la compilation Windows sur chaque pull request.
+
+## Documentation
+
+- [`docs/api.md`](docs/api.md) — API JSON
+- [`docs/mise-a-jour.md`](docs/mise-a-jour.md) — chaîne de confiance et mise à jour signée
+- [`install/README.md`](install/README.md) — installation automatisée sur Windows
+- [`docs/recette-v1.22.md`](docs/recette-v1.22.md) — recette sur un serveur
+- [`docs/procedure-test-v1.5.1.md`](docs/procedure-test-v1.5.1.md) — première mise en service de la mise à jour signée
+- [`docs/claude-parity-audit.md`](docs/claude-parity-audit.md) — parité avec l'interface Flask
+- [`docs/claude-code-review.md`](docs/claude-code-review.md), [`docs/claude-design-review.md`](docs/claude-design-review.md) — revues de code et de design
+
+## Licence
+
+MIT (déclarée dans `Cargo.toml`).
