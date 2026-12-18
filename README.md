@@ -6,7 +6,7 @@ journaux sont de simples fichiers dans le dossier de données (`AD_DATA_DIR`).
 
 Elle remplace l'ancienne interface Flask [`microsoft-active-directory`](https://github.com/fred-selest/microsoft-active-directory)
 (état de la parité : [`docs/claude-parity-audit.md`](docs/claude-parity-audit.md)).
-Version courante : **1.28.1** — binaire Windows signé dans les [releases](https://github.com/fred-selest/ad-web-rust/releases).
+Version courante : **1.28.2** — binaire Windows signé dans les [releases](https://github.com/fred-selest/ad-web-rust/releases).
 
 ## Fonctionnalités
 
