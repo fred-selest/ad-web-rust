@@ -105,6 +105,8 @@ pub fn load(data_dir: &Path) -> Vec<Site> {
 
 pub fn save(data_dir: &Path, sites: &[Site]) -> anyhow::Result<()> {
     ad_core::jsonstore::ensure_private_dir(data_dir)?;
+    // Archivage avant réécriture : une liste de sites erronée est réversible.
+    ad_core::jsonstore::backup_before_write(&list_path(data_dir), data_dir)?;
     ad_core::jsonstore::write_atomic(&list_path(data_dir), &sites.to_vec())?;
     Ok(())
 }

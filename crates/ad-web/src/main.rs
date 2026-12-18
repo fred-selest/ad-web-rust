@@ -196,6 +196,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let config = Arc::new(Config::from_env()?);
+    // Rétention des archives du journal d'audit (É1 de l'audit Rust) : 0 = illimitée.
+    let audit_retention: usize = std::env::var("AD_AUDIT_RETENTION").ok()
+        .and_then(|v| v.trim().parse().ok()).unwrap_or(ad_core::audit::DEFAULT_RETENTION);
     std::fs::create_dir_all(&config.data_dir)?;
     let directory: Arc<dyn Directory> = if config.mock {
         tracing::warn!("backend MOCK actif — aucune connexion Active Directory réelle");
@@ -219,7 +222,7 @@ async fn main() -> anyhow::Result<()> {
         rate: Arc::new(RateLimiter::new(config.rate_window)),
         directory,
         sessions: Arc::new(SessionStore::with_max_age(config.session_ttl, config.session_max_age)),
-        audit: Arc::new(AuditLog::new(&config.data_dir, 5_000_000)?),
+        audit: Arc::new(AuditLog::with_retention(&config.data_dir, 5_000_000, audit_retention)?),
         offboard: Arc::new(OffboardStore::new(&config.data_dir.join("offboard"))?),
         m365: Arc::new(M365Client::with_credentials(m365_setup::startup_credentials(&config.data_dir,
             app::env_m365_credentials(&config)))),

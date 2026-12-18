@@ -150,6 +150,8 @@ pub fn save(data_dir: &Path, domain: &str, rule: &NamingRule) -> Result<()> {
     jsonstore::ensure_private_dir(data_dir)?;
     let mut all = jsonstore::read::<BTreeMap<String, NamingRule>>(&path(data_dir))?.unwrap_or_default();
     all.insert(domain.to_ascii_lowercase(), rule.clone());
+    // Archivage avant réécriture : une règle de nommage erronée est réversible.
+    jsonstore::backup_before_write(&path(data_dir), data_dir)?;
     jsonstore::write_atomic(&path(data_dir), &all)
 }
 

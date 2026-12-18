@@ -29,6 +29,8 @@ impl RoleMap {
 
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         jsonstore::ensure_private_dir(data_dir)?;
+        // Archivage avant réécriture : une erreur de réglage des rôles est réversible.
+        jsonstore::backup_before_write(&Self::path(data_dir), data_dir)?;
         jsonstore::write_atomic(&Self::path(data_dir), self)
     }
 

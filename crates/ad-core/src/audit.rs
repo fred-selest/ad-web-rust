@@ -4,16 +4,45 @@ use crate::Result;
 use serde_json::json;
 use std::{fs::OpenOptions, io::Write, path::Path, sync::Mutex};
 
+/// Nombre d'archives conservées par défaut (voir `AD_AUDIT_RETENTION`).
+pub const DEFAULT_RETENTION: usize = 20;
+
 pub struct AuditLog {
     path: std::path::PathBuf,
     max_bytes: u64,
+    /// Nombre d'archives `audit-<horodatage>-<id>.jsonl` conservées au plus (les plus récentes).
+    retention: usize,
     lock: Mutex<()>,
 }
 
 impl AuditLog {
     pub fn new(dir: &Path, max_bytes: u64) -> Result<Self> {
+        Self::with_retention(dir, max_bytes, DEFAULT_RETENTION)
+    }
+
+    /// `retention = 0` désactive la rétention (comportement historique : archives infinies).
+    pub fn with_retention(dir: &Path, max_bytes: u64, retention: usize) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
-        Ok(Self { path: dir.join("audit.jsonl"), max_bytes, lock: Mutex::new(()) })
+        Ok(Self { path: dir.join("audit.jsonl"), max_bytes, retention, lock: Mutex::new(()) })
+    }
+
+    /// Supprime les archives au-delà de la rétention (les plus anciennes d'abord).
+    fn prune_archives(&self) {
+        if self.retention == 0 { return; }
+        let dir = match self.path.parent() { Some(d) => d, None => return };
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut archives: Vec<(String, std::path::PathBuf)> = rd.flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("audit-") && n.ends_with(".jsonl")))
+            .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+            .collect();
+        // Nom `audit-<horodatage>-<id>.jsonl` : le tri lexicographique va du plus ancien au plus récent.
+        archives.sort();
+        let excess = archives.len().saturating_sub(self.retention);
+        for (_, path) in archives.into_iter().take(excess) {
+            if let Err(e) = std::fs::remove_file(&path) {
+                tracing::warn!(error = %e, path = %path.display(), "archive d'audit non supprimée");
+            }
+        }
     }
 
     pub fn record(&self, event: &str, actor: &str, domain: &str, detail: &str) -> Result<()> {
@@ -46,7 +75,9 @@ impl AuditLog {
         self.rotate()
     }
 
-    /// Rotation par renommage : aucune ligne n'est supprimée (archives `audit-<horodatage>.jsonl`).
+    /// Rotation par renommage : la ligne courante devient une archive `audit-<horodatage>-<id>.jsonl`.
+    /// Les archives au-delà de la rétention (`retention`, 0 = illimitée) sont supprimées :
+    /// le disque du contrôleur de domaine ne se remplit pas indéfiniment.
     fn rotate(&self) -> Result<()> {
         let size = std::fs::metadata(&self.path)?.len();
         if size <= self.max_bytes {
@@ -56,6 +87,7 @@ impl AuditLog {
         let uniq = uuid::Uuid::new_v4().simple().to_string();
         let archive = self.path.with_file_name(format!("audit-{stamp}-{}.jsonl", &uniq[..6]));
         std::fs::rename(&self.path, archive)?;
+        self.prune_archives();
         Ok(())
     }
 
@@ -194,6 +226,39 @@ mod tests {
         assert!(event_matches("login", "login"));
         assert!(!event_matches("loginx", "login"));
         assert!(!event_matches("logout", "login"));
+    }
+
+    #[test]
+    fn archives_are_pruned_to_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        // max_bytes très bas : chaque ligne déclenche une rotation et une archive.
+        let log = AuditLog::with_retention(dir.path(), 10, 3).unwrap();
+        for i in 0..10 { log.record("login", "a", "d", &format!("essai {i}")).unwrap(); }
+        let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("audit-") && n.ends_with(".jsonl")))
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names.len(), 3, "au plus 3 archives conservées : {names:?}");
+        // Avec max_bytes=10, chaque enregistrement tourne : après le dernier, le courant
+        // vient d'être renommé en archive (il sera recréé par l'enregistrement suivant).
+        // Un enregistrement dans un journal sous le seuil de rotation laisse le courant en place.
+        let dir3 = tempfile::tempdir().unwrap();
+        let log3 = AuditLog::with_retention(dir3.path(), 1_000, 3).unwrap();
+        log3.record("login", "a", "d", "sans rotation").unwrap();
+        assert!(dir3.path().join("audit.jsonl").exists(), "sous le seuil : pas de rotation");
+        assert!(std::fs::read_dir(dir3.path()).unwrap().flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("audit-"))).count() == 0);
+        // Rétention 0 = historique (aucune suppression).
+        let dir2 = tempfile::tempdir().unwrap();
+        let log2 = AuditLog::with_retention(dir2.path(), 10, 0).unwrap();
+        for i in 0..6 { log2.record("login", "a", "d", &format!("essai {i}")).unwrap(); }
+        let count2 = std::fs::read_dir(dir2.path()).unwrap().flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("audit-")))
+            .count();
+        assert_eq!(count2, 6, "rétention 0 : archives toutes conservées");
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(dir2).ok();
+        std::fs::remove_dir_all(dir3).ok();
     }
 
     #[test]

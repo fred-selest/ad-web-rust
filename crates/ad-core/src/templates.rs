@@ -50,13 +50,15 @@ pub fn validate_template(mut t: UserTemplate, groups_raw: &str, base_dn: &str) -
 
 pub struct TemplateStore {
     path: PathBuf,
+    /// Dossier de données : racine des sauvegardes horodatées.
+    data_dir: PathBuf,
     lock: Mutex<()>,
 }
 
 impl TemplateStore {
     pub fn new(data_dir: &Path) -> Result<Self> {
         jsonstore::ensure_private_dir(data_dir)?;
-        Ok(Self { path: data_dir.join("user_templates.json"), lock: Mutex::new(()) })
+        Ok(Self { path: data_dir.join("user_templates.json"), data_dir: data_dir.to_path_buf(), lock: Mutex::new(()) })
     }
 
     fn guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
@@ -96,6 +98,7 @@ impl TemplateStore {
         }
         let id = t.id.clone();
         all.insert(id.clone(), t);
+        jsonstore::backup_before_write(&self.path, &self.data_dir)?;
         jsonstore::write_atomic(&self.path, &all)?;
         Ok(id)
     }

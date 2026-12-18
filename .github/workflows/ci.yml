@@ -31,3 +31,15 @@ jobs:
           shared-key: linux-and-windows-gnu
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p ad-web --target x86_64-pc-windows-gnu
+      # Garde : aucun fichier sensible ne doit être suivi (données du service, secrets, certificats).
+      - name: Aucun fichier sensible suivi
+        shell: bash
+        run: |
+          set -euo pipefail
+          bad=$(git ls-files | grep -E '(^|/)\.env|(^|/)\.env\.|\.pem$|\.key$|\.pfx$|\.p12$|\.csr$|(^|/)data/|^target/' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::fichiers sensibles suivis par git :"
+            echo "$bad"
+            exit 1
+          fi
+          echo "OK : aucun fichier sensible suivi"

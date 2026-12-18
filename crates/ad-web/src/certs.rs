@@ -107,6 +107,8 @@ pub fn load_targets(data_dir: &Path) -> Vec<Target> {
 pub fn save_targets(data_dir: &Path, list: &[Target]) -> anyhow::Result<()> {
     std::fs::create_dir_all(data_dir)?;
     let path = store_path(data_dir);
+    // Archivage avant réécriture : une liste de cibles erronée est réversible.
+    ad_core::jsonstore::backup_before_write(&path, data_dir)?;
     let tmp = path.with_extension("json.tmp");
     let mut f = std::fs::File::create(&tmp)?;
     f.write_all(serde_json::to_string_pretty(list)?.as_bytes())?;

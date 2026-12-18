@@ -1,0 +1,14 @@
+# Suivi hebdomadaire des dépendances (cargo). L'audit Python 2026-07-20 avait le même constat (É6) :
+# sans suivi, une CVE sur une branche ancienne passe inaperçue. Cargo.lock est mis à jour par PR,
+# relue et fusionnée comme toute autre modification.
+name: dependabot
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      rust-dependencies:
+        patterns:
+          - "*"
